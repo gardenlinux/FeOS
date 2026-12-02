@@ -87,7 +87,13 @@ func callback(t *testing.T, e *env, authURL, code string, c *http.Cookie) *httpt
 // the session cookie.
 func signIn(t *testing.T, a, b *env, p *oidctest.Provider, claims map[string]any) *http.Cookie {
 	t.Helper()
-	loc, lc := login(t, a, "/nodes")
+	return signInAt(t, a, b, p, claims, "/nodes")
+}
+
+// signInAt is signIn for a sign-in that began on next.
+func signInAt(t *testing.T, a, b *env, p *oidctest.Provider, claims map[string]any, next string) *http.Cookie {
+	t.Helper()
+	loc, lc := login(t, a, next)
 	w := callback(t, b, loc, p.Issue(loc, claims), lc)
 	expect(t, w, http.StatusFound, "")
 	sc := cookieNamed(w, cookieSession)
@@ -566,7 +572,7 @@ func TestSignInConfig(t *testing.T) {
 	t.Parallel()
 	p := oidctest.New(t, oidc.AlgRS256)
 	only := newEnv(t, envOptions{oidc: oidcConfig(p), publicURL: testPublicURL, noAdminUsers: true})
-	expect(t, only.do("GET", "/auth/config", "", nil), http.StatusOK, `{"oidc":true,"basic":false}`+"\n")
+	expect(t, only.do("GET", "/auth/config", "", nil), http.StatusOK, `{"oidc":true,"basic":false,"mail":false}`+"\n")
 	w := only.do("GET", "/api/v1/admin/nodes", "", nil)
 	expect(t, w, http.StatusUnauthorized, errBody("admin sign-in required"))
 	if h := w.Header().Get("WWW-Authenticate"); h != "" {
@@ -577,14 +583,17 @@ func TestSignInConfig(t *testing.T) {
 	expect(t, only.do("GET", "/auth/me", adminAuth(), nil), http.StatusUnauthorized, errBody("not signed in"))
 
 	both := newEnv(t, envOptions{oidc: oidcConfig(p), publicURL: testPublicURL})
-	expect(t, both.do("GET", "/auth/config", "", nil), http.StatusOK, `{"oidc":true,"basic":true}`+"\n")
+	expect(t, both.do("GET", "/auth/config", "", nil), http.StatusOK, `{"oidc":true,"basic":true,"mail":false}`+"\n")
 	w = both.do("GET", "/api/v1/admin/nodes", "", nil)
 	if h := w.Header().Get("WWW-Authenticate"); h != `Basic realm="ferun"` {
 		t.Fatalf("WWW-Authenticate %q", h)
 	}
 
 	basic := newEnv(t, envOptions{})
-	expect(t, basic.do("GET", "/auth/config", "", nil), http.StatusOK, `{"oidc":false,"basic":true}`+"\n")
+	expect(t, basic.do("GET", "/auth/config", "", nil), http.StatusOK, `{"oidc":false,"basic":true,"mail":false}`+"\n")
+	// With a mailer, invitations go to an address (ADR 0067).
+	basic.srv.cfg.Mailer = &fakeMailer{}
+	expect(t, basic.do("GET", "/auth/config", "", nil), http.StatusOK, `{"oidc":false,"basic":true,"mail":true}`+"\n")
 	expect(t, basic.do("GET", "/auth/me", adminAuth(), nil), http.StatusOK, `{"kind":"basic","username":"admin","admin":true,"method":"basic","projects":[],"accounts":[]}`+"\n")
 	expect(t, basic.do("GET", "/auth/me", "", nil), http.StatusUnauthorized, errBody("not signed in"))
 }

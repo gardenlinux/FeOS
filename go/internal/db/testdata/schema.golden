@@ -629,7 +629,9 @@ TABLE invitations
   COLUMN used_by uuid
   COLUMN used_at timestamp with time zone
   COLUMN account_id text
+  COLUMN email text
   CONSTRAINT CHECK ((((project_id IS NOT NULL) AND (account_id IS NULL) AND (role = ANY (ARRAY['read'::text, 'write'::text, 'admin'::text]))) OR ((account_id IS NOT NULL) AND (project_id IS NULL) AND (environment_id IS NULL) AND (role = ANY (ARRAY['member'::text, 'admin'::text])))))
+  CONSTRAINT CHECK (((email IS NULL) OR ((length(email) >= 3) AND (length(email) <= 254))))
   CONSTRAINT CHECK (((used_by IS NULL) OR (used_at IS NOT NULL)))
   CONSTRAINT FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
   CONSTRAINT FOREIGN KEY (environment_id) REFERENCES environments(id) ON DELETE CASCADE

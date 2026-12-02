@@ -44,6 +44,9 @@ export function SignIn({ config, next, notice, onSignedIn }) {
     return () => window.removeEventListener('pageshow', back);
   }, []);
   const oidc = !!(config && config.oidc);
+  // A sign-in for an invitation (ADR 0067): ferund signs in as the address
+  // the invitation was mailed to, so the address may stay empty.
+  const invite = (next || '').startsWith('/invite/');
   // Basic is the screen's way in only where there is no provider (a
   // machine of one's own); with a provider, Basic stays for scripts.
   const basic = !oidc && !!(config && config.basic);
@@ -59,22 +62,31 @@ export function SignIn({ config, next, notice, onSignedIn }) {
           </div>
         </div>
         {notice && <p className="notice small">{notice}</p>}
+        {oidc && invite && (
+          <div className="login-invite">
+            <div className="login-invite-title"><Icon name="ticket" size={15} /> You have an invitation</div>
+            <p className="small muted">
+              Sign in to accept it. With the address the invitation was mailed to you need not type it: FeRun asks for it.
+              Without an account yet, you choose a password on the way.
+            </p>
+          </div>)}
         {oidc && (
           <form action="/auth/login" method="get" onSubmit={(e) => {
             e.preventDefault();
             if (going) return;
-            if (!looksLikeEmail(email)) { setErr('Enter your e-mail address.'); return; }
-            rememberEmail(email.trim());
+            const typed = email.trim();
+            if (!(invite && !typed) && !looksLikeEmail(email)) { setErr('Enter your e-mail address.'); return; }
+            if (typed) rememberEmail(typed);
             setGoing(true);
-            window.location.assign(loginURL(next, email));
+            window.location.assign(loginURL(next, typed));
           }}>
-            <label htmlFor="signin-email">E-mail address</label>
-            <input id="signin-email" type="email" name="login_hint" value={email} autoFocus required readOnly={going}
+            <label htmlFor="signin-email">E-mail address{invite && <span className="muted"> (optional)</span>}</label>
+            <input id="signin-email" type="email" name="login_hint" value={email} autoFocus required={!invite} readOnly={going}
               autoComplete="username email" inputMode="email" placeholder="you@company.com"
               onChange={(e) => { setEmail(e.target.value); setErr(''); }} />
             <input type="hidden" name="next" value={next || '/'} />
             <button type="submit" className="primary" disabled={going} aria-busy={going}>
-              {going ? <><span className="spinner" aria-hidden="true" /> Signing in…</> : 'Sign in'}
+              {going ? <><span className="spinner" aria-hidden="true" /> Signing in…</> : invite ? 'Sign in and accept' : 'Sign in'}
             </button>
           </form>
         )}

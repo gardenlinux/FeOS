@@ -129,7 +129,8 @@ export default function App() {
     const id = setInterval(() => { reload().catch(() => {}); }, ME_POLL_MS);
     return () => clearInterval(id);
   }, [signedIn, reload]);
-  const meCtx = useMemo(() => ({ me: session.me || null, reload }), [session.me, reload]);
+  const meCtx = useMemo(() => ({ me: session.me || null, config: session.config || null, reload }),
+    [session.me, session.config, reload]);
 
   // The project the route acts as, set during render: the views' effects
   // run before this component's, and call the API at once.

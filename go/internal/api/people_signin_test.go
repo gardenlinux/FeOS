@@ -48,15 +48,26 @@ func sessionOf(t *testing.T, e *env, c *http.Cookie) store.UISession {
 	return sess
 }
 
-// Everyone the provider lets in gets a session: a person who is no
-// operator is recorded, sees their projects with their roles at /auth/me
-// and is refused the operators' routes; a disabled person loses their
-// sessions and gets none.
+// known records the person of claims, as a sign-in with an invitation
+// before did (ADR 0067).
+func known(t *testing.T, e *env, p *oidctest.Provider, claims map[string]any) {
+	t.Helper()
+	if _, err := e.st.UpsertPerson(context.Background(), p.Issuer, claims["sub"].(string), claims["email"].(string),
+		claims["name"].(string)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A person who is no operator and holds an invitation is recorded at
+// their first sign-in (ADR 0067), sees their projects with their roles at
+// /auth/me and is refused the operators' routes; a disabled person loses
+// their sessions and gets none.
 func TestSignInPerson(t *testing.T) {
 	t.Parallel()
 	p := oidctest.New(t, oidc.AlgRS256)
 	a, b := oidcEnvs(t, p, false)
-	sc := signIn(t, a, b, p, withSID(oidctest.UserClaims(), "sid-bob"))
+	tok := testInvitation(t, a, "")
+	sc := signInAt(t, a, b, p, withSID(oidctest.UserClaims(), "sid-bob"), "/invite/"+tok)
 	sess := sessionOf(t, a, sc)
 	if sess.Admin || sess.SID != "sid-bob" || sess.PersonID == uuid.Nil {
 		t.Fatalf("session %+v", sess)
@@ -141,6 +152,7 @@ func TestBackchannelLogout(t *testing.T) {
 	t.Parallel()
 	p := oidctest.New(t, oidc.AlgRS256)
 	a, b := oidcEnvs(t, p, false)
+	known(t, a, p, oidctest.UserClaims())
 	s1 := signIn(t, a, b, p, withSID(oidctest.UserClaims(), "sid-1"))
 	s1b := signIn(t, b, a, p, withSID(oidctest.UserClaims(), "sid-1"))
 	s2 := signIn(t, a, b, p, withSID(oidctest.AdminClaims(), "sid-2"))

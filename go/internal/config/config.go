@@ -198,6 +198,22 @@ type Config struct {
 	VisitorAuthURL string
 	// SessionTTL is the absolute lifetime of a UI session.
 	SessionTTL time.Duration
+	// OIDCSignupURL is the provider's door for an invited address that has
+	// no account yet (ADR 0067): ferund posts the address there and sends
+	// the person where the answer says, to make one. Empty: none, and the
+	// person signs in as the provider lets them.
+	OIDCSignupURL       string
+	OIDCSignupTokenFile string
+	// MailSMTPHost is the SMTP server ferund sends invitations through
+	// (ADR 0067); empty: ferund sends no mail, and an invitation is a link
+	// its maker passes on.
+	MailSMTPHost         string
+	MailSMTPPort         int
+	MailSMTPSecurity     string
+	MailSMTPUsername     string
+	MailSMTPPasswordFile string
+	MailFrom             string
+	MailFromName         string
 	// BootstrapToken becomes a token of the project "operator" while no
 	// project exists.
 	BootstrapToken string
@@ -343,6 +359,9 @@ func Default() Config {
 		OIDCScopes:                 []string{"openid", "profile", "email"},
 		OIDCAdminGroup:             "admins",
 		SessionTTL:                 12 * time.Hour,
+		MailSMTPPort:               587,
+		MailSMTPSecurity:           "starttls",
+		MailFromName:               "FeRun",
 		DefaultImage:               "ghcr.io/maltej/debian-ai:latest",
 		ImageBakes:                 true,
 		DefaultVCPUs:               2,
@@ -469,6 +488,19 @@ func registerServe(fs *flag.FlagSet, c *Config) *serveTexts {
 	fs.StringVar(&c.VisitorAuthURL, "visitor-auth-url", c.VisitorAuthURL,
 		"ferun-auth's URL (ADR 0054): where a visitor of a provider of kind ferun or oidc signs in; empty: no ferun-auth, and only providers of kind project")
 	fs.DurationVar(&c.SessionTTL, "session-ttl", c.SessionTTL, "lifetime of a UI session (absolute)")
+	fs.StringVar(&c.OIDCSignupURL, "oidc-signup-url", c.OIDCSignupURL,
+		"the provider's door for an invited address without an account (ADR 0067): ferund posts {email, next} with --oidc-signup-token-file as Bearer token and sends the person to the url it answers; empty: none")
+	fs.StringVar(&c.OIDCSignupTokenFile, "oidc-signup-token-file", c.OIDCSignupTokenFile,
+		"file of the Bearer token of --oidc-signup-url")
+	fs.StringVar(&c.MailSMTPHost, "mail-smtp-host", c.MailSMTPHost,
+		"the SMTP server ferund mails invitations through (ADR 0067); empty: ferund sends no mail")
+	fs.IntVar(&c.MailSMTPPort, "mail-smtp-port", c.MailSMTPPort, "the SMTP server's port")
+	fs.StringVar(&c.MailSMTPSecurity, "mail-smtp-security", c.MailSMTPSecurity,
+		"starttls (port 587), tls (TLS from the first byte, port 465) or none (a relay on the same host only)")
+	fs.StringVar(&c.MailSMTPUsername, "mail-smtp-username", c.MailSMTPUsername, "the SMTP account; empty: no authentication")
+	fs.StringVar(&c.MailSMTPPasswordFile, "mail-smtp-password-file", c.MailSMTPPasswordFile, "file of the SMTP account's password")
+	fs.StringVar(&c.MailFrom, "mail-from", c.MailFrom, "the address ferund's mails come from, e.g. noreply@fecore.dev; required with --mail-smtp-host")
+	fs.StringVar(&c.MailFromName, "mail-from-name", c.MailFromName, "the name ferund's mails come from")
 	fs.StringVar(&c.BootstrapToken, "bootstrap-token", c.BootstrapToken, "becomes a token of project operator when no project exists")
 	fs.Var((*listValue)(&c.MCPAllowedOrigins), "mcp-allowed-origins",
 		"comma-separated Origin allowlist of /mcp; empty: every request with an Origin is refused")
@@ -633,6 +665,34 @@ func (c *Config) Validate() error {
 	}
 	if c.SessionTTL <= 0 {
 		bad("--session-ttl must be positive")
+	}
+	if c.OIDCSignupURL != "" {
+		if u, err := url.Parse(c.OIDCSignupURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			bad("--oidc-signup-url %q is not an http(s) URL", c.OIDCSignupURL)
+		}
+		if c.OIDCIssuer == "" {
+			bad("--oidc-signup-url needs --oidc-issuer")
+		}
+		if c.OIDCSignupTokenFile == "" {
+			bad("--oidc-signup-token-file is required with --oidc-signup-url")
+		}
+	}
+	if c.MailSMTPHost != "" {
+		if c.MailSMTPPort <= 0 || c.MailSMTPPort > 65535 {
+			bad("--mail-smtp-port %d is not a port", c.MailSMTPPort)
+		}
+		if !slices.Contains([]string{"starttls", "tls", "none"}, c.MailSMTPSecurity) {
+			bad("--mail-smtp-security must be starttls, tls or none, got %q", c.MailSMTPSecurity)
+		}
+		if (c.MailSMTPUsername == "") != (c.MailSMTPPasswordFile == "") {
+			bad("--mail-smtp-username and --mail-smtp-password-file go together")
+		}
+		if a, err := mail.ParseAddress(c.MailFrom); err != nil || a.Address != c.MailFrom {
+			bad("--mail-from %q is not an e-mail address; required with --mail-smtp-host", c.MailFrom)
+		}
+		if c.PublicURL == "" {
+			bad("--public-url is required with --mail-smtp-host: the invitations' links name it")
+		}
 	}
 	if c.PodNetwork != PodNetworkRouted && c.PodNetwork != PodNetworkMesh {
 		if _, err := ParsePodNetwork(c.PodNetwork); err != nil {

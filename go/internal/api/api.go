@@ -217,6 +217,12 @@ type Ingress interface {
 
 // Config is the API's part of the instance's configuration.
 type Config struct {
+	// Mailer sends the invitations to an address (ADR 0067); nil: ferund
+	// sends no mail.
+	Mailer Mailer
+	// Signup is the provider's door for an invited address without an
+	// account (ADR 0067); nil: none.
+	Signup *Signup
 	// AdminUsers are the Basic credentials of the admin class (user →
 	// password); none: Basic is off.
 	AdminUsers map[string]string

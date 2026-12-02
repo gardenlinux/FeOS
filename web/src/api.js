@@ -131,6 +131,15 @@ function signedOut() {
   for (const fn of signedOutListeners) fn();
 }
 
+// invitationBody is a new invitation's request: the role, and only what
+// is set of an environment and an address (trimmed).
+export function invitationBody({ role, environment = '', email = '' }) {
+  const b = { role };
+  if (environment) b.environment = environment;
+  if (email && email.trim()) b.email = email.trim();
+  return b;
+}
+
 // loginURL is where an OIDC sign-in begins; ferund sends the browser back
 // to next (a local path) once it is done. An address goes on to the
 // provider as its login_hint, which picks the company or the password.
@@ -453,10 +462,11 @@ export const api = {
   deleteOwnProject: (name) => projectCall('DELETE', '/project', { name }),
   // Invitations: single-use links with a role and a scope, valid 7 days;
   // a new one answers its secret once ({id, token, url?, role,
-  // environment, expiresAt}).
+  // environment, expiresAt}), or, sent to an address (email, ADR 0067),
+  // none: the link is the mail's alone.
   listInvitations: () => projectCall('GET', '/project/invitations'),
-  createInvitation: ({ role, environment = '' }) =>
-    projectCall('POST', '/project/invitations', environment ? { role, environment } : { role }),
+  createInvitation: ({ role, environment = '', email = '' }) =>
+    projectCall('POST', '/project/invitations', invitationBody({ role, environment, email })),
   revokeInvitation: (id) => projectCall('DELETE', `/project/invitations/${enc(id)}`),
   // An invitation by its link's secret, for the person who opens it:
   // what it grants, a project's ({project, role, environment?,
@@ -623,7 +633,8 @@ export const api = {
   putAccountMember: (a, person, role) => sessionCall('PUT', `/accounts/${enc(a)}/members/${enc(person)}`, { role }),
   deleteAccountMember: (a, person) => sessionCall('DELETE', `/accounts/${enc(a)}/members/${enc(person)}`),
   listAccountInvitations: (a) => sessionCall('GET', `/accounts/${enc(a)}/invitations`),
-  createAccountInvitation: (a, { role }) => sessionCall('POST', `/accounts/${enc(a)}/invitations`, { role }),
+  createAccountInvitation: (a, { role, email = '' }) =>
+    sessionCall('POST', `/accounts/${enc(a)}/invitations`, invitationBody({ role, email })),
   revokeAccountInvitation: (a, id) => sessionCall('DELETE', `/accounts/${enc(a)}/invitations/${enc(id)}`),
   // Admin: every account ({name, title, reference, createdAt, madeBy,
   // closed, closedAt?, projects, members}), a new one, one's page, a

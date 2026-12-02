@@ -72,6 +72,7 @@ want is in [BACKLOG.md](BACKLOG.md).
 | [0063](0063-a-project-has-its-own-label.md) | A project has its own label, its environments `<environment>--<project>` | Accepted |
 | [0064](0064-a-postgres-addon-is-backed-up-through-its-node-and-kept-by-the-platform.md) | A postgres addon is backed up through its node, restored anywhere, and kept by the platform | Proposed |
 | [0065](0065-a-sandbox-expires-after-its-idle-time.md) | A sandbox expires after its idle time, and the store keeps only what something live reaches | Proposed |
+| [0067](0067-people-join-ferun-by-invitation.md) | People join FeRun by invitation, and an invitation is sent to an address | Accepted |
 
 ## Rules
 

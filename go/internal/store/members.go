@@ -158,6 +158,7 @@ type Invitation struct {
 	UsedBy          uuid.UUID // uuid.Nil: not used
 	UsedByName      string    // as read: the taker's name, else e-mail address
 	UsedAt          time.Time
+	Email           string // the address ferund mailed it to (ADR 0067), "" for a link passed on
 }
 
 // Open reports whether the invitation can still be used at now.
@@ -168,7 +169,8 @@ func (i Invitation) Account() bool { return i.AccountID != "" }
 
 const invitationCols = `i.hash, coalesce(i.project_id, ''), coalesce(i.account_id, ''), coalesce(a.title, ''),
 	i.environment_id, coalesce(e.name, ''), i.role, i.made_by, i.created_at,
-	i.expires_at, i.used_by, coalesce(nullif(u.name, ''), u.email, ''), i.used_at`
+	i.expires_at, i.used_by, coalesce(nullif(u.name, ''), u.email, ''), i.used_at,
+	coalesce(i.email, '')`
 
 // invitationJoins are the joins of invitationCols, after FROM's i.
 const invitationJoins = ` LEFT JOIN environments e ON e.id = i.environment_id LEFT JOIN people u ON u.id = i.used_by
@@ -179,7 +181,7 @@ func scanInvitation(row pgx.Row) (Invitation, error) {
 	var env, usedBy *uuid.UUID
 	var usedAt *time.Time
 	if err := row.Scan(&i.Hash, &i.ProjectID, &i.AccountID, &i.AccountTitle, &env, &i.EnvironmentName, &i.Role,
-		&i.MadeBy, &i.CreatedAt, &i.ExpiresAt, &usedBy, &i.UsedByName, &usedAt); err != nil {
+		&i.MadeBy, &i.CreatedAt, &i.ExpiresAt, &usedBy, &i.UsedByName, &usedAt, &i.Email); err != nil {
 		return Invitation{}, err
 	}
 	i.EnvironmentID, i.UsedBy, i.UsedAt = uuidOf(env), uuidOf(usedBy), timeOf(usedAt)
@@ -189,16 +191,17 @@ func scanInvitation(row pgx.Row) (Invitation, error) {
 // InsertInvitation stores an invitation by its hash, valid for ttl from
 // now() (the database's clock): to n.AccountID when it is set, else to
 // n.ProjectID or one of its environments. ErrNoRow when the project or the
-// account does not exist or the scope is not an environment of it.
+// account does not exist or the scope is not an environment of it. n.Email
+// is the address it is mailed to, "" for none.
 func (s *Store) InsertInvitation(ctx context.Context, n Invitation, ttl time.Duration) (Invitation, error) {
 	inv, err := scanInvitation(s.q.QueryRow(ctx, `WITH i AS (INSERT INTO invitations (hash, project_id, account_id,
-			environment_id, role, made_by, expires_at)
-		SELECT $1, $2, $7, $3, $4, $5, now() + make_interval(secs => $6)
+			environment_id, role, made_by, expires_at, email)
+		SELECT $1, $2, $7, $3, $4, $5, now() + make_interval(secs => $6), $8
 		WHERE $3::uuid IS NULL OR EXISTS (SELECT 1 FROM environments WHERE id = $3 AND owner = $2)
 		RETURNING *)
 		SELECT `+invitationCols+` FROM i`+invitationJoins,
 		n.Hash, nullString(n.ProjectID), nullUUID(n.EnvironmentID), n.Role, n.MadeBy, ttl.Seconds(),
-		nullString(n.AccountID)))
+		nullString(n.AccountID), nullString(n.Email)))
 	if errors.Is(err, pgx.ErrNoRows) || isForeignKeyViolation(err) {
 		return Invitation{}, ErrNoRow
 	}

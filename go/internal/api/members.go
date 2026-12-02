@@ -577,12 +577,14 @@ type invitationView struct {
 	UsedAt     string `json:"usedAt,omitempty"`
 	UsedBy     string `json:"usedBy,omitempty"`
 	UsedByName string `json:"usedByName,omitempty"`
+	// Email is the address ferund mailed it to (ADR 0067).
+	Email string `json:"email,omitempty"`
 }
 
 func invitationOf(i store.Invitation) invitationView {
 	v := invitationView{ID: i.Hash, grantView: grantView{Role: i.Role, Environment: idOrEmpty(i.EnvironmentID),
 		EnvironmentName: i.EnvironmentName}, MadeBy: i.MadeBy, CreatedAt: rfc3339(i.CreatedAt),
-		ExpiresAt: rfc3339(i.ExpiresAt), UsedAt: rfc3339(i.UsedAt), UsedByName: i.UsedByName}
+		ExpiresAt: rfc3339(i.ExpiresAt), UsedAt: rfc3339(i.UsedAt), UsedByName: i.UsedByName, Email: i.Email}
 	if i.UsedBy != uuid.Nil {
 		v.UsedBy = i.UsedBy.String()
 	}
@@ -593,15 +595,17 @@ func invitationOf(i store.Invitation) invitationView {
 func (s *server) inviteURL(token string) string { return s.cfg.PublicURL + "/invite/" + token }
 
 // createInvitation is POST /api/v1/project/invitations {role,
-// environment?}: a single-use link that gives whoever opens it signed in
-// the role on the project or the environment (its ID or name), valid for 7
-// days, by an admin of that scope. The answer holds the secret (token)
-// and the UI's page of it (url) once; only its hash is stored. FeRun
-// sends no mail: the admin passes the link on.
+// environment?, email?}: a single-use link that gives whoever opens it
+// signed in the role on the project or the environment (its ID or name),
+// valid for 7 days, by an admin of that scope; only its secret's hash is
+// stored. With email, ferund mails the link there (ADR 0067) and the
+// answer holds no secret; without, the answer holds the secret (token)
+// and the UI's page of it (url) once, and the admin passes the link on.
 func (s *server) createInvitation(w http.ResponseWriter, r *http.Request) error {
 	var req struct {
 		Role        string `json:"role"`
 		Environment string `json:"environment"`
+		Email       string `json:"email"`
 	}
 	if _, err := decodeJSON(r, &req); err != nil {
 		return err
@@ -615,6 +619,10 @@ func (s *server) createInvitation(w http.ResponseWriter, r *http.Request) error 
 	if _, ok := auth.ParseRole(req.Role); !ok {
 		return apierr.New(http.StatusBadRequest, "role must be read, write or admin, got %q", req.Role)
 	}
+	email, err := s.invitationEmail(req.Email)
+	if err != nil {
+		return err
+	}
 	secret, hash, err := mintProjectToken()
 	if err != nil {
 		return fmt.Errorf("invitation: %w", err)
@@ -626,7 +634,7 @@ func (s *server) createInvitation(w http.ResponseWriter, r *http.Request) error 
 		}
 		var err error
 		inv, err = tx.InsertInvitation(ctx, store.Invitation{Hash: hash, ProjectID: project, EnvironmentID: env,
-			Role: req.Role, MadeBy: auth.MadeBy(ctx)}, invitationTTL)
+			Role: req.Role, MadeBy: auth.MadeBy(ctx), Email: email}, invitationTTL)
 		if isNoRow(err) {
 			return errNoEnvironment()
 		}
@@ -635,11 +643,12 @@ func (s *server) createInvitation(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return passOr(err, "invitation")
 	}
-	return writeJSON(w, http.StatusCreated, struct {
-		invitationView
-		Token string `json:"token"`
-		URL   string `json:"url"`
-	}{invitationOf(inv), secret, s.inviteURL(secret)})
+	if email != "" {
+		if err := s.mailInvitation(ctx, inv, secret, t.Principal); err != nil {
+			return err
+		}
+	}
+	return s.invitationCreated(w, inv, secret)
 }
 
 // mayAdminScope checks admin on an invitation's scope: the project, or its

@@ -57,12 +57,14 @@ func (s *server) signInRoutes(public func(string, http.Handler)) {
 	}
 }
 
-// authConfig is GET /auth/config: the ways to sign in.
+// authConfig is GET /auth/config: the ways to sign in, and whether
+// ferund mails invitations (ADR 0067).
 func (s *server) authConfig(w http.ResponseWriter, _ *http.Request) error {
 	return writeJSON(w, http.StatusOK, struct {
 		OIDC  bool `json:"oidc"`
 		Basic bool `json:"basic"`
-	}{s.oidc != nil, len(s.cfg.AdminUsers) > 0})
+		Mail  bool `json:"mail"`
+	}{s.oidc != nil, len(s.cfg.AdminUsers) > 0, s.cfg.Mailer != nil})
 }
 
 // meProjects answers /auth/me's projects of a caller: for each project the
@@ -392,10 +394,27 @@ func (s *server) setSessionCookie(w http.ResponseWriter, value string, maxAge in
 
 // login is GET /auth/login?next=<path>: a new sign-in (state, nonce and a
 // PKCE verifier), recorded, its state in the ferun_login cookie, and the
-// browser sent to the provider.
+// browser sent to the provider. A sign-in for an open invitation that was
+// mailed to an address (next is its page, ADR 0067) signs in as that
+// address unless one was typed; when the provider has a signup door
+// (--oidc-signup-url) and says the address has no account yet, the browser
+// goes there first and comes back here once it has one.
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	next := localPath(r.URL.Query().Get("next"))
 	hint := loginHint(r.URL.Query().Get("login_hint"))
+	if inv, open := s.openInvitation(r.Context(), next); open && inv.Email != "" && hint == "" {
+		hint = loginHint(inv.Email)
+		if s.cfg.Signup != nil && hint != "" {
+			back := s.cfg.PublicURL + "/auth/login?" + url.Values{"next": {next}}.Encode()
+			to, err := s.cfg.Signup.signupURL(r.Context(), inv.Email, back)
+			if err != nil {
+				s.log.Warn("sign-in: the provider's signup", "err", err)
+			} else if to != "" {
+				http.Redirect(w, r, to, http.StatusFound)
+				return
+			}
+		}
+	}
 	d, err := s.oidc.Discovery(r.Context())
 	if err != nil {
 		s.log.Warn("sign-in: the provider's discovery failed", "err", err)
@@ -463,9 +482,12 @@ func loginHint(v string) string {
 // callback is GET /auth/callback: the provider's answer. The state must be
 // the browser's (ferun_login) and a sign-in begun less than 10 minutes ago
 // (taken once); the code is exchanged, the ID token verified, userinfo
-// read, and the person recorded (people). Everyone gets a session, an
-// operator's marked admin, and goes on to where the sign-in began; a
-// person an operator disabled gets a page that says so, and no session.
+// read, and the person recorded (people): one FeRun knows, an operator,
+// or someone whose sign-in began on an open invitation's page (ADR 0067);
+// anyone else gets a page that says FeRun is by invitation, and no
+// session. A session goes on to where the sign-in began, an operator's
+// marked admin; a person an operator disabled gets a page that says so,
+// and no session.
 func (s *server) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	again := "/auth/login"
@@ -543,6 +565,27 @@ func (s *server) callback(w http.ResponseWriter, r *http.Request) {
 	if who == "" {
 		who = p.Username
 	}
+	out := "/"
+	if d.EndSessionEndpoint != "" {
+		out = d.EndSessionEndpoint
+	}
+	// ADR 0067: people join by invitation. Someone FeRun does not know
+	// becomes a person only holding an open invitation, or as an operator.
+	switch ok, err := s.mayJoin(r.Context(), s.cfg.OIDC.Issuer, p.Sub, operator, login.Next); {
+	case err != nil:
+		s.log.Warn("sign-in: read the person", "err", err)
+		page(w, http.StatusInternalServerError, "Sign-in failed", "FeRun could not read the sign-in. Try again.", again, "Start again")
+		return
+	case !ok:
+		s.log.Info("sign-in refused: no invitation", "sub", p.Sub, "email", p.Email)
+		s.record(r.Context(), store.ActivityRow{Kind: "sign_in_refused", Category: activity.CategoryCredential,
+			Name: "sign-in refused: " + who, Detail: detail(map[string]any{"sub": p.Sub, "email": p.Email,
+				"reason": "no invitation"})})
+		page(w, http.StatusForbidden, "FeRun is by invitation",
+			"There is no FeRun account for "+who+". People join FeRun by invitation: ask the admin of a project "+
+				"to invite you, and open the link in their mail.", out, "Sign out")
+		return
+	}
 	pr, err := s.st.UpsertPerson(r.Context(), s.cfg.OIDC.Issuer, p.Sub, p.Email, p.Name)
 	if err != nil {
 		s.log.Warn("sign-in: record the person", "err", err)
@@ -551,10 +594,6 @@ func (s *server) callback(w http.ResponseWriter, r *http.Request) {
 	}
 	if pr.Disabled() {
 		s.log.Info("sign-in refused: the person is disabled", "person", pr.ID, "sub", p.Sub, "email", p.Email)
-		out := "/"
-		if d.EndSessionEndpoint != "" {
-			out = d.EndSessionEndpoint
-		}
 		page(w, http.StatusForbidden, "No access", "Your account "+who+" is disabled in FeRun.", out, "Sign out")
 		return
 	}

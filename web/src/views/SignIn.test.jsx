@@ -25,6 +25,17 @@ describe('SignIn', () => {
     expect(out).not.toContain('Signing in');
   });
 
+  it('for an invitation: says so, and the address may stay empty (ADR 0067)', () => {
+    const out = renderToStaticMarkup(<SignIn config={{ oidc: true }} next="/invite/s3cr3t" onSignedIn={() => {}} />);
+    expect(out).toContain('You have an invitation');
+    expect(out).toContain('Sign in and accept');
+    expect(out).toContain('(optional)');
+    expect(out).not.toMatch(/name="login_hint"[^>]*required/);
+    const plain = render({ oidc: true });
+    expect(plain).not.toContain('You have an invitation');
+    expect(plain).toMatch(/name="login_hint"[^>]*required/);
+  });
+
   it('checks the address before it goes on', () => {
     expect(looksLikeEmail('ann@example.com')).toBe(true);
     expect(looksLikeEmail(' ann@example.com ')).toBe(true);

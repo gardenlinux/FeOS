@@ -469,6 +469,9 @@ tr:hover .iconbtn { opacity: 1; }
 .createpanel { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0 10px; }
 .createpanel input { flex: 1; min-width: 160px; }
 .createpanel input.num { flex: 0 0 96px; min-width: 0; }
+.createpanel input[type="email"] { flex: 1 1 240px; }
+.invite-help { margin: -4px 0 10px; max-width: 70ch; }
+.sent-note { color: var(--ok); margin: 6px 0 10px; display: flex; align-items: center; gap: 6px; }
 
 /* ------------------------------------------------------------- tokens -- */
 .token-once {
@@ -704,6 +707,10 @@ tr:hover .iconbtn { opacity: 1; }
 }
 .login-card button.primary:hover { filter: brightness(1.08); background: var(--accent); }
 .login-card .error, .login-card .notice { margin-top: 14px; }
+.login-invite { margin: 4px 0 16px; padding: 12px 14px; border-radius: var(--radius-sm); background: var(--accent-dim);
+  border: 1px solid rgba(var(--accent-rgb), .3); }
+.login-invite-title { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--accent); }
+.login-invite p { margin: 6px 0 0; }
 .login-card button.primary:disabled { opacity: .85; cursor: progress; filter: none; }
 .spinner {
   width: 16px; height: 16px; border-radius: 50%; flex: none;

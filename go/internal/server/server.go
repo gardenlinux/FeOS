@@ -73,6 +73,7 @@ import (
 	ingresssvc "github.com/gardenlinux/feos/go/internal/ingress/service"
 	"github.com/gardenlinux/feos/go/internal/ingress/table"
 	"github.com/gardenlinux/feos/go/internal/leader"
+	"github.com/gardenlinux/feos/go/internal/mail"
 	"github.com/gardenlinux/feos/go/internal/mcpsrv"
 	"github.com/gardenlinux/feos/go/internal/mesh"
 	"github.com/gardenlinux/feos/go/internal/model"
@@ -255,6 +256,32 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (_ *Instance,
 			return nil, errors.New("--oidc-client-secret-file: the file is empty")
 		}
 	}
+	var signup *api.Signup
+	if cfg.OIDCSignupURL != "" {
+		tok, err := os.ReadFile(cfg.OIDCSignupTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("--oidc-signup-token-file: %w", err)
+		}
+		signup = &api.Signup{URL: cfg.OIDCSignupURL, Token: strings.TrimSpace(string(tok))}
+		if signup.Token == "" {
+			return nil, errors.New("--oidc-signup-token-file: the file is empty")
+		}
+	}
+	var mailer api.Mailer
+	if cfg.MailSMTPHost != "" {
+		m := &mail.SMTP{Host: cfg.MailSMTPHost, Port: cfg.MailSMTPPort, Security: cfg.MailSMTPSecurity,
+			Username: cfg.MailSMTPUsername, From: cfg.MailFrom, FromName: cfg.MailFromName}
+		if cfg.MailSMTPPasswordFile != "" {
+			pw, err := os.ReadFile(cfg.MailSMTPPasswordFile)
+			if err != nil {
+				return nil, fmt.Errorf("--mail-smtp-password-file: %w", err)
+			}
+			if m.Password = strings.TrimSpace(string(pw)); m.Password == "" {
+				return nil, errors.New("--mail-smtp-password-file: the file is empty")
+			}
+		}
+		mailer = m
+	}
 	if i.Issuer, err = pki.LoadIssuer(cfg.CADir, cfg.TrustDomain); err != nil {
 		return nil, fmt.Errorf("load the issuer from %s: %w", cfg.CADir, err)
 	}
@@ -406,6 +433,7 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (_ *Instance,
 	i.Elector.Register(i.Runner.Loops()...)
 	i.handler = api.New(api.Config{
 		AdminUsers: cfg.AdminUsers, DenyPrefixes: cfg.DenyPrefixes, InstanceID: i.id, PreparationWaitMs: config.PreparationBudget.Milliseconds(),
+		Mailer: mailer, Signup: signup,
 		PublicURL: cfg.PublicURL, OIDC: oidc, APIAudience: cfg.APIAudience, SessionTTL: cfg.SessionTTL, DefaultImage: cfg.DefaultImage,
 		DefaultVCPUs: cfg.DefaultVCPUs, DefaultMemoryMiB: cfg.DefaultMemoryMiB, JoinTokenTTL: config.JoinTokenTTL,
 		SandboxExpiresAfterIdle: cfg.SandboxExpiresAfterIdle,

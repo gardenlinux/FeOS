@@ -593,18 +593,25 @@ function ScopeRoleFields({ role, setRole, env, setEnv, envs, max }) {
 }
 
 // Invitations are single-use links of a project or an account (ADR
-// 0059): made with a role (and for a project a scope, envs), shown once,
-// valid for 7 days. FeRun sends no mail: the admin passes the link on.
-// list, create and revoke are the calls of the scope; roles the roles it
-// offers (a project's never above role, the maker's).
+// 0059): made with a role (and for a project a scope, envs), valid for 7
+// days. Where ferund sends mail (/auth/config), an invitation goes to an
+// address and its link is the mail's alone (ADR 0067); without an
+// address, the link is shown once and the admin passes it on. list,
+// create and revoke are the calls of the scope; roles the roles it offers
+// (a project's never above role, the maker's).
 export function Invitations({ envs = null, role: myRole = 'admin', roles = null, list: listCall, create, revoke, what = 'project' }) {
   const offered = roles || grantableRoles(myRole);
+  const { config } = useMe();
+  const mail = !!(config && config.mail);
   const [list, setList] = useState(null);
   const [err, setErr] = useState('');
   const [missing, setMissing] = useState(false);
   const [role, setRole] = useState(offered[0] || 'read');
   const [env, setEnv] = useState('');
+  const [email, setEmail] = useState('');
+  const [busy, setBusy] = useState(false);
   const [fresh, setFresh] = useState(null);
+  const [sent, setSent] = useState('');
   const [armed, arm, disarm] = useArm();
   useNow(30000);
 
@@ -631,24 +638,52 @@ export function Invitations({ envs = null, role: myRole = 'admin', roles = null,
         <>
           <form className="createpanel" onSubmit={async (e) => {
             e.preventDefault();
+            if (busy) return;
             setErr('');
+            setSent('');
+            setFresh(null);
+            setBusy(true);
+            const to = mail ? email.trim() : '';
             try {
-              const inv = await create(envs ? { role, environment: env } : { role });
-              setFresh(inv);
+              const inv = await create(envs ? { role, environment: env, email: to } : { role, email: to });
+              if (inv && inv.email) {
+                setSent(inv.email);
+                setEmail('');
+              } else {
+                setFresh(inv);
+              }
               await refresh();
             } catch (e2) {
               setErr(e2.message);
+            } finally {
+              setBusy(false);
             }
           }}>
-            <span className="muted small">Invite as</span>
+            {mail && (
+              <input type="email" value={email} aria-label="e-mail address" placeholder="name@company.com"
+                autoComplete="off" inputMode="email" onChange={(e) => setEmail(e.target.value)} />)}
+            <span className="muted small">as</span>
             {envs
               ? <ScopeRoleFields role={role} setRole={setRole} env={env} setEnv={setEnv} envs={envs} max={myRole} />
               : (
                 <select value={role} aria-label="role" onChange={(e) => setRole(e.target.value)}>
                   {offered.map((r) => <option key={r} value={r}>{r}</option>)}
                 </select>)}
-            <button type="submit" className="primary"><Icon name="plus" size={14} /> Make a link</button>
+            <button type="submit" className="primary" disabled={busy} aria-busy={busy}>
+              {mail && email.trim()
+                ? <><Icon name="send" size={14} /> {busy ? 'Sending…' : 'Send invitation'}</>
+                : <><Icon name="plus" size={14} /> Make a link</>}
+            </button>
           </form>
+          {mail && (
+            <p className="muted small invite-help">
+              FeRun mails the link to the address. People without an account choose a password on the way; a company&apos;s
+              people sign in with their company account. Leave the address empty for a link you pass on yourself.
+            </p>)}
+          {sent && (
+            <p className="sent-note small" role="status">
+              <Icon name="check" size={13} /> Invitation sent to <span className="strong">{sent}</span>. The link works once, for 7 days.
+            </p>)}
           {fresh && (
             <Secret value={inviteLink(origin, fresh)}
               title={`Invitation as ${fresh.role || role} on ${envs ? scopeLabel(fresh.environment, envs) : `the ${what}`}`}
@@ -661,13 +696,14 @@ export function Invitations({ envs = null, role: myRole = 'admin', roles = null,
           <ErrBox error={err} />
           <div className="tblwrap"><table className="tbl">
             <thead>
-              <tr><th>role</th>{envs && <th>on</th>}<th>state</th><th className="col-when">made</th><th className="col-when">expires</th><th className="col-quick" /></tr>
+              <tr><th>sent to</th><th>role</th>{envs && <th>on</th>}<th>state</th><th className="col-when">made</th><th className="col-when">expires</th><th className="col-quick" /></tr>
             </thead>
             <tbody>
               {(list || []).map((inv) => {
                 const st = invitationState(inv);
                 return (
                   <tr key={inv.id} className={st === 'open' ? '' : 'dim'}>
+                    <td className="small">{inv.email ? <span className="mono">{inv.email}</span> : <span className="muted">link</span>}</td>
                     <td><RoleBadge role={inv.role} /></td>
                     {envs && <td className="small">{scopeOf(inv)}</td>}
                     <td className="small">

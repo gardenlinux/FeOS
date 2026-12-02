@@ -74,7 +74,9 @@ Two things outside FeRun shape the decision:
   FeRun matches a person by an address. A person is never deleted.
 - Everyone the provider lets in may sign in and gets a session. Whom
   the provider lets in, and to which products, is the provider's
-  (FeCode's ADR 0020). The operators are the members of the operators'
+  (FeCode's ADR 0020). *Amended by ADR 0067: someone FeRun does not
+  know becomes a person only with an open invitation, or as an
+  operator.* The operators are the members of the operators'
   group of the provider's `groups` claim; their session is marked as an
   operator's.
 - A session keeps the provider's session ID (the ID token's `sid`), and
@@ -147,7 +149,8 @@ Two things outside FeRun shape the decision:
   by an admin of that scope, valid for seven days, its secret stored as
   a hash. The signed-in person who opens it first gets the grant, or
   keeps the higher role they hold there; nobody else can use it after.
-  FeRun sends no mail: the admin passes the link on. Only a member is
+  FeRun sends no mail: the admin passes the link on. *Amended by ADR
+  0067: an invitation may be sent to an address, and ferund mails it.* Only a member is
   given a grant directly; a person joins by an invitation.
 - A member may leave a project, giving up every grant in it, unless they
   are its last admin.

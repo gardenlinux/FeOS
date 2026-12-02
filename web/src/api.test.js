@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  ApiError, api, auth, basicHeader, forgetOldTokens, getBasic, labelQuery, loginURL, notAvailable, onSignedOut,
+  ApiError, api, auth, basicHeader, forgetOldTokens, getBasic, invitationBody, labelQuery, loginURL, notAvailable, onSignedOut,
   request, setActiveProject, setBasic,
 } from './api.js';
 import { fixture, requestOf, serveFixtures } from './testing/ferun.js';
@@ -69,6 +69,13 @@ describe('request', () => {
 });
 
 describe('sign-in', () => {
+  it('invitationBody sends only what is set, the address trimmed', () => {
+    expect(invitationBody({ role: 'read' })).toEqual({ role: 'read' });
+    expect(invitationBody({ role: 'write', environment: 'prod', email: ' ann@example.com ' }))
+      .toEqual({ role: 'write', environment: 'prod', email: 'ann@example.com' });
+    expect(invitationBody({ role: 'read', email: '  ' })).toEqual({ role: 'read' });
+  });
+
   it('loginURL carries the path to return to', () => {
     expect(loginURL('/projects/acme/sandboxes?x=1')).toBe('/auth/login?next=%2Fprojects%2Facme%2Fsandboxes%3Fx%3D1');
     expect(loginURL('')).toBe('/auth/login?next=%2F');

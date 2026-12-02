@@ -616,19 +616,25 @@ func (s *server) listAccountInvitations(w http.ResponseWriter, r *http.Request) 
 }
 
 // createAccountInvitation is POST /api/v1/accounts/{account}/invitations
-// {role}: a single-use link that makes whoever opens it signed in one of
-// the account's people with the role (member or admin), valid for 7 days,
-// by an admin of the account (default's: an operator, and for the role
-// member only). A closed account may invite. The answer holds the secret
-// and the UI's page of it once.
+// {role, email?}: a single-use link that makes whoever opens it signed in
+// one of the account's people with the role (member or admin), valid for 7
+// days, by an admin of the account (default's: an operator, and for the
+// role member only). A closed account may invite. With email, ferund mails
+// the link there (ADR 0067); without, the answer holds the secret and the
+// UI's page of it once.
 func (s *server) createAccountInvitation(w http.ResponseWriter, r *http.Request) error {
 	var req struct {
-		Role string `json:"role"`
+		Role  string `json:"role"`
+		Email string `json:"email"`
 	}
 	if _, err := decodeJSON(r, &req); err != nil {
 		return err
 	}
 	if err := accountRoleOf(req.Role); err != nil {
+		return err
+	}
+	email, err := s.invitationEmail(req.Email)
+	if err != nil {
 		return err
 	}
 	ctx, sess, name := r.Context(), personSession(r), r.PathValue("account")
@@ -646,7 +652,7 @@ func (s *server) createAccountInvitation(w http.ResponseWriter, r *http.Request)
 		}
 		var err error
 		inv, err = tx.InsertInvitation(ctx, store.Invitation{Hash: hash, AccountID: name, Role: req.Role,
-			MadeBy: sessionPrincipal(sess).String()}, invitationTTL)
+			MadeBy: sessionPrincipal(sess).String(), Email: email}, invitationTTL)
 		if isNoRow(err) {
 			return errNoAccount()
 		}
@@ -655,11 +661,12 @@ func (s *server) createAccountInvitation(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		return passOr(err, "invitation")
 	}
-	return writeJSON(w, http.StatusCreated, struct {
-		invitationView
-		Token string `json:"token"`
-		URL   string `json:"url"`
-	}{invitationOf(inv), secret, s.inviteURL(secret)})
+	if email != "" {
+		if err := s.mailInvitation(ctx, inv, secret, sessionPrincipal(sess)); err != nil {
+			return err
+		}
+	}
+	return s.invitationCreated(w, inv, secret)
 }
 
 // revokeAccountInvitation is DELETE

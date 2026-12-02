@@ -83,6 +83,7 @@ export const KIND_LABEL = {
   account_member_set: 'account member set',
   account_member_removed: 'account member removed',
   sign_in: 'signed in',
+  sign_in_refused: 'sign-in refused',
   // feosd
   pod_state: 'pod state changed',
   node_started: 'feosd started',
