@@ -178,6 +178,9 @@ func (s *server) mailInvitation(ctx context.Context, inv store.Invitation, secre
 		if m.Account == "" {
 			m.Account = inv.AccountID
 		}
+		// default's people are everyone an operator let in: the
+		// invitation is to FeRun itself.
+		m.Platform = inv.AccountID == store.DefaultAccount
 	}
 	msg, err := m.Message()
 	if err == nil {

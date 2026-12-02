@@ -40,9 +40,15 @@ for an invite of its own before it made them a password.
 - A person FeRun knows signs in as before, invitation or not. A
   refusal is recorded in the activity (`sign_in_refused`), with the
   subject and address, never a token.
+- **An invitation to FeRun itself**, without a project, is an
+  operator's invitation to the account `default` as `member` (ADR
+  0059): the person comes in with no project and makes projects of
+  their own there (with `--project-creation people`). The console
+  offers it on the operators' People page, "Invite people to FeRun";
+  its mail says "invited you to FeRun".
 - There is no switch for the old behaviour. An installation that wants
-  open sign-up makes an operator's invitation to the account `default`
-  and passes the link on.
+  open sign-up makes such an invitation without an address and passes
+  the link on.
 - Nothing matches a person by address: whoever holds the link takes the
   invitation, as ADR 0031 has it. The address only says where the link
   went.
@@ -62,12 +68,14 @@ for an invite of its own before it made them a password.
   address is then 409. `/auth/config` says `mail: true|false`, and the
   console offers the address field only where it is true.
 - The mail is plain text with an HTML part beside it. The HTML loads
-  nothing from outside (the mark goes inline, `cid:`), uses the
-  console's light colours with its dark ones for a reader in dark mode,
-  and has no page background or tinted areas, which mail programs in
-  dark mode turn grey on their own. It names who invited, the scope and
-  the role, what the role allows, how the person signs in, and until
-  when the link works.
+  nothing from outside (the mark goes inline, `cid:`) and uses the
+  console's light colours on white. It claims no dark mode: mail
+  programs in dark mode darken it on their own, and only white turns
+  black cleanly (Outlook on a phone paints every background grey once a
+  mail says it brings dark colours), so the page and the card are white
+  and nothing else is tinted. It names who invited, the scope and the
+  role, what the role allows, how the person signs in, and until when
+  the link works.
 
 ### Signing in with an invitation
 

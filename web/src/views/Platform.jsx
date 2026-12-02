@@ -8,6 +8,7 @@ import { Ago, ArmButton, CopyBtn, ErrBox, LiveBadge, useArm, useNow, usePoll } f
 import { fmtDateTime } from '../format.js';
 import { useMe } from '../people.js';
 import { JoinTokenForm } from './JoinTokens.jsx';
+import { Invitations } from './People.jsx';
 import { certTone, ingressRows, issuerHost, peopleRows, seenWithin } from './platformData.js';
 import { Dot, DotWord, Fact, PageHead } from './platformParts.jsx';
 
@@ -161,6 +162,12 @@ const STATES = [
 // first: an operator disables or enables a person, with two clicks. A
 // disabled person's sessions end at once and they sign in no more; their
 // grants stay, so enabling restores what they had.
+// An operator's invitations to FeRun itself: to the account default as
+// member, so the person makes projects of their own (ADR 0059, ADR 0067).
+const listFeRunInvitations = () => api.listAccountInvitations('default');
+const createFeRunInvitation = (b) => api.createAccountInvitation('default', b);
+const revokeFeRunInvitation = (id) => api.revokeAccountInvitation('default', id);
+
 export function PlatformPeople() {
   const { me } = useMe();
   const [people, setPeople] = useState(null);
@@ -202,6 +209,11 @@ export function PlatformPeople() {
           <Fact n={seenWithin(all, 7 * 24 * 3600 * 1000, now)}>seen in the last 7 days</Fact>
           <Fact className={disabled ? 'warn' : ''} n={disabled}>disabled</Fact>
         </>} />
+
+      <Invitations title="Invite people to FeRun" roles={['member']} what="account default"
+        intro={'People join FeRun by invitation. Whoever you invite here gets no project: they make projects of their own '
+          + '(on the account default, which FeRun charges). To share a project, invite from the project\'s Members.'}
+        list={listFeRunInvitations} create={createFeRunInvitation} revoke={revokeFeRunInvitation} />
 
       <section className="pane">
         <div className="pane-toolbar">

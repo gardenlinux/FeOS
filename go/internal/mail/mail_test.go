@@ -53,6 +53,13 @@ func TestInvitationWords(t *testing.T) {
 	if got := i.what(); got != "the environment prod of the project kino" {
 		t.Errorf("what %q", got)
 	}
+	p := Invitation{Account: "default", Role: "member", Platform: true, InviterName: "Op"}
+	if p.subject() != "Op invited you to FeRun" || p.what() != "FeRun" || !strings.Contains(p.text(), "Op has invited you to FeRun. You make projects of your own") {
+		t.Errorf("platform: %q %q\n%s", p.subject(), p.what(), p.text())
+	}
+	if m, err := p.Message(); err != nil || strings.Contains(m.HTML, "You join as") {
+		t.Errorf("platform HTML names a role: %v", err)
+	}
 	i = Invitation{Account: "Platform", Role: "member"}
 	if got := i.what(); got != "the account Platform" || i.name() != "Platform" {
 		t.Errorf("account: %q %q", got, i.name())
@@ -126,7 +133,7 @@ func TestComposeInvitation(t *testing.T) {
 			t.Errorf("text lacks %q:\n%s", want, text)
 		}
 	}
-	for _, want := range []string{`src="cid:ferun-mark@ferun"`, `src="cid:ferun-mark-dark@ferun"`, "prefers-color-scheme: dark", `href="https://run.example/invite/s3cr3t"`,
+	for _, want := range []string{`src="cid:ferun-mark@ferun"`, `href="https://run.example/invite/s3cr3t"`,
 		"Bob Builder invited you to the project kino", ">write</strong>"} {
 		if !strings.Contains(html, want) {
 			t.Errorf("HTML lacks %q", want)
@@ -146,7 +153,6 @@ func TestComposeInvitation(t *testing.T) {
 		t.Error("the mark is empty")
 	}
 	if p := os.Getenv("FERUN_MAIL_PREVIEW"); p != "" {
-		html = strings.ReplaceAll(html, "cid:ferun-mark-dark@ferun", "ferun-mark-dark.png")
 		_ = os.WriteFile(p, []byte(strings.ReplaceAll(html, "cid:ferun-mark@ferun", "ferun-mark.png")), 0o644)
 	}
 }

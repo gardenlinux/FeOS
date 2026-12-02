@@ -33,3 +33,16 @@ describe('Invitations', () => {
     expect(out).toContain('Make a link');
   });
 });
+
+describe('PlatformPeople', () => {
+  it('lets an operator invite people to FeRun itself, without a project', async () => {
+    const { PlatformPeople } = await import('./Platform.jsx');
+    const out = renderToStaticMarkup(
+      <MeContext.Provider value={ctx(true)}><PlatformPeople navigate={() => {}} /></MeContext.Provider>,
+    );
+    expect(out).toContain('Invite people to FeRun');
+    expect(out).toContain('make projects of their own');
+    expect(out).toContain('type="email"');
+    expect(out).not.toContain('aria-label="role"');
+  });
+});

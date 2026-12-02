@@ -599,7 +599,8 @@ function ScopeRoleFields({ role, setRole, env, setEnv, envs, max }) {
 // address, the link is shown once and the admin passes it on. list,
 // create and revoke are the calls of the scope; roles the roles it offers
 // (a project's never above role, the maker's).
-export function Invitations({ envs = null, role: myRole = 'admin', roles = null, list: listCall, create, revoke, what = 'project' }) {
+export function Invitations({ envs = null, role: myRole = 'admin', roles = null, list: listCall, create, revoke, what = 'project',
+  title = 'Invitations', intro = null }) {
   const offered = roles || grantableRoles(myRole);
   const { config } = useMe();
   const mail = !!(config && config.mail);
@@ -631,8 +632,9 @@ export function Invitations({ envs = null, role: myRole = 'admin', roles = null,
   return (
     <section className="pane">
       <div className="pane-toolbar">
-        <h2><Icon name="ticket" size={15} /> Invitations {!missing && <span className="count">{list ? list.length : '…'}</span>}</h2>
+        <h2><Icon name="ticket" size={15} /> {title} {!missing && <span className="count">{list ? list.length : '…'}</span>}</h2>
       </div>
+      {intro && <p className="muted small invite-help">{intro}</p>}
       {missing && <NotAvailable what="Invitations" />}
       {!missing && (
         <>
@@ -662,10 +664,10 @@ export function Invitations({ envs = null, role: myRole = 'admin', roles = null,
             {mail && (
               <input type="email" value={email} aria-label="e-mail address" placeholder="name@company.com"
                 autoComplete="off" inputMode="email" onChange={(e) => setEmail(e.target.value)} />)}
-            <span className="muted small">as</span>
+            {(envs || offered.length > 1) && <span className="muted small">as</span>}
             {envs
               ? <ScopeRoleFields role={role} setRole={setRole} env={env} setEnv={setEnv} envs={envs} max={myRole} />
-              : (
+              : offered.length > 1 && (
                 <select value={role} aria-label="role" onChange={(e) => setRole(e.target.value)}>
                   {offered.map((r) => <option key={r} value={r}>{r}</option>)}
                 </select>)}

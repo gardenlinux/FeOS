@@ -147,13 +147,13 @@ func TestInvitationByMail(t *testing.T) {
 	}
 	m.err = nil
 
-	// An account's invitation, by an operator, names the account.
+	// An operator's invitation to the account default is to FeRun itself.
 	op := w.person(t, "op", true)
 	resp = e.serve(as(op, "", "POST", "/api/v1/accounts/"+store.DefaultAccount+"/invitations",
 		map[string]string{"role": "member", "email": "carol@example.com"}))
 	expect(t, resp, http.StatusCreated, "")
-	if sent := m.last(t); sent.To != "carol@example.com" || !strings.Contains(sent.Text, "the account ") ||
-		!strings.HasPrefix(sent.Subject, "op invited you to ") {
+	if sent := m.last(t); sent.To != "carol@example.com" || !strings.Contains(sent.Text, "op has invited you to FeRun.") ||
+		sent.Subject != "op invited you to FeRun" {
 		t.Fatalf("account mail %q %q\n%s", sent.To, sent.Subject, sent.Text)
 	}
 }
