@@ -10,7 +10,11 @@
 #                 versions before stay: a pod resumes and restores only with
 #                 the Firecracker it was suspended with
 #   run diskd     diskd, configured by DISKD_ARGS and the S3 variables
-#   run feosd     feosd, configured by the ConfigMap feos-node
+#   run feosd     feosd, configured by the ConfigMap feos-node; its join
+#                 token is the key of the join Secret named after the
+#                 node, or the file JOIN_TOKEN_FILE names, and with
+#                 JOIN_ROOT_FILE a token that the control plane reviews
+#                 (ADR 0068)
 set -eu
 
 log() { echo "run: $*"; }
@@ -51,7 +55,10 @@ feosd)
 		--control-plane "$CONTROL_PLANE" \
 		--control-plane-name "$CONTROL_PLANE_NAME" \
 		--trust-domain "$TRUST_DOMAIN" \
-		--join-token-file "/join/$NODE_NAME"
+		--join-token-file "${JOIN_TOKEN_FILE:-/join/$NODE_NAME}"
+	if [ -n "${JOIN_ROOT_FILE:-}" ]; then
+		set -- "$@" --join-root-file "$JOIN_ROOT_FILE"
+	fi
 	for prefix in ${DENY_PREFIXES:-}; do
 		set -- "$@" --deny-prefix "$prefix"
 	done

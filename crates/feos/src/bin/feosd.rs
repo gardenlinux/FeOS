@@ -23,7 +23,7 @@ const USAGE: &str = "usage: feosd [--tcp ADDRESS] [--self-upgrade] [--pod-prefix
              [--suspend-on-stop]
              [--stop-grace SECONDS]
              [--control-plane HOST:PORT [--control-plane-name NAME]
-              [--trust-domain NAME] [--join-token-file PATH] [--node-dir PATH]
+              [--trust-domain NAME] [--join-token-file PATH] [--join-root-file PATH] [--node-dir PATH]
               [--node-name NAME] [--mesh-port PORT] [--mesh-address ADDRESS]]
        feosd --hand-over-vms --vms-cgroup PATH
        feosd --version
@@ -85,6 +85,10 @@ const USAGE: &str = "usage: feosd [--tcp ADDRESS] [--self-upgrade] [--pod-prefix
                            by default
   --join-token-file PATH   the join token, read while the node has not joined;
                            /etc/feos/join-token by default
+  --join-root-file PATH    the control plane's root, PEM: the token file then
+                           holds a bearer token that the control plane
+                           reviews, such as the pod's service account token,
+                           read at every attempt, and the root is the pin
   --node-dir PATH          the node's key, certificate and trust bundle, and the
                            mesh's key and peers in mesh/; /var/lib/feos/node by
                            default
@@ -130,6 +134,7 @@ impl Args {
         let mut control_plane_name = None;
         let mut trust_domain = None;
         let mut join_token_file = None;
+        let mut join_root_file = None;
         let mut node_dir = None;
         let mut node_name = None;
         let mut mesh_port = None;
@@ -210,6 +215,7 @@ impl Args {
                 "--control-plane-name" => control_plane_name = Some(value("a name")?),
                 "--trust-domain" => trust_domain = Some(value("a name")?),
                 "--join-token-file" => join_token_file = Some(value("a path")?.into()),
+                "--join-root-file" => join_root_file = Some(value("a path")?.into()),
                 "--node-dir" => node_dir = Some(value("a path")?.into()),
                 "--node-name" => node_name = Some(value("a name")?),
                 "--mesh-port" => {
@@ -252,6 +258,7 @@ impl Args {
             if let Some(file) = join_token_file {
                 config.join_token_file = file;
             }
+            config.join_root_file = join_root_file;
             if let Some(dir) = node_dir {
                 config.node_dir = dir;
             }

@@ -73,6 +73,7 @@ want is in [BACKLOG.md](BACKLOG.md).
 | [0064](0064-a-postgres-addon-is-backed-up-through-its-node-and-kept-by-the-platform.md) | A postgres addon is backed up through its node, restored anywhere, and kept by the platform | Proposed |
 | [0065](0065-a-sandbox-expires-after-its-idle-time.md) | A sandbox expires after its idle time, and the store keeps only what something live reaches | Proposed |
 | [0067](0067-people-join-ferun-by-invitation.md) | People join FeRun by invitation, and an invitation is sent to an address | Accepted |
+| [0068](0068-a-node-joins-with-a-token-its-control-plane-reviews.md) | A node joins with a token its control plane issued, or with one the control plane reviews | Accepted |
 
 ## Rules
 

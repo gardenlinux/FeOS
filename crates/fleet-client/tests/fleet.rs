@@ -882,6 +882,70 @@ async fn a_refused_node_waits_for_a_new_token() {
     assert_eq!(seen.lock().unwrap().joins[1].token, secret);
 }
 
+/// `node` with the control plane's root in a file, `--join-root-file`: the
+/// token's file then holds a bearer token that the control plane reviews.
+fn node_reviewed(address: &str, dir: &Path, root: &Path) -> fleet_client::Fleet {
+    let mut config = Config::new(address, Some(NAME), TRUST_DOMAIN).unwrap();
+    config.join_token_file = dir.join("join-token");
+    config.join_root_file = Some(root.into());
+    config.node_dir = dir.join("node");
+    config.node_name = Some(NODE.into());
+    config.pod_prefix = "fd00:fe05:1::/64".into();
+    config.version = "0.6.0".into();
+    let calls = fleet_client::NodeCalls::new();
+    let (fleet, incoming) = fleet_client::start(config, Node, calls.clone()).unwrap();
+    fleet.serve(
+        fleet_client::server(tokio::runtime::Handle::current(), &calls)
+            .add_service(VolumeServiceServer::new(Volumes)),
+        incoming,
+    );
+    fleet
+}
+
+fn root_pem(pki: &Pki) -> String {
+    pem::encode(&pem::Pem::new("CERTIFICATE", pki.root.to_vec()))
+}
+
+#[tokio::test]
+async fn a_node_joins_with_a_reviewed_token_and_again_with_the_same() {
+    let pki = Arc::new(Pki::new());
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let (token, address) = control_plane(pki.clone(), seen.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    // The bearer token alone, as a pod's service account token is: it
+    // carries no pin, which the root's file gives.
+    let (secret, _) = token.split_once('.').unwrap();
+    std::fs::write(dir.path().join("join-token"), format!("{secret}\n")).unwrap();
+    let root = dir.path().join("root.pem");
+    std::fs::write(&root, root_pem(&pki)).unwrap();
+    let _fleet = node_reviewed(&address, dir.path(), &root);
+    wait_for(&seen, "a report", |seen| !seen.reports.is_empty()).await;
+    assert_eq!(seen.lock().unwrap().joins[0].token, secret);
+
+    // Removed: the identity goes aside, and the node joins again with the
+    // token it has, which a refusal did not spend.
+    seen.lock().unwrap().refuse = true;
+    wait_for(&seen, "the second join", |seen| seen.joins.len() == 2).await;
+    assert_eq!(seen.lock().unwrap().joins[1].token, secret);
+}
+
+#[tokio::test]
+async fn a_reviewed_token_is_not_sent_to_another_root() {
+    let pki = Arc::new(Pki::new());
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let (token, address) = control_plane(pki, seen.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (secret, _) = token.split_once('.').unwrap();
+    std::fs::write(dir.path().join("join-token"), secret).unwrap();
+    // The root of another installation: the control plane's chain does not
+    // hold it, and the node ends the handshake before it sends the token.
+    let root = dir.path().join("root.pem");
+    std::fs::write(&root, root_pem(&Pki::new())).unwrap();
+    let _fleet = node_reviewed(&address, dir.path(), &root);
+    sleep(Duration::from_secs(3)).await;
+    assert!(seen.lock().unwrap().joins.is_empty());
+}
+
 /// A runtime of the test's own, as the control plane is another process;
 /// shut down without waiting when the test ends.
 struct Elsewhere(Option<tokio::runtime::Runtime>);

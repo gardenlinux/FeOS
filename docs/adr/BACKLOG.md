@@ -324,3 +324,7 @@ names; a line that is given up is deleted. Nothing here is a decision.
 - ADR 0065: a project's own default for `expiresAfterIdle`, between the installation's and the creator's.
 - ADR 0065: a notice before a sandbox expires, as an event its creator can watch.
 - ADR 0065: how long an expired sandbox's row stays when its creator never deletes it.
+
+## ADR 0068
+
+- ADR 0068: FeRun on Kubernetes joins its nodes by their pods' reviewed tokens, and `feos-k8s` makes no join tokens.

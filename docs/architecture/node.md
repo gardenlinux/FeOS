@@ -174,6 +174,7 @@ serves on.
 | `--control-plane-name NAME` | HOST | the DNS name the control plane's certificate is checked for, wherever `feosd` dials; needed when HOST is an address |
 | `--trust-domain NAME` | `feos.local` | the control plane's SPIFFE trust domain |
 | `--join-token-file PATH` | `/etc/feos/join-token` | the operator's join token, `feos-join-<secret>.<pin>`, read while the node has not joined |
+| `--join-root-file PATH` | none | the control plane's root as PEM, for a control plane that reviews tokens instead of issuing them (ADR 0068): the token file then holds a bearer token, such as the pod's service account token, sent as it is, and the root's pin is taken from this file; both are read at every attempt, and a refusal does not spend the token |
 | `--node-dir PATH` | `/var/lib/feos/node` | the node's identity, and the mesh's key and peers in `mesh/` |
 | `--mesh-port PORT` | 51820 | the UDP port of the mesh's WireGuard device, on a node without `--pod-prefix` |
 | `--mesh-address ADDRESS` | the address from which the node reaches the control plane | where the other nodes reach the node's mesh |

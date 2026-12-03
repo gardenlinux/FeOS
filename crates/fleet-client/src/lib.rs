@@ -126,6 +126,11 @@ pub struct Config {
     pub name: String,
     pub trust_domain: String,
     pub join_token_file: PathBuf,
+    /// `--join-root-file`: the control plane's root, PEM. Set, the join
+    /// token file holds a bearer token that the control plane reviews
+    /// rather than issued, such as the pod's projected service account
+    /// token, and the root's pin is taken from this file.
+    pub join_root_file: Option<PathBuf>,
     pub node_dir: PathBuf,
     /// The name the node proposes when it joins; its hostname when unset.
     pub node_name: Option<String>,
@@ -193,6 +198,7 @@ impl Config {
             name: name.to_string(),
             trust_domain: trust_domain.to_string(),
             join_token_file: JOIN_TOKEN_FILE.into(),
+            join_root_file: None,
             node_dir: NODE_DIR.into(),
             node_name: None,
             pod_prefix: String::new(),
@@ -499,11 +505,19 @@ impl<I: Inventory> Runner<I> {
                     self.nodes.clear();
                     self.uplink.send_replace(None);
                     self.sink.send_replace(None);
-                    error!(
-                        "Fleet: The control plane refused the node ({message}); it has to \
-                         join again with a new join token in {}",
-                        self.config.join_token_file.display()
-                    );
+                    if self.config.join_root_file.is_some() {
+                        error!(
+                            "Fleet: The control plane refused the node ({message}); it joins \
+                             again with the token in {}",
+                            self.config.join_token_file.display()
+                        );
+                    } else {
+                        error!(
+                            "Fleet: The control plane refused the node ({message}); it has to \
+                             join again with a new join token in {}",
+                            self.config.join_token_file.display()
+                        );
+                    }
                     let aside = dir.clone();
                     match blocking(move || aside.set_aside()).await {
                         Ok(aside) => warn!(
@@ -587,14 +601,38 @@ impl<I: Inventory> Runner<I> {
                 )))
             }
         };
-        if refused == Some(text.as_str()) {
+        // A token that the control plane issued is spent by a refusal. One
+        // that it reviews is not: what its reviewer says of the token may
+        // change, and the node asks again with the same one.
+        let reviewed = self.config.join_root_file.is_some();
+        if !reviewed && refused == Some(text.as_str()) {
             return Err(JoinError::NoToken(format!(
                 "the join token in {file} was refused; it waits for a new one"
             )));
         }
-        let token: JoinToken = text
-            .parse()
-            .map_err(|e| JoinError::Refused(text.clone(), format!("{file}: {e}")))?;
+        let token: JoinToken = match &self.config.join_root_file {
+            Some(root_file) => {
+                let root_file = root_file.clone();
+                let shown = root_file.display().to_string();
+                let pem = blocking(move || std::fs::read(root_file))
+                    .await
+                    .map_err(|e| {
+                        JoinError::NoToken(format!("the root in {shown} does not read: {e}"))
+                    })?;
+                let pin = token::pin_pem(&pem)
+                    .map_err(|e| JoinError::NoToken(format!("the root in {shown}: {e}")))?;
+                let secret = text.trim().to_string();
+                if secret.is_empty() {
+                    return Err(JoinError::NoToken(format!(
+                        "the join token in {file} is empty"
+                    )));
+                }
+                JoinToken { secret, pin }
+            }
+            None => text
+                .parse()
+                .map_err(|e| JoinError::Refused(text.clone(), format!("{file}: {e}")))?,
+        };
         let name = self.proposed_name().map_err(JoinError::Failed)?;
         let keyed = dir.clone();
         let key = blocking(move || keyed.join_key()).await.map_err(|e| {
@@ -623,10 +661,12 @@ impl<I: Inventory> Runner<I> {
                     Code::PermissionDenied | Code::AlreadyExists | Code::InvalidArgument
                 ) =>
             {
-                return Err(JoinError::Refused(
-                    text,
-                    format!("the control plane refused the join: {}", status.message()),
-                ))
+                let message = format!("the control plane refused the join: {}", status.message());
+                return Err(if reviewed {
+                    JoinError::Failed(message)
+                } else {
+                    JoinError::Refused(text, message)
+                });
             }
             Ok(Err(status)) => return Err(JoinError::Failed(describe(&status))),
             Err(_) => return Err(JoinError::Failed("the join timed out".into())),

@@ -62,6 +62,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// The pin of the first certificate of a PEM file: of the control plane's
+/// root, where the node is given the root and not a pin (`--join-root-file`).
+pub fn pin_pem(pem: &[u8]) -> Result<String, String> {
+    let (_, block) =
+        x509_parser::pem::parse_x509_pem(pem).map_err(|e| format!("no PEM certificate: {e}"))?;
+    pin(&block.contents)
+}
+
 /// A certificate's pin: the SHA-256 of its whole DER SubjectPublicKeyInfo,
 /// the SEQUENCE with its tag and length, as Go's
 /// `x509.Certificate.RawSubjectPublicKeyInfo` has it.
@@ -213,6 +221,10 @@ mod tests {
         assert_eq!(spki[0], 0x30);
         assert_eq!(pin(cert.der()).unwrap(), sha256_hex(&spki));
         assert!(pin(b"not a certificate").is_err());
+        // A root's file: the pin of its first certificate.
+        let file = format!("{}{}", cert.pem(), cert.pem());
+        assert_eq!(pin_pem(file.as_bytes()).unwrap(), sha256_hex(&spki));
+        assert!(pin_pem(b"no certificate here").is_err());
         assert_eq!(
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
