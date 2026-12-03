@@ -6,7 +6,9 @@ Every pod runs with the identity of its workload: an X.509 certificate
 with one SPIFFE ID, whose private key is made and held by `feos-authn`,
 a jailed process of its own on the host, one per running pod, which
 signs only TLS 1.3 CertificateVerify inputs over one vsock port and
-records every signature before it gives it. A service's, a job's or an
+records every signature before it gives it. The key is Ed25519, or
+ECDSA P-256 where the pod's control plane says so, for peers that do
+not verify Ed25519. A service's, a job's or an
 addon's pods share their object's ID through every replica and every
 roll, a sandbox and a project's job are named by their IDs, and the
 subject names the pod in its CN and the workload's set in an OU, nothing
@@ -42,6 +44,13 @@ issues all of this is the platform's one (ADR 0024).
   declare (ADR 0012). Where the address stops naming the workload, a
   call across clusters or from outside the platform, only a certificate
   can; no such call exists yet.
+- A pod's certificate is verified by more peers than the platform's
+  own. FeID's libraries, PostgreSQL and Valkey verify Ed25519. A TLS
+  stack built on BoringSSL does not unless it is configured for it,
+  which is how a service mesh's proxies run, and older Java and FIPS
+  modules lack it. The platform's root and its issuers have P-256 keys,
+  so such a peer follows a pod's chain; what it cannot check is the one
+  signature the pod's own key makes in the handshake.
 - An ID per pod would defeat every map from an ID to a role: two
   replicas of one service would have two IDs, and every roll new ones.
 - Every form of credential needs bindings per pod as sets, a jail, audit
@@ -108,11 +117,31 @@ issues all of this is the platform's one (ADR 0024).
 
 - The pod's TLS stack fetches its certificate chain and the trust bundle
   from the signer and asks for signatures. The signer signs only input
-  of the exact shape of a TLS 1.3 CertificateVerify, client or server;
-  keys are Ed25519, so the input arrives unhashed and can be checked. It
-  is not a signing oracle. A request without a valid certificate waits a
-  few seconds, then is refused retriably: a pod just resumed, an issuer
+  of the exact shape of a TLS 1.3 CertificateVerify, client or server.
+  The input arrives unhashed for both types of key and is checked; for
+  P-256 the signer then hashes it itself and signs, which is TLS 1.3's
+  `ecdsa_secp256r1_sha256`. It never signs a digest, and it is not a
+  signing oracle. A request without a valid certificate waits a few
+  seconds, then is refused retriably: a pod just resumed, an issuer
   late.
+
+### The key's type is the control plane's
+
+- The control plane states the type of a pod's key with the pod:
+  Ed25519 or ECDSA P-256. A pod made without a type has Ed25519. The
+  type belongs to the pod as its other spec does and holds for all its
+  runs; `feosd` chooses none and has no setting for it.
+- Where a control plane takes the type from is its own decision: a
+  setting of its installation, of an environment, or a field of a pod.
+  FeRun states none, so its pods have Ed25519.
+- `feos-authn` makes the key of the pod's type, and the issuer signs
+  for a pod only the type the pod was made with: a node cannot move a
+  pod to a type its control plane did not choose.
+- A TLS stack that hands its signer only a digest is not served with a
+  P-256 key. rustls hands the message, so the Rust library, the guest's
+  bindings and `feos-authn`'s own work with both types.
+- The certificate's names, its subject and its lifetime do not depend
+  on the key, and neither does an addon's map (ADR 0038).
 
 ### One ID per workload
 
@@ -288,8 +317,10 @@ issues all of this is the platform's one (ADR 0024).
 - **The protocol**, feid/1, is versioned NDJSON over the socket: a hello
   negotiates the version, and within a version everything is additive,
   so a library in an image built months before a node's upgrade keeps
-  working, and a new library with an old node. TLS 1.3 only, Ed25519
-  only. Both sides, the CertificateVerify check, the error codes and the
+  working, and a new library with an old node. TLS 1.3 only. A library
+  on a TLS stack that hashes before it signs serves Ed25519 keys alone:
+  in a pod with a P-256 key it fails at start and says why. Both sides,
+  the CertificateVerify check, the error codes and the
   golden frames are one crate, `feid-proto`, which `feos-authn` and the
   library use: the check exists once. The chain is fetched in every
   handshake, since a resumed pod has a new key.
@@ -378,10 +409,21 @@ issues all of this is the platform's one (ADR 0024).
   network ever key traffic per pair of workloads: one key for two
   purposes. The network's would be a second certificate of the pod with
   the same ID and a key of its own.
-- **ECDSA P-256 for peers without Ed25519**: Go's TLS hands an ECDSA
-  signer a digest, not the message, so the signer could not check its
-  shape and would be an oracle for that key. If P-256 comes, it is a
-  key of its own, for TLS only.
+- **Ed25519 only**, as this decision first had it, since Ed25519 signs
+  the message and the signer can check it: a pod could then present its
+  identity to no peer that lacks Ed25519, and a proxy of the platform's
+  in front of such a peer would show it the proxy's certificate, not
+  the pod's. Reversed.
+- **Signing a digest for P-256**, as Go's `crypto.Signer` wants it for
+  ECDSA: the signer could not tell a handshake from anything else of 32
+  bytes, and code in a pod would have signatures of its workload's key
+  over whatever it likes.
+- **P-256 for every pod**: one type and no setting. A Go application on
+  FeID would lose the identity or the signer its check, for peers most
+  installations do not have.
+- **The key's type as a setting of the node**: every node and the
+  issuer would have to agree by hand, and one control plane could not
+  choose per environment.
 
 ## Consequences
 
@@ -399,9 +441,16 @@ issues all of this is the platform's one (ADR 0024).
   taken over can have signatures made for new connections while it
   runs. Narrow roles in the addon, short lifetimes and the audit are the
   boundary; nothing revokes a certificate before its end.
-- A peer that cannot do Ed25519 cannot check a FeID server: old Java,
-  browsers. Browsers reach services through an ingress with public
-  certificates (ADR 0021, ADR 0045).
+- A peer that cannot do Ed25519 checks only pods whose control plane
+  chose P-256, and a peer that verifies RSA alone checks none. Browsers
+  reach services through an ingress with public certificates (ADR 0021,
+  ADR 0045).
+- A change of a control plane's choice reaches a pod when it is made
+  anew: pods that exist keep their type, and the issuer needs no rule
+  for a transition.
+- A Go library for FeID is tied to what Go's TLS hands a signer. Until
+  that is the message for ECDSA, a Go application in a pod with a P-256
+  key uses an outbound TLS binding.
 - The addons' maps and the network name a workload by the same string,
   the set's ID, so a grant and a reachability rule cannot name
   different things.
@@ -419,4 +468,11 @@ who and never what, that within a cluster the address is the workload,
 and that outbound TLS bindings move from `feos-authn` to the guest; it
 was merged here on 2026-11-08, the day the guest's bindings were built
 (2e1bfce, 7c7b84c, a0a31b6). The Kubernetes and SSH bindings this ADR
-first held are ADR 0053 since the same day.
+first held are ADR 0053 since the same day. That a pod's key is
+Ed25519 or P-256 by its control plane's choice was decided 2026-12-03,
+for sandboxes in a Kubernetes cluster that call services of the
+cluster's mesh with their own certificate (ADR 0069); until then every
+key was Ed25519, and P-256 stood among the alternatives. It stood for
+some hours as an ADR 0070 of its own (87ba08b2) and is not built yet:
+`feos-authn` makes Ed25519 keys, and the issuer takes no other for a
+pod.
