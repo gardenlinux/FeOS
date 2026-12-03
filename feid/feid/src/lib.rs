@@ -33,8 +33,10 @@
 //! `tokio` feature, [`Feid::connect`] and [`Feid::accept`] run the
 //! handshake over tokio-rustls and send its report to the signer.
 //!
-//! TLS 1.3 only, Ed25519 only: the signer signs nothing it cannot read
-//! as a TLS 1.3 transcript.
+//! TLS 1.3 only, and the workload's key Ed25519 or ECDSA P-256, as its
+//! platform chose it; FeID learns which from the certificate. The signer
+//! signs nothing it cannot read as a TLS 1.3 transcript, and is handed the
+//! whole input for both: rustls gives its key the message, not a digest.
 
 mod signer;
 #[cfg(feature = "tokio")]
@@ -328,9 +330,12 @@ impl Inner {
         if chain.is_empty() {
             return Err(Error::Certificate("the signer sent an empty chain".into()));
         }
+        // The key's type is the certificate's: Ed25519, or ECDSA P-256
+        // where the platform chose it.
+        let key_type = signer::KeyType::of_certificate(chain[0].as_ref())?;
         let key = Arc::new(rustls::sign::CertifiedKey::new(
             chain,
-            Arc::new(signer::DelegatedKey::new(self.clone())),
+            Arc::new(signer::DelegatedKey::new(self.clone(), key_type)),
         ));
         *lock(&self.chain) = Some((pem, key.clone()));
         Ok(key)

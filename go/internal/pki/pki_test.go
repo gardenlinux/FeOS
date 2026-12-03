@@ -29,6 +29,7 @@ import (
 
 	"github.com/google/uuid"
 
+	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 	"github.com/gardenlinux/feos/go/internal/podid"
 )
 
@@ -1050,10 +1051,35 @@ func TestIssuePod(t *testing.T) {
 			t.Errorf("%s: issued", c.name)
 		}
 	}
-	// Pods get Ed25519 keys only.
+	// A pod made without a key type gets an Ed25519 key only.
 	p256, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if _, _, err := iss.IssuePod(csrFor(t, p256), id, subject, nil, time.Hour); err == nil {
 		t.Error("ECDSA pod key accepted")
+	}
+	// A pod made with P-256 gets a P-256 key, and no Ed25519 one; a pod
+	// made with Ed25519 stated gets Ed25519 alone (ADR 0014).
+	_, leaf256, err := iss.IssuePodOfKeyType(csrFor(t, p256), podv1.IdentityKeyType_IDENTITY_KEY_TYPE_ECDSA_P256, id,
+		subject, nil, time.Hour)
+	if err != nil {
+		t.Fatalf("P-256 pod: %v", err)
+	}
+	if k, ok := leaf256.PublicKey.(*ecdsa.PublicKey); !ok || !k.Equal(p256.Public()) {
+		t.Errorf("P-256 pod's key %T", leaf256.PublicKey)
+	}
+	if len(leaf256.URIs) != 1 || leaf256.URIs[0].String() != id || leaf256.Subject.CommonName != subject.CommonName {
+		t.Errorf("P-256 pod's names %v %v", leaf256.URIs, leaf256.Subject)
+	}
+	if _, _, err := iss.IssuePodOfKeyType(csr, podv1.IdentityKeyType_IDENTITY_KEY_TYPE_ECDSA_P256, id, subject, nil,
+		time.Hour); err == nil {
+		t.Error("Ed25519 key issued for a P-256 pod")
+	}
+	if _, _, err := iss.IssuePodOfKeyType(csrFor(t, p256), podv1.IdentityKeyType_IDENTITY_KEY_TYPE_ED25519, id, subject,
+		nil, time.Hour); err == nil {
+		t.Error("P-256 key issued for an Ed25519 pod")
+	}
+	if _, _, err := iss.IssuePodOfKeyType(csr, podv1.IdentityKeyType_IDENTITY_KEY_TYPE_ED25519, id, subject, nil,
+		time.Hour); err != nil {
+		t.Errorf("Ed25519 stated: %v", err)
 	}
 	// A trust domain of 52 bytes still fits RFC 5280's 64 with a pod ID.
 	if err := validatePodSubject(PodSubject(strings.Repeat("d", 52), pod.String(), workload)); err != nil {
@@ -1139,6 +1165,42 @@ func TestCheckCSR(t *testing.T) {
 	}
 	if _, _, err := CheckCSR(csrFor(t, p256), false); err == nil {
 		t.Error("P-256 accepted for Ed25519 only")
+	}
+}
+
+func TestCheckPodCSR(t *testing.T) {
+	ed, _ := ed25519CSR(t, nil)
+	p256Key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	p384Key, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	p256, p384 := csrFor(t, p256Key), csrFor(t, p384Key)
+	const (
+		unset  = podv1.IdentityKeyType_IDENTITY_KEY_TYPE_UNSPECIFIED
+		edType = podv1.IdentityKeyType_IDENTITY_KEY_TYPE_ED25519
+		ecType = podv1.IdentityKeyType_IDENTITY_KEY_TYPE_ECDSA_P256
+	)
+	cases := []struct {
+		name    string
+		csr     []byte
+		keyType podv1.IdentityKeyType
+		ok      bool
+	}{
+		{"Ed25519, unset", ed, unset, true},
+		{"Ed25519, stated", ed, edType, true},
+		{"Ed25519 for P-256", ed, ecType, false},
+		{"P-256", p256, ecType, true},
+		{"P-256, unset", p256, unset, false},
+		{"P-256 for Ed25519", p256, edType, false},
+		{"P-384", p384, ecType, false},
+		{"unknown type", ed, podv1.IdentityKeyType(9), false},
+	}
+	for _, c := range cases {
+		_, hash, err := CheckPodCSR(c.csr, c.keyType)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		if c.ok && hash == "" {
+			t.Errorf("%s: no key hash", c.name)
+		}
 	}
 }
 

@@ -666,7 +666,9 @@ secrets.
   `CN=<td>/<pod ID>,OU=<workload's set ID>` (`wl-…`, as the nodes' sets;
   a CN of at most 64 bytes, every value of letters, digits, `.`, `/` and
   `-` alone, none of which RFC 2253 escapes, so that a map anchored on
-  the printed subject holds), no DNS names, Ed25519, `--pod-cert-ttl`.
+  the printed subject holds), no DNS names, `--pod-cert-ttl`; the key of
+  the type the pod was made with (`PodSpec.identity_key_type`, ADR 0014),
+  which for ferund's pods is always Ed25519: it states none.
   Each says when its holder renews it
   (`renew_after`): a node's and an ingress instance's at half its
   lifetime, so that one switched off at any time keeps at least half of

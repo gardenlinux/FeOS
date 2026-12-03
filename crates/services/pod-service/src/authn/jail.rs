@@ -63,6 +63,8 @@ struct Rlimit64 {
 pub struct Start<'a> {
     pub binary: &'a Path,
     pub pod_id: &'a str,
+    /// The type of the pod's identity key.
+    pub key_type: super::KeyType,
     pub audit: &'a OwnedFd,
     pub control: &'a OwnedFd,
     /// The empty directory the new root is mounted on.
@@ -108,6 +110,12 @@ pub fn spawn(start: &Start<'_>) -> io::Result<i32> {
     })?;
     let null = open("/dev/null", OFlag::O_RDWR | OFlag::O_CLOEXEC, Mode::empty())?;
     let cstring = |s: &str| CString::new(s).map_err(io::Error::other);
+    let key_type = start
+        .key_type
+        .arg()
+        .map(|t| ["--key-type", t])
+        .into_iter()
+        .flatten();
     let argv: Vec<CString> = [
         "feos-authn",
         "--pod-id",
@@ -118,6 +126,7 @@ pub fn spawn(start: &Start<'_>) -> io::Result<i32> {
         "3",
     ]
     .into_iter()
+    .chain(key_type)
     .map(cstring)
     .collect::<io::Result<_>>()?;
     let envp: Vec<CString> = ["RUST_LOG", "RUST_BACKTRACE"]
@@ -426,6 +435,7 @@ mod tests {
         let pid = spawn(&Start {
             binary: &script,
             pod_id: "p",
+            key_type: super::super::KeyType::Ed25519,
             audit: &audit,
             control: &control,
             root: &root,
@@ -457,6 +467,7 @@ mod tests {
         let pid = spawn(&Start {
             binary: Path::new("/bin/true"),
             pod_id: "p",
+            key_type: super::super::KeyType::Ed25519,
             audit: &audit,
             control: &control,
             root: &root,
@@ -483,6 +494,7 @@ mod tests {
             let pid = spawn(&Start {
                 binary: ldconfig,
                 pod_id: "p",
+                key_type: super::super::KeyType::Ed25519,
                 audit: &audit,
                 control: &control,
                 root: &root,

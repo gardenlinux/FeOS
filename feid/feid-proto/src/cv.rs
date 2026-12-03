@@ -10,10 +10,17 @@
 //! ```
 //!
 //! with a transcript hash of 32 or 48 bytes, as SHA-256 and SHA-384, the
-//! hashes of TLS 1.3's cipher suites, make it. Ed25519 signs the input
-//! unhashed, so the signer sees all of it. Any other input is refused.
-//! The check exists once, here: the server runs it before its handler
-//! sees a `sign`.
+//! hashes of TLS 1.3's cipher suites, make it. Any other input is
+//! refused. The check exists once, here: the server runs it before its
+//! handler sees a `sign`.
+//!
+//! The input arrives whole for both types of key a workload may have, so
+//! the signer sees all of it: an Ed25519 key signs it as it is, and an
+//! ECDSA P-256 key's signer hashes it with SHA-256 itself and signs that
+//! (TLS 1.3's `ecdsa_secp256r1_sha256`, the signature DER-encoded). A
+//! signer is never handed a digest: it could not tell a handshake's from
+//! anything else of 32 bytes. A TLS stack that hands its key only a
+//! digest is not served.
 
 use std::fmt;
 

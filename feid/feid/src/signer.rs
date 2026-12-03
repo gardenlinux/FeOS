@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The key rustls signs with, which is not here: its signature is the
-//! signer's answer to feid/1's `sign`. rustls hands an Ed25519 key the
-//! whole CertificateVerify input, unhashed, which the signer checks before
-//! it signs.
+//! signer's answer to feid/1's `sign`. The key is Ed25519 or ECDSA P-256,
+//! as the workload's certificate says. rustls hands either the whole
+//! CertificateVerify input, unhashed, which the signer checks before it
+//! signs; for P-256 the signer hashes it itself.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,16 +14,56 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rustls::sign::{Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 
-use crate::Inner;
+use crate::{Error, Inner};
+
+/// The type of the workload's key, which its platform chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyType {
+    Ed25519,
+    P256,
+}
+
+impl KeyType {
+    /// The type of the key a certificate in DER is for.
+    pub(crate) fn of_certificate(der: &[u8]) -> Result<KeyType, Error> {
+        use x509_parser::prelude::{FromDer, X509Certificate};
+        let (_, cert) = X509Certificate::from_der(der)
+            .map_err(|e| Error::Certificate(format!("the workload's certificate: {e}")))?;
+        let spki = cert.public_key();
+        let algorithm = spki.algorithm.algorithm.to_id_string();
+        let curve = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|p| p.as_oid().ok())
+            .map(|o| o.to_id_string());
+        match (algorithm.as_str(), curve.as_deref()) {
+            ("1.3.101.112", _) => Ok(KeyType::Ed25519),
+            ("1.2.840.10045.2.1", Some("1.2.840.10045.3.1.7")) => Ok(KeyType::P256),
+            _ => Err(Error::Certificate(format!(
+                "the workload's key is of a type FeID does not sign with ({algorithm}); \
+                 Ed25519 or ECDSA P-256 only"
+            ))),
+        }
+    }
+
+    pub(crate) fn scheme(self) -> SignatureScheme {
+        match self {
+            KeyType::Ed25519 => SignatureScheme::ED25519,
+            KeyType::P256 => SignatureScheme::ECDSA_NISTP256_SHA256,
+        }
+    }
+}
 
 /// The workload's key, held by the signer.
 pub(crate) struct DelegatedKey {
     inner: Arc<Inner>,
+    key_type: KeyType,
 }
 
 impl DelegatedKey {
-    pub(crate) fn new(inner: Arc<Inner>) -> DelegatedKey {
-        DelegatedKey { inner }
+    pub(crate) fn new(inner: Arc<Inner>, key_type: KeyType) -> DelegatedKey {
+        DelegatedKey { inner, key_type }
     }
 }
 
@@ -34,17 +75,21 @@ impl std::fmt::Debug for DelegatedKey {
 
 impl SigningKey for DelegatedKey {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        let scheme = self.key_type.scheme();
         offered
-            .contains(&SignatureScheme::ED25519)
-            .then(|| Box::new(Delegated(self.inner.clone())) as Box<dyn Signer>)
+            .contains(&scheme)
+            .then(|| Box::new(Delegated(self.inner.clone(), scheme)) as Box<dyn Signer>)
     }
 
     fn algorithm(&self) -> SignatureAlgorithm {
-        SignatureAlgorithm::ED25519
+        match self.key_type {
+            KeyType::Ed25519 => SignatureAlgorithm::ED25519,
+            KeyType::P256 => SignatureAlgorithm::ECDSA,
+        }
     }
 }
 
-struct Delegated(Arc<Inner>);
+struct Delegated(Arc<Inner>, SignatureScheme);
 
 impl std::fmt::Debug for Delegated {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,7 +105,7 @@ impl Signer for Delegated {
     }
 
     fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::ED25519
+        self.1
     }
 }
 

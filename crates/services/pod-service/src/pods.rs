@@ -2750,7 +2750,9 @@ impl Pods {
             .as_ref()
             .map(|bindings| bindings.version.clone())
             .unwrap_or_default();
-        self.inner.authn.want(&info.pod_id, run, &version);
+        self.inner
+            .authn
+            .want(&info.pod_id, run, &version, spec::key_type(&spec));
     }
 
     /// The pods' feos-authn processes.
@@ -3793,13 +3795,14 @@ fn shown(mut info: PodInfo) -> PodInfo {
 /// (ADR 0028, 0036). A pod created without an identity is the same create
 /// with one, as a control plane that names identities since sends it
 /// again: the pod keeps its spec, and its next create has the identity
-/// (ADR 0014). So is one with another stop grace, which a control plane
+/// (ADR 0014), and the type of key it states with it. So is one with another stop grace, which a control plane
 /// of another version may give it: the pod keeps its own.
 fn same_spec(existing: PodInfo, spec: &PodSpec) -> Result<PodInfo, Status> {
     let same = existing.spec.as_ref().is_some_and(|own| {
         let mut asked = spec::without_http_bindings(spec);
         if own.identity.is_empty() {
             asked.identity.clear();
+            asked.identity_key_type = 0;
         }
         asked.tls_bindings.clear();
         asked.stop_grace_seconds = 0;

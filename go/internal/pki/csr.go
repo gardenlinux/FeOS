@@ -13,6 +13,8 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+
+	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 )
 
 // MaxCSRBytes is the largest signing request accepted.
@@ -53,6 +55,32 @@ func CheckCSR(csrDER []byte, allowECDSA bool) (csr *x509.CertificateRequest, key
 		return nil, "", fmt.Errorf("certificate signing request: key type %T; Ed25519 only", csr.PublicKey)
 	}
 	return csr, spkiHash(csr.RawSubjectPublicKeyInfo), nil
+}
+
+// CheckPodCSR is CheckCSR for a pod's signing request (ADR 0014): its key
+// must be of keyType, the type the pod was made with
+// (PodSpec.identity_key_type), unset being Ed25519, and of no other, so
+// that a node cannot move a pod to a type its control plane did not
+// choose.
+func CheckPodCSR(csrDER []byte, keyType podv1.IdentityKeyType) (csr *x509.CertificateRequest, keyHash string, err error) {
+	csr, keyHash, err = CheckCSR(csrDER, true)
+	if err != nil {
+		return nil, "", err
+	}
+	switch keyType {
+	case podv1.IdentityKeyType_IDENTITY_KEY_TYPE_UNSPECIFIED, podv1.IdentityKeyType_IDENTITY_KEY_TYPE_ED25519:
+		if _, ok := csr.PublicKey.(ed25519.PublicKey); !ok {
+			return nil, "", errors.New("certificate signing request: the pod's key must be Ed25519")
+		}
+	case podv1.IdentityKeyType_IDENTITY_KEY_TYPE_ECDSA_P256:
+		// CheckCSR let an ECDSA key through only on P-256.
+		if _, ok := csr.PublicKey.(*ecdsa.PublicKey); !ok {
+			return nil, "", errors.New("certificate signing request: the pod's key must be ECDSA P-256")
+		}
+	default:
+		return nil, "", fmt.Errorf("unknown identity key type %d", keyType)
+	}
+	return csr, keyHash, nil
 }
 
 // CreateCSR makes a PKCS#10 signing request in DER for key, with subject

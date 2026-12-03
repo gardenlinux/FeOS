@@ -45,7 +45,17 @@ impl Ca {
 
     /// A workload's key and certificate, as the platform issues them.
     fn workload(&self, spiffe: &str, dns: &str) -> (rcgen::KeyPair, String) {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        self.workload_of(&rcgen::PKCS_ED25519, spiffe, dns)
+    }
+
+    /// A workload's key of the type `alg` and its certificate.
+    fn workload_of(
+        &self,
+        alg: &'static rcgen::SignatureAlgorithm,
+        spiffe: &str,
+        dns: &str,
+    ) -> (rcgen::KeyPair, String) {
+        let key = rcgen::KeyPair::generate_for(alg).unwrap();
         let mut p = rcgen::CertificateParams::new(vec![dns.to_string()]).unwrap();
         p.subject_alt_names
             .push(rcgen::SanType::URI(spiffe.try_into().unwrap()));
@@ -108,7 +118,18 @@ struct Workload {
 }
 
 fn workload(ca: &Ca, spiffe: &str, dns: &str, bundle: &str) -> Workload {
-    let (key, chain) = ca.workload(spiffe, dns);
+    workload_of(ca, &rcgen::PKCS_ED25519, spiffe, dns, bundle)
+}
+
+/// A workload whose key is of the type `alg`.
+fn workload_of(
+    ca: &Ca,
+    alg: &'static rcgen::SignatureAlgorithm,
+    spiffe: &str,
+    dns: &str,
+    bundle: &str,
+) -> Workload {
+    let (key, chain) = ca.workload_of(alg, spiffe, dns);
     let signer = Arc::new(Signer {
         key,
         chain,
@@ -239,6 +260,47 @@ async fn two_workloads_handshake_with_keys_they_never_hold() {
     let inbound = api.signer.reports.lock().unwrap()[0].clone();
     assert_eq!(inbound.direction, "inbound");
     assert_eq!(inbound.peer_spiffe, WEB);
+}
+
+/// A key of either type on either side: the signer is handed the whole
+/// input for both, and the peer verifies the scheme of the key it sees.
+#[tokio::test(flavor = "multi_thread")]
+async fn workloads_handshake_with_p256_keys_too() {
+    let p256 = &rcgen::PKCS_ECDSA_P256_SHA256;
+    let ed = &rcgen::PKCS_ED25519;
+    for (client_alg, server_alg) in [(p256, p256), (p256, ed), (ed, p256)] {
+        let ca = Ca::new("platform");
+        let web = workload_of(&ca, client_alg, WEB, "web.acme.internal", &ca.pem);
+        let api = workload_of(&ca, server_alg, API, "api.acme.internal", &ca.pem);
+        let (client, server) = (feid(&web).await, feid(&api).await);
+        let (caller, callee) = handshake(&client, &server, "api.acme.internal")
+            .await
+            .unwrap();
+        assert_eq!(caller.unwrap().as_str(), WEB);
+        assert_eq!(callee.unwrap().as_str(), API);
+        assert_eq!(*web.signer.signed.lock().unwrap(), vec![Role::Client]);
+        assert_eq!(*api.signer.signed.lock().unwrap(), vec![Role::Server]);
+        let pinned_callee = pinned(&client, &server, API).await.unwrap();
+        assert_eq!(pinned_callee.unwrap().as_str(), API);
+    }
+    // The key's type is the certificate's.
+    let ca = Ca::new("platform");
+    let (_, pem) = ca.workload_of(p256, WEB, "web.acme.internal");
+    let der = tls::certificates(&pem).unwrap();
+    let key_type = crate::signer::KeyType::of_certificate(der[0].as_ref()).unwrap();
+    assert_eq!(
+        key_type.scheme(),
+        rustls::SignatureScheme::ECDSA_NISTP256_SHA256
+    );
+    let (_, pem) = ca.workload(WEB, "web.acme.internal");
+    let der = tls::certificates(&pem).unwrap();
+    let key_type = crate::signer::KeyType::of_certificate(der[0].as_ref()).unwrap();
+    assert_eq!(key_type.scheme(), rustls::SignatureScheme::ED25519);
+    // Another type is refused, and said so.
+    let (_, pem) = ca.workload_of(&rcgen::PKCS_ECDSA_P384_SHA384, WEB, "web.acme.internal");
+    let der = tls::certificates(&pem).unwrap();
+    let e = crate::signer::KeyType::of_certificate(der[0].as_ref()).unwrap_err();
+    assert!(e.to_string().contains("Ed25519 or ECDSA P-256 only"), "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -4,9 +4,14 @@
 package pki_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
 	"strings"
 	"testing"
 
+	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 	"github.com/gardenlinux/feos/go/pki"
 )
 
@@ -37,5 +42,34 @@ func TestANodesIDIsOfItsTrustDomain(t *testing.T) {
 	}
 	if err := pki.ValidateTrustDomain("feos.test"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Another control plane checks a pod's signing request against the type
+// it made the pod with (ADR 0014).
+func TestAPodsCSRIsCheckedAgainstItsKeyType(t *testing.T) {
+	_, edKey, _ := ed25519.GenerateKey(rand.Reader)
+	ecKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ed, err := pki.CreateCSR(edKey, "feos-authn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ec, err := pki.CreateCSR(ecKey, "feos-authn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256 := podv1.IdentityKeyType_IDENTITY_KEY_TYPE_ECDSA_P256
+	unset := podv1.IdentityKeyType_IDENTITY_KEY_TYPE_UNSPECIFIED
+	if _, _, err := pki.CheckPodCSR(ec, p256); err != nil {
+		t.Errorf("P-256 for a P-256 pod: %v", err)
+	}
+	if _, _, err := pki.CheckPodCSR(ed, unset); err != nil {
+		t.Errorf("Ed25519 for a pod without a type: %v", err)
+	}
+	if _, _, err := pki.CheckPodCSR(ed, p256); err == nil {
+		t.Error("Ed25519 accepted for a P-256 pod")
+	}
+	if _, _, err := pki.CheckPodCSR(ec, unset); err == nil {
+		t.Error("P-256 accepted for a pod without a type")
 	}
 }

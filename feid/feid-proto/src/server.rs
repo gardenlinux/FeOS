@@ -584,6 +584,32 @@ mod tests {
         .await;
     }
 
+    /// The `sign` of an ECDSA P-256 key is the frame of an Ed25519 key's:
+    /// the whole input of a CertificateVerify with a SHA-256 transcript,
+    /// `hash` `none`. The signer hashes it, never the library.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn golden_sign_frames_of_both_key_types() {
+        const SIGN: &str = "{\"v\":1,\"op\":\"sign\",\"id\":5,\"hash\":\"none\",\"message\":\"ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIFRMUyAxLjMsIGNsaWVudCBDZXJ0aWZpY2F0ZVZlcmlmeQCrq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqw==\"}\n";
+        const SIGNATURE: &str =
+            "{\"v\":1,\"op\":\"signature\",\"id\":5,\"signature\":\"c2lnbmVkIGJ5IHRoZSBjbGllbnQ=\"}\n";
+        let fake = Arc::new(Fake::default());
+        let mut raw = Raw::new(pair(fake.clone()));
+        blocking(move || {
+            raw.send(b"{\"v\":1,\"op\":\"hello\",\"min\":1,\"max\":1}\n");
+            raw.line();
+            raw.send(SIGN.as_bytes());
+            assert_eq!(raw.line(), SIGNATURE);
+        })
+        .await;
+        // The handler got the input whole, as it is checked.
+        assert_eq!(*fake.signed.lock().unwrap(), vec![(Role::Client, 32)]);
+        let message = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            input(Role::Client, &[0xab; 32]),
+        );
+        assert!(SIGN.contains(&message));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_hello_comes_first_and_must_overlap() {
         let mut raw = Raw::new(pair(Arc::new(Fake::default())));

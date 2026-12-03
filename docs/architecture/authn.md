@@ -33,6 +33,7 @@ for a pod with HTTP bindings or an identity (`PodSpec.identity`), and
 stops it when the run ends:
 
     feos-authn --pod-id <pod ID> --audit-fd 3 --control-fd 4 [--vsock-fd 5]
+               [--key-type ed25519|p256]
 
 - `--pod-id`: the pod's ID as the control plane writes it, a short ID or
   a UUID in lowercase hyphenated form. It is part of the sealed box's
@@ -44,6 +45,7 @@ stops it when the run ends:
 - fd 5, with `--vsock-fd`: a listening stream socket on which FeID's
   signer serves, for a run without `feosd`. `feosd` hands that socket
   over the control socket instead (`vsock`).
+- `--key-type`: the type of the pod's identity key, `ed25519` by default.
 - stderr: its log (`RUST_LOG`, `info` by default). Never a credential.
 
 It survives a restart of `feosd`: a new `feosd` connects to the control
@@ -51,9 +53,11 @@ socket again, which replaces the old connection, and adopts the process
 by its pid and start time.
 
 At every start it makes its keys in memory, never anywhere else: the
-pod's Ed25519 identity key and its signing request (whose subject the
-control plane ignores), and an X25519 key to which the control plane
-seals the bindings. Both serve the run; a `refetch` asks again with the
+pod's identity key and its signing request (whose subject the control
+plane ignores), and an X25519 key to which the control plane seals the
+bindings. The identity key is Ed25519, or ECDSA P-256 with `--key-type
+p256`, which `feosd` passes for a pod whose spec states
+`IDENTITY_KEY_TYPE_ECDSA_P256` (ADR 0014). Both serve the run; a `refetch` asks again with the
 same keys.
 
 ### The jail
@@ -121,7 +125,7 @@ feos-authn → `feosd`:
 
 | `op` | Fields | Meaning |
 |---|---|---|
-| `credentials` | `hpkePublicKey` (b64, 32 bytes), `csr` (b64 DER PKCS#10, Ed25519) | ask the control plane (`IssuePodCredentials`); relay the answer as `credentials` or `error`. At start, after `refetch`, after an error, and again on a new connection when an answer was pending. |
+| `credentials` | `hpkePublicKey` (b64, 32 bytes), `csr` (b64 DER PKCS#10, Ed25519 or P-256 as the pod's type) | ask the control plane (`IssuePodCredentials`); relay the answer as `credentials` or `error`. At start, after `refetch`, after an error, and again on a new connection when an answer was pending. |
 | `ready` | `version` | a set is opened and serves. Sent after every set, and after every `hello` once there is one, so that a new `feosd` knows. |
 | `error` | `message` | an answer that cannot be used (a box that does not open); it asks again later, and the set in place keeps serving. |
 | `vsock` | `inode` | the inode it was given with the vsock listener it serves on; after it took one, and after every `hello` once it has one, so that a new `feosd` does not bind it again. |
@@ -384,8 +388,10 @@ fewer bytes than the binding's longest value.
 ## FeID's signer
 
 The pod's TLS stack fetches its certificate chain and the trust bundle
-and has its TLS 1.3 CertificateVerify signed with the pod's Ed25519 key,
-which this process made and never gives out
+and has its TLS 1.3 CertificateVerify signed with the pod's key, Ed25519
+or P-256, which this process made and never gives out; for P-256 it
+hashes the whole input it checked with SHA-256 itself
+(`ecdsa_secp256r1_sha256`)
 ([feid/1](../../feid/docs/protocol.md), the crate `feid-proto`; the
 libraries are in `feid/`).
 

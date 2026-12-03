@@ -428,6 +428,7 @@ fn create_pod_request(opts: CreatePodOptions) -> CreatePodRequest {
             http_bindings: None,
             // A pod's identity is the control plane's to name (ADR 0014).
             identity: String::new(),
+            identity_key_type: Default::default(),
             tls_bindings: Vec::new(),
             stop_grace_seconds: opts.stop_grace,
         }),

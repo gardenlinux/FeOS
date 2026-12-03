@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	fleetv1 "github.com/gardenlinux/feos/go/gen/feos/fleet/v1"
+	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 	"github.com/gardenlinux/feos/go/internal/activity"
 	"github.com/gardenlinux/feos/go/internal/model"
 	"github.com/gardenlinux/feos/go/internal/pki"
@@ -44,7 +45,8 @@ func (s *Service) issuePodCredentials(ctx context.Context, req *fleetv1.IssuePod
 	if err != nil {
 		return nil, status.Errorf(codes.NotFound, "no pod %s", activity.Clean(req.GetPodId()))
 	}
-	if _, _, err := pki.CheckCSR(req.GetCsr(), false); err != nil {
+	// FeRun states no key type with its pods (ADR 0014): theirs is Ed25519.
+	if _, _, err := pki.CheckPodCSR(req.GetCsr(), podv1.IdentityKeyType_IDENTITY_KEY_TYPE_UNSPECIFIED); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	hpkeKey := req.GetHpkePublicKey()

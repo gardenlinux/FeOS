@@ -3,9 +3,10 @@
 
 // Package pki is the CA of an installation and what a control plane signs
 // and seals with it, published for a control plane other than FeRun
-// (ADR 0069): the issuer of the nodes' certificates, the certificate of
-// the nodes' port, the checks of a node's signing request, join tokens,
-// and the sealing of a pod's bindings to the pod's key.
+// (ADR 0069): the issuer of the nodes' and the pods' certificates, the
+// certificate of the nodes' port, the checks of a node's and a pod's
+// signing request, join tokens, and the sealing of a pod's bindings to
+// the pod's key.
 //
 // The names are those of FeRun's own package, which this one aliases:
 // there is one definition.
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	fleetv1 "github.com/gardenlinux/feos/go/gen/feos/fleet/v1"
+	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 	in "github.com/gardenlinux/feos/go/internal/pki"
 	"github.com/gardenlinux/feos/go/podid"
 )
@@ -76,6 +78,15 @@ func NewServerCertSource(iss *Issuer, names []string, ttl time.Duration, log *sl
 // SubjectPublicKeyInfo.
 func CheckCSR(csrDER []byte, allowECDSA bool) (csr *x509.CertificateRequest, keyHash string, err error) {
 	return in.CheckCSR(csrDER, allowECDSA)
+}
+
+// CheckPodCSR is CheckCSR for a pod's signing request (ADR 0014): its key
+// must be of keyType, the type the control plane made the pod with
+// (PodSpec.identity_key_type; unset is Ed25519), and of no other. A
+// control plane checks it before it issues with Issuer.IssuePodOfKeyType,
+// which checks it again.
+func CheckPodCSR(csrDER []byte, keyType podv1.IdentityKeyType) (csr *x509.CertificateRequest, keyHash string, err error) {
+	return in.CheckPodCSR(csrDER, keyType)
 }
 
 // CreateCSR makes a signing request of key for commonName.

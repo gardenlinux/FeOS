@@ -94,7 +94,7 @@ The platform's trust bundle, PEM.
 The signer checks, before the key touches anything:
 
 - `hash` is `none`: the message is the whole input, unhashed, as TLS
-  hands it to an Ed25519 key. Anything else is
+  hands it to an Ed25519 or an ECDSA P-256 key. Anything else is
   `refused.unsupported_hash`.
 - The message is exactly a TLS 1.3 CertificateVerify input (RFC 8446
   §4.4.3):
@@ -110,6 +110,15 @@ The signer checks, before the key touches anything:
 This is what keeps the signer from being a signing oracle: it signs only
 what it can read as the commitment to a TLS 1.3 transcript. The check is
 part of the protocol, so that every signer makes it the same.
+
+The workload's key is Ed25519 or ECDSA P-256, as its platform chose; the
+library learns which from its certificate's key, and the frame is the
+same for both. An Ed25519 key signs the message as it is
+(`ed25519`); for a P-256 key the signer hashes the message with SHA-256
+itself and signs that, the signature DER-encoded as TLS wants it
+(`ecdsa_secp256r1_sha256`). A signer is never handed a digest. A library
+on a TLS stack that hands its key only a digest serves Ed25519 keys
+alone: given a P-256 certificate, it fails at start and says why.
 
 A signature is recorded in the signer's audit before it is given. When
 the record cannot be written, the signature is not made:
@@ -192,5 +201,11 @@ code it does not know as `internal`.
 {"v":1,"op":"certificate","id":9,"chain_pem":"-----BEGIN CERTIFICATE-----\nleaf\n-----END CERTIFICATE-----\n"}
 {"v":1,"op":"ca_bundle","ca_pem":"bundle"}
 {"v":1,"op":"sign","hash":"none","message":"IA=="}
+{"v":1,"op":"sign","id":5,"hash":"none","message":"ICAg…qw=="}
+{"v":1,"op":"signature","id":5,"signature":"c2lnbmVkIGJ5IHRoZSBjbGllbnQ="}
 {"v":1,"op":"error","id":4,"in_reply_to":"delete_everything","code":"unsupported_op","message":"unknown op \"delete_everything\"","retriable":false}
 ```
+
+The second `sign` is a client's CertificateVerify with a SHA-256
+transcript, whole, as both types of key send it; the test writes it in
+full.

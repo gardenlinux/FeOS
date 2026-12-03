@@ -306,6 +306,7 @@ async fn test_pod_lifecycle() -> Result<()> {
         metadata: [("role".to_string(), "test".to_string())].into(),
         http_bindings: None,
         identity: String::new(),
+        identity_key_type: 0,
         tls_bindings: Vec::new(),
         stop_grace_seconds: 0,
     };

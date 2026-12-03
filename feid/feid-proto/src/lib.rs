@@ -63,8 +63,8 @@ pub mod op {
 }
 
 /// `sign`'s `hash`: the message is the whole TLS 1.3 CertificateVerify
-/// input, unhashed, as TLS hands it to an Ed25519 key. The only value v1
-/// accepts.
+/// input, unhashed, as rustls hands it to an Ed25519 or ECDSA P-256 key;
+/// a P-256 signer hashes it itself ([`cv`]). The only value v1 accepts.
 pub const HASH_NONE: &str = "none";
 
 /// The highest version in both ranges, or None when they do not overlap.

@@ -194,6 +194,22 @@ message PodSpec {
   // service that drains more (ADR 0018). A create again with another
   // grace is the same create: the pod keeps the one it was created with.
   uint32 stop_grace_seconds = 10;
+  // The type of the pod's identity key, which its control plane chose
+  // (ADR 0014), only with an identity. Unset is Ed25519. feos-authn makes
+  // a key of this type at every start of the pod, and the issuer signs
+  // for the pod only this type. It holds for all the pod's runs: a create
+  // again with another type is another spec.
+  IdentityKeyType identity_key_type = 11;
+}
+
+// The type of a pod's identity key (ADR 0014).
+enum IdentityKeyType {
+  // Ed25519, the type of a pod made without one.
+  IDENTITY_KEY_TYPE_UNSPECIFIED = 0;
+  IDENTITY_KEY_TYPE_ED25519 = 1;
+  // ECDSA on P-256, for peers that do not verify Ed25519: its signature
+  // in a handshake is TLS 1.3's ecdsa_secp256r1_sha256.
+  IDENTITY_KEY_TYPE_ECDSA_P256 = 2;
 }
 
 // One outbound TLS binding of a pod (ADR 0036).

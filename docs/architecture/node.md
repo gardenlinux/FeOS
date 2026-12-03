@@ -892,9 +892,10 @@ For each run `feosd` makes the pod's directory `/var/lib/feos/pods/<id>/`
 (0700), binds `authn.sock` there, a `SOCK_SEQPACKET` socket (0600), opens
 `authn-audit.ndjson` (`O_APPEND`, 0600), and starts
 
-    feos-authn --pod-id <id> --control-fd 4 --audit-fd 3
+    feos-authn --pod-id <id> --control-fd 4 --audit-fd 3 [--key-type p256]
 
-with fd 3 the audit file, fd 4 the listening control socket, 0 and 1
+(`--key-type p256` for a pod whose spec states an ECDSA P-256 identity
+key, ADR 0014), with fd 3 the audit file, fd 4 the listening control socket, 0 and 1
 `/dev/null`, 2 `feosd`'s stderr (its log) and nothing else, in its jail:
 
 - a session of its own and a mount namespace whose root is `authn-root/`,

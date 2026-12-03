@@ -21,6 +21,59 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// The type of a pod's identity key (ADR 0014).
+type IdentityKeyType int32
+
+const (
+	// Ed25519, the type of a pod made without one.
+	IdentityKeyType_IDENTITY_KEY_TYPE_UNSPECIFIED IdentityKeyType = 0
+	IdentityKeyType_IDENTITY_KEY_TYPE_ED25519     IdentityKeyType = 1
+	// ECDSA on P-256, for peers that do not verify Ed25519: its signature
+	// in a handshake is TLS 1.3's ecdsa_secp256r1_sha256.
+	IdentityKeyType_IDENTITY_KEY_TYPE_ECDSA_P256 IdentityKeyType = 2
+)
+
+// Enum value maps for IdentityKeyType.
+var (
+	IdentityKeyType_name = map[int32]string{
+		0: "IDENTITY_KEY_TYPE_UNSPECIFIED",
+		1: "IDENTITY_KEY_TYPE_ED25519",
+		2: "IDENTITY_KEY_TYPE_ECDSA_P256",
+	}
+	IdentityKeyType_value = map[string]int32{
+		"IDENTITY_KEY_TYPE_UNSPECIFIED": 0,
+		"IDENTITY_KEY_TYPE_ED25519":     1,
+		"IDENTITY_KEY_TYPE_ECDSA_P256":  2,
+	}
+)
+
+func (x IdentityKeyType) Enum() *IdentityKeyType {
+	p := new(IdentityKeyType)
+	*p = x
+	return p
+}
+
+func (x IdentityKeyType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (IdentityKeyType) Descriptor() protoreflect.EnumDescriptor {
+	return file_feos_pod_v1_pod_proto_enumTypes[0].Descriptor()
+}
+
+func (IdentityKeyType) Type() protoreflect.EnumType {
+	return &file_feos_pod_v1_pod_proto_enumTypes[0]
+}
+
+func (x IdentityKeyType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use IdentityKeyType.Descriptor instead.
+func (IdentityKeyType) EnumDescriptor() ([]byte, []int) {
+	return file_feos_pod_v1_pod_proto_rawDescGZIP(), []int{0}
+}
+
 type PodState int32
 
 const (
@@ -75,11 +128,11 @@ func (x PodState) String() string {
 }
 
 func (PodState) Descriptor() protoreflect.EnumDescriptor {
-	return file_feos_pod_v1_pod_proto_enumTypes[0].Descriptor()
+	return file_feos_pod_v1_pod_proto_enumTypes[1].Descriptor()
 }
 
 func (PodState) Type() protoreflect.EnumType {
-	return &file_feos_pod_v1_pod_proto_enumTypes[0]
+	return &file_feos_pod_v1_pod_proto_enumTypes[1]
 }
 
 func (x PodState) Number() protoreflect.EnumNumber {
@@ -88,7 +141,7 @@ func (x PodState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use PodState.Descriptor instead.
 func (PodState) EnumDescriptor() ([]byte, []int) {
-	return file_feos_pod_v1_pod_proto_rawDescGZIP(), []int{0}
+	return file_feos_pod_v1_pod_proto_rawDescGZIP(), []int{1}
 }
 
 type HibernationPhase int32
@@ -151,11 +204,11 @@ func (x HibernationPhase) String() string {
 }
 
 func (HibernationPhase) Descriptor() protoreflect.EnumDescriptor {
-	return file_feos_pod_v1_pod_proto_enumTypes[1].Descriptor()
+	return file_feos_pod_v1_pod_proto_enumTypes[2].Descriptor()
 }
 
 func (HibernationPhase) Type() protoreflect.EnumType {
-	return &file_feos_pod_v1_pod_proto_enumTypes[1]
+	return &file_feos_pod_v1_pod_proto_enumTypes[2]
 }
 
 func (x HibernationPhase) Number() protoreflect.EnumNumber {
@@ -164,7 +217,7 @@ func (x HibernationPhase) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HibernationPhase.Descriptor instead.
 func (HibernationPhase) EnumDescriptor() ([]byte, []int) {
-	return file_feos_pod_v1_pod_proto_rawDescGZIP(), []int{1}
+	return file_feos_pod_v1_pod_proto_rawDescGZIP(), []int{2}
 }
 
 type ContainerState int32
@@ -206,11 +259,11 @@ func (x ContainerState) String() string {
 }
 
 func (ContainerState) Descriptor() protoreflect.EnumDescriptor {
-	return file_feos_pod_v1_pod_proto_enumTypes[2].Descriptor()
+	return file_feos_pod_v1_pod_proto_enumTypes[3].Descriptor()
 }
 
 func (ContainerState) Type() protoreflect.EnumType {
-	return &file_feos_pod_v1_pod_proto_enumTypes[2]
+	return &file_feos_pod_v1_pod_proto_enumTypes[3]
 }
 
 func (x ContainerState) Number() protoreflect.EnumNumber {
@@ -219,7 +272,7 @@ func (x ContainerState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ContainerState.Descriptor instead.
 func (ContainerState) EnumDescriptor() ([]byte, []int) {
-	return file_feos_pod_v1_pod_proto_rawDescGZIP(), []int{2}
+	return file_feos_pod_v1_pod_proto_rawDescGZIP(), []int{3}
 }
 
 type ListLiveObjectsRequest struct {
@@ -548,8 +601,14 @@ type PodSpec struct {
 	// service that drains more (ADR 0018). A create again with another
 	// grace is the same create: the pod keeps the one it was created with.
 	StopGraceSeconds uint32 `protobuf:"varint,10,opt,name=stop_grace_seconds,json=stopGraceSeconds,proto3" json:"stop_grace_seconds,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The type of the pod's identity key, which its control plane chose
+	// (ADR 0014), only with an identity. Unset is Ed25519. feos-authn makes
+	// a key of this type at every start of the pod, and the issuer signs
+	// for the pod only this type. It holds for all the pod's runs: a create
+	// again with another type is another spec.
+	IdentityKeyType IdentityKeyType `protobuf:"varint,11,opt,name=identity_key_type,json=identityKeyType,proto3,enum=feos.pod.v1.IdentityKeyType" json:"identity_key_type,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *PodSpec) Reset() {
@@ -650,6 +709,13 @@ func (x *PodSpec) GetStopGraceSeconds() uint32 {
 		return x.StopGraceSeconds
 	}
 	return 0
+}
+
+func (x *PodSpec) GetIdentityKeyType() IdentityKeyType {
+	if x != nil {
+		return x.IdentityKeyType
+	}
+	return IdentityKeyType_IDENTITY_KEY_TYPE_UNSPECIFIED
 }
 
 // One outbound TLS binding of a pod (ADR 0036).
@@ -3196,7 +3262,7 @@ const file_feos_pod_v1_pod_proto_rawDesc = "" +
 	"\vsample_keys\x18\t \x03(\tR\n" +
 	"sampleKeys\x12!\n" +
 	"\fkeys_deleted\x18\n" +
-	" \x01(\x04R\vkeysDeleted\"\x9b\x05\n" +
+	" \x01(\x04R\vkeysDeleted\"\xe5\x05\n" +
 	"\aPodSpec\x124\n" +
 	"\tresources\x18\x01 \x01(\v2\x16.feos.pod.v1.ResourcesR\tresources\x12:\n" +
 	"\n" +
@@ -3210,7 +3276,8 @@ const file_feos_pod_v1_pod_proto_rawDesc = "" +
 	"\bidentity\x18\b \x01(\tR\bidentity\x12:\n" +
 	"\ftls_bindings\x18\t \x03(\v2\x17.feos.pod.v1.TlsBindingR\vtlsBindings\x12,\n" +
 	"\x12stop_grace_seconds\x18\n" +
-	" \x01(\rR\x10stopGraceSeconds\x1a9\n" +
+	" \x01(\rR\x10stopGraceSeconds\x12H\n" +
+	"\x11identity_key_type\x18\v \x01(\x0e2\x1c.feos.pod.v1.IdentityKeyTypeR\x0fidentityKeyType\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a;\n" +
@@ -3405,7 +3472,11 @@ const file_feos_pod_v1_pod_proto_rawDesc = "" +
 	"\x18SetPodTlsBindingsRequest\x12\x15\n" +
 	"\x06pod_id\x18\x01 \x01(\tR\x05podId\x12:\n" +
 	"\ftls_bindings\x18\x02 \x03(\v2\x17.feos.pod.v1.TlsBindingR\vtlsBindings\"\x1b\n" +
-	"\x19SetPodTlsBindingsResponse*\xb3\x01\n" +
+	"\x19SetPodTlsBindingsResponse*u\n" +
+	"\x0fIdentityKeyType\x12!\n" +
+	"\x1dIDENTITY_KEY_TYPE_UNSPECIFIED\x10\x00\x12\x1d\n" +
+	"\x19IDENTITY_KEY_TYPE_ED25519\x10\x01\x12 \n" +
+	"\x1cIDENTITY_KEY_TYPE_ECDSA_P256\x10\x02*\xb3\x01\n" +
 	"\bPodState\x12\x19\n" +
 	"\x15POD_STATE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11POD_STATE_PENDING\x10\x01\x12\x15\n" +
@@ -3464,137 +3535,139 @@ func file_feos_pod_v1_pod_proto_rawDescGZIP() []byte {
 	return file_feos_pod_v1_pod_proto_rawDescData
 }
 
-var file_feos_pod_v1_pod_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_feos_pod_v1_pod_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
 var file_feos_pod_v1_pod_proto_msgTypes = make([]protoimpl.MessageInfo, 52)
 var file_feos_pod_v1_pod_proto_goTypes = []any{
-	(PodState)(0),                      // 0: feos.pod.v1.PodState
-	(HibernationPhase)(0),              // 1: feos.pod.v1.HibernationPhase
-	(ContainerState)(0),                // 2: feos.pod.v1.ContainerState
-	(*ListLiveObjectsRequest)(nil),     // 3: feos.pod.v1.ListLiveObjectsRequest
-	(*ListLiveObjectsResponse)(nil),    // 4: feos.pod.v1.ListLiveObjectsResponse
-	(*SweepObjectStoreRequest)(nil),    // 5: feos.pod.v1.SweepObjectStoreRequest
-	(*SweepObjectStoreResponse)(nil),   // 6: feos.pod.v1.SweepObjectStoreResponse
-	(*PodSpec)(nil),                    // 7: feos.pod.v1.PodSpec
-	(*TlsBinding)(nil),                 // 8: feos.pod.v1.TlsBinding
-	(*PodHttpBindings)(nil),            // 9: feos.pod.v1.PodHttpBindings
-	(*PodVolume)(nil),                  // 10: feos.pod.v1.PodVolume
-	(*Resources)(nil),                  // 11: feos.pod.v1.Resources
-	(*ContainerSpec)(nil),              // 12: feos.pod.v1.ContainerSpec
-	(*VolumeMount)(nil),                // 13: feos.pod.v1.VolumeMount
-	(*PodNetwork)(nil),                 // 14: feos.pod.v1.PodNetwork
-	(*PodInfo)(nil),                    // 15: feos.pod.v1.PodInfo
-	(*Hibernation)(nil),                // 16: feos.pod.v1.Hibernation
-	(*Checkpoint)(nil),                 // 17: feos.pod.v1.Checkpoint
-	(*MicroVm)(nil),                    // 18: feos.pod.v1.MicroVm
-	(*ContainerStatus)(nil),            // 19: feos.pod.v1.ContainerStatus
-	(*CreatePodRequest)(nil),           // 20: feos.pod.v1.CreatePodRequest
-	(*ImageLayers)(nil),                // 21: feos.pod.v1.ImageLayers
-	(*BakedLayer)(nil),                 // 22: feos.pod.v1.BakedLayer
-	(*CreatePodResponse)(nil),          // 23: feos.pod.v1.CreatePodResponse
-	(*StartPodRequest)(nil),            // 24: feos.pod.v1.StartPodRequest
-	(*StartPodResponse)(nil),           // 25: feos.pod.v1.StartPodResponse
-	(*StopPodRequest)(nil),             // 26: feos.pod.v1.StopPodRequest
-	(*StopPodResponse)(nil),            // 27: feos.pod.v1.StopPodResponse
-	(*DeletePodRequest)(nil),           // 28: feos.pod.v1.DeletePodRequest
-	(*DeletePodResponse)(nil),          // 29: feos.pod.v1.DeletePodResponse
-	(*GetPodRequest)(nil),              // 30: feos.pod.v1.GetPodRequest
-	(*ListPodsRequest)(nil),            // 31: feos.pod.v1.ListPodsRequest
-	(*ListPodsResponse)(nil),           // 32: feos.pod.v1.ListPodsResponse
-	(*StreamPodEventsRequest)(nil),     // 33: feos.pod.v1.StreamPodEventsRequest
-	(*PodEvent)(nil),                   // 34: feos.pod.v1.PodEvent
-	(*SuspendPodRequest)(nil),          // 35: feos.pod.v1.SuspendPodRequest
-	(*SuspendPodResponse)(nil),         // 36: feos.pod.v1.SuspendPodResponse
-	(*ResumePodRequest)(nil),           // 37: feos.pod.v1.ResumePodRequest
-	(*ResumePodResponse)(nil),          // 38: feos.pod.v1.ResumePodResponse
-	(*HibernatePodRequest)(nil),        // 39: feos.pod.v1.HibernatePodRequest
-	(*HibernatePodResponse)(nil),       // 40: feos.pod.v1.HibernatePodResponse
-	(*RestorePodRequest)(nil),          // 41: feos.pod.v1.RestorePodRequest
-	(*RestorePodResponse)(nil),         // 42: feos.pod.v1.RestorePodResponse
-	(*PodConsoleInput)(nil),            // 43: feos.pod.v1.PodConsoleInput
-	(*PodConsoleOutput)(nil),           // 44: feos.pod.v1.PodConsoleOutput
-	(*SetPodHttpBindingsRequest)(nil),  // 45: feos.pod.v1.SetPodHttpBindingsRequest
-	(*SetPodHttpBindingsResponse)(nil), // 46: feos.pod.v1.SetPodHttpBindingsResponse
-	(*SetPodTlsBindingsRequest)(nil),   // 47: feos.pod.v1.SetPodTlsBindingsRequest
-	(*SetPodTlsBindingsResponse)(nil),  // 48: feos.pod.v1.SetPodTlsBindingsResponse
-	nil,                                // 49: feos.pod.v1.PodSpec.LabelsEntry
-	nil,                                // 50: feos.pod.v1.PodSpec.MetadataEntry
-	nil,                                // 51: feos.pod.v1.ContainerSpec.EnvEntry
-	nil,                                // 52: feos.pod.v1.PodInfo.LogLabelsEntry
-	nil,                                // 53: feos.pod.v1.CreatePodRequest.LogLabelsEntry
-	nil,                                // 54: feos.pod.v1.RestorePodRequest.LogLabelsEntry
+	(IdentityKeyType)(0),               // 0: feos.pod.v1.IdentityKeyType
+	(PodState)(0),                      // 1: feos.pod.v1.PodState
+	(HibernationPhase)(0),              // 2: feos.pod.v1.HibernationPhase
+	(ContainerState)(0),                // 3: feos.pod.v1.ContainerState
+	(*ListLiveObjectsRequest)(nil),     // 4: feos.pod.v1.ListLiveObjectsRequest
+	(*ListLiveObjectsResponse)(nil),    // 5: feos.pod.v1.ListLiveObjectsResponse
+	(*SweepObjectStoreRequest)(nil),    // 6: feos.pod.v1.SweepObjectStoreRequest
+	(*SweepObjectStoreResponse)(nil),   // 7: feos.pod.v1.SweepObjectStoreResponse
+	(*PodSpec)(nil),                    // 8: feos.pod.v1.PodSpec
+	(*TlsBinding)(nil),                 // 9: feos.pod.v1.TlsBinding
+	(*PodHttpBindings)(nil),            // 10: feos.pod.v1.PodHttpBindings
+	(*PodVolume)(nil),                  // 11: feos.pod.v1.PodVolume
+	(*Resources)(nil),                  // 12: feos.pod.v1.Resources
+	(*ContainerSpec)(nil),              // 13: feos.pod.v1.ContainerSpec
+	(*VolumeMount)(nil),                // 14: feos.pod.v1.VolumeMount
+	(*PodNetwork)(nil),                 // 15: feos.pod.v1.PodNetwork
+	(*PodInfo)(nil),                    // 16: feos.pod.v1.PodInfo
+	(*Hibernation)(nil),                // 17: feos.pod.v1.Hibernation
+	(*Checkpoint)(nil),                 // 18: feos.pod.v1.Checkpoint
+	(*MicroVm)(nil),                    // 19: feos.pod.v1.MicroVm
+	(*ContainerStatus)(nil),            // 20: feos.pod.v1.ContainerStatus
+	(*CreatePodRequest)(nil),           // 21: feos.pod.v1.CreatePodRequest
+	(*ImageLayers)(nil),                // 22: feos.pod.v1.ImageLayers
+	(*BakedLayer)(nil),                 // 23: feos.pod.v1.BakedLayer
+	(*CreatePodResponse)(nil),          // 24: feos.pod.v1.CreatePodResponse
+	(*StartPodRequest)(nil),            // 25: feos.pod.v1.StartPodRequest
+	(*StartPodResponse)(nil),           // 26: feos.pod.v1.StartPodResponse
+	(*StopPodRequest)(nil),             // 27: feos.pod.v1.StopPodRequest
+	(*StopPodResponse)(nil),            // 28: feos.pod.v1.StopPodResponse
+	(*DeletePodRequest)(nil),           // 29: feos.pod.v1.DeletePodRequest
+	(*DeletePodResponse)(nil),          // 30: feos.pod.v1.DeletePodResponse
+	(*GetPodRequest)(nil),              // 31: feos.pod.v1.GetPodRequest
+	(*ListPodsRequest)(nil),            // 32: feos.pod.v1.ListPodsRequest
+	(*ListPodsResponse)(nil),           // 33: feos.pod.v1.ListPodsResponse
+	(*StreamPodEventsRequest)(nil),     // 34: feos.pod.v1.StreamPodEventsRequest
+	(*PodEvent)(nil),                   // 35: feos.pod.v1.PodEvent
+	(*SuspendPodRequest)(nil),          // 36: feos.pod.v1.SuspendPodRequest
+	(*SuspendPodResponse)(nil),         // 37: feos.pod.v1.SuspendPodResponse
+	(*ResumePodRequest)(nil),           // 38: feos.pod.v1.ResumePodRequest
+	(*ResumePodResponse)(nil),          // 39: feos.pod.v1.ResumePodResponse
+	(*HibernatePodRequest)(nil),        // 40: feos.pod.v1.HibernatePodRequest
+	(*HibernatePodResponse)(nil),       // 41: feos.pod.v1.HibernatePodResponse
+	(*RestorePodRequest)(nil),          // 42: feos.pod.v1.RestorePodRequest
+	(*RestorePodResponse)(nil),         // 43: feos.pod.v1.RestorePodResponse
+	(*PodConsoleInput)(nil),            // 44: feos.pod.v1.PodConsoleInput
+	(*PodConsoleOutput)(nil),           // 45: feos.pod.v1.PodConsoleOutput
+	(*SetPodHttpBindingsRequest)(nil),  // 46: feos.pod.v1.SetPodHttpBindingsRequest
+	(*SetPodHttpBindingsResponse)(nil), // 47: feos.pod.v1.SetPodHttpBindingsResponse
+	(*SetPodTlsBindingsRequest)(nil),   // 48: feos.pod.v1.SetPodTlsBindingsRequest
+	(*SetPodTlsBindingsResponse)(nil),  // 49: feos.pod.v1.SetPodTlsBindingsResponse
+	nil,                                // 50: feos.pod.v1.PodSpec.LabelsEntry
+	nil,                                // 51: feos.pod.v1.PodSpec.MetadataEntry
+	nil,                                // 52: feos.pod.v1.ContainerSpec.EnvEntry
+	nil,                                // 53: feos.pod.v1.PodInfo.LogLabelsEntry
+	nil,                                // 54: feos.pod.v1.CreatePodRequest.LogLabelsEntry
+	nil,                                // 55: feos.pod.v1.RestorePodRequest.LogLabelsEntry
 }
 var file_feos_pod_v1_pod_proto_depIdxs = []int32{
-	11, // 0: feos.pod.v1.PodSpec.resources:type_name -> feos.pod.v1.Resources
-	12, // 1: feos.pod.v1.PodSpec.containers:type_name -> feos.pod.v1.ContainerSpec
-	14, // 2: feos.pod.v1.PodSpec.network:type_name -> feos.pod.v1.PodNetwork
-	49, // 3: feos.pod.v1.PodSpec.labels:type_name -> feos.pod.v1.PodSpec.LabelsEntry
-	10, // 4: feos.pod.v1.PodSpec.volumes:type_name -> feos.pod.v1.PodVolume
-	50, // 5: feos.pod.v1.PodSpec.metadata:type_name -> feos.pod.v1.PodSpec.MetadataEntry
-	9,  // 6: feos.pod.v1.PodSpec.http_bindings:type_name -> feos.pod.v1.PodHttpBindings
-	8,  // 7: feos.pod.v1.PodSpec.tls_bindings:type_name -> feos.pod.v1.TlsBinding
-	51, // 8: feos.pod.v1.ContainerSpec.env:type_name -> feos.pod.v1.ContainerSpec.EnvEntry
-	13, // 9: feos.pod.v1.ContainerSpec.volume_mounts:type_name -> feos.pod.v1.VolumeMount
-	7,  // 10: feos.pod.v1.PodInfo.spec:type_name -> feos.pod.v1.PodSpec
-	0,  // 11: feos.pod.v1.PodInfo.state:type_name -> feos.pod.v1.PodState
-	19, // 12: feos.pod.v1.PodInfo.containers:type_name -> feos.pod.v1.ContainerStatus
-	18, // 13: feos.pod.v1.PodInfo.microvm:type_name -> feos.pod.v1.MicroVm
-	17, // 14: feos.pod.v1.PodInfo.checkpoint:type_name -> feos.pod.v1.Checkpoint
-	16, // 15: feos.pod.v1.PodInfo.hibernation:type_name -> feos.pod.v1.Hibernation
-	21, // 16: feos.pod.v1.PodInfo.image_layers:type_name -> feos.pod.v1.ImageLayers
-	22, // 17: feos.pod.v1.PodInfo.disk:type_name -> feos.pod.v1.BakedLayer
-	22, // 18: feos.pod.v1.PodInfo.baked:type_name -> feos.pod.v1.BakedLayer
-	52, // 19: feos.pod.v1.PodInfo.log_labels:type_name -> feos.pod.v1.PodInfo.LogLabelsEntry
-	1,  // 20: feos.pod.v1.Hibernation.phase:type_name -> feos.pod.v1.HibernationPhase
-	2,  // 21: feos.pod.v1.ContainerStatus.state:type_name -> feos.pod.v1.ContainerState
-	7,  // 22: feos.pod.v1.CreatePodRequest.spec:type_name -> feos.pod.v1.PodSpec
-	21, // 23: feos.pod.v1.CreatePodRequest.image_layers:type_name -> feos.pod.v1.ImageLayers
-	53, // 24: feos.pod.v1.CreatePodRequest.log_labels:type_name -> feos.pod.v1.CreatePodRequest.LogLabelsEntry
-	22, // 25: feos.pod.v1.ImageLayers.layers:type_name -> feos.pod.v1.BakedLayer
-	15, // 26: feos.pod.v1.CreatePodResponse.pod:type_name -> feos.pod.v1.PodInfo
-	15, // 27: feos.pod.v1.ListPodsResponse.pods:type_name -> feos.pod.v1.PodInfo
-	0,  // 28: feos.pod.v1.PodEvent.state:type_name -> feos.pod.v1.PodState
-	17, // 29: feos.pod.v1.HibernatePodResponse.checkpoint:type_name -> feos.pod.v1.Checkpoint
-	54, // 30: feos.pod.v1.RestorePodRequest.log_labels:type_name -> feos.pod.v1.RestorePodRequest.LogLabelsEntry
-	15, // 31: feos.pod.v1.RestorePodResponse.pod:type_name -> feos.pod.v1.PodInfo
-	9,  // 32: feos.pod.v1.SetPodHttpBindingsRequest.http_bindings:type_name -> feos.pod.v1.PodHttpBindings
-	8,  // 33: feos.pod.v1.SetPodTlsBindingsRequest.tls_bindings:type_name -> feos.pod.v1.TlsBinding
-	20, // 34: feos.pod.v1.PodService.CreatePod:input_type -> feos.pod.v1.CreatePodRequest
-	24, // 35: feos.pod.v1.PodService.StartPod:input_type -> feos.pod.v1.StartPodRequest
-	26, // 36: feos.pod.v1.PodService.StopPod:input_type -> feos.pod.v1.StopPodRequest
-	28, // 37: feos.pod.v1.PodService.DeletePod:input_type -> feos.pod.v1.DeletePodRequest
-	30, // 38: feos.pod.v1.PodService.GetPod:input_type -> feos.pod.v1.GetPodRequest
-	31, // 39: feos.pod.v1.PodService.ListPods:input_type -> feos.pod.v1.ListPodsRequest
-	33, // 40: feos.pod.v1.PodService.StreamPodEvents:input_type -> feos.pod.v1.StreamPodEventsRequest
-	35, // 41: feos.pod.v1.PodService.SuspendPod:input_type -> feos.pod.v1.SuspendPodRequest
-	37, // 42: feos.pod.v1.PodService.ResumePod:input_type -> feos.pod.v1.ResumePodRequest
-	45, // 43: feos.pod.v1.PodService.SetPodHttpBindings:input_type -> feos.pod.v1.SetPodHttpBindingsRequest
-	47, // 44: feos.pod.v1.PodService.SetPodTlsBindings:input_type -> feos.pod.v1.SetPodTlsBindingsRequest
-	39, // 45: feos.pod.v1.PodService.HibernatePod:input_type -> feos.pod.v1.HibernatePodRequest
-	41, // 46: feos.pod.v1.PodService.RestorePod:input_type -> feos.pod.v1.RestorePodRequest
-	43, // 47: feos.pod.v1.PodService.StreamPodConsole:input_type -> feos.pod.v1.PodConsoleInput
-	5,  // 48: feos.pod.v1.PodService.SweepObjectStore:input_type -> feos.pod.v1.SweepObjectStoreRequest
-	3,  // 49: feos.pod.v1.PodService.ListLiveObjects:input_type -> feos.pod.v1.ListLiveObjectsRequest
-	23, // 50: feos.pod.v1.PodService.CreatePod:output_type -> feos.pod.v1.CreatePodResponse
-	25, // 51: feos.pod.v1.PodService.StartPod:output_type -> feos.pod.v1.StartPodResponse
-	27, // 52: feos.pod.v1.PodService.StopPod:output_type -> feos.pod.v1.StopPodResponse
-	29, // 53: feos.pod.v1.PodService.DeletePod:output_type -> feos.pod.v1.DeletePodResponse
-	15, // 54: feos.pod.v1.PodService.GetPod:output_type -> feos.pod.v1.PodInfo
-	32, // 55: feos.pod.v1.PodService.ListPods:output_type -> feos.pod.v1.ListPodsResponse
-	34, // 56: feos.pod.v1.PodService.StreamPodEvents:output_type -> feos.pod.v1.PodEvent
-	36, // 57: feos.pod.v1.PodService.SuspendPod:output_type -> feos.pod.v1.SuspendPodResponse
-	38, // 58: feos.pod.v1.PodService.ResumePod:output_type -> feos.pod.v1.ResumePodResponse
-	46, // 59: feos.pod.v1.PodService.SetPodHttpBindings:output_type -> feos.pod.v1.SetPodHttpBindingsResponse
-	48, // 60: feos.pod.v1.PodService.SetPodTlsBindings:output_type -> feos.pod.v1.SetPodTlsBindingsResponse
-	40, // 61: feos.pod.v1.PodService.HibernatePod:output_type -> feos.pod.v1.HibernatePodResponse
-	42, // 62: feos.pod.v1.PodService.RestorePod:output_type -> feos.pod.v1.RestorePodResponse
-	44, // 63: feos.pod.v1.PodService.StreamPodConsole:output_type -> feos.pod.v1.PodConsoleOutput
-	6,  // 64: feos.pod.v1.PodService.SweepObjectStore:output_type -> feos.pod.v1.SweepObjectStoreResponse
-	4,  // 65: feos.pod.v1.PodService.ListLiveObjects:output_type -> feos.pod.v1.ListLiveObjectsResponse
-	50, // [50:66] is the sub-list for method output_type
-	34, // [34:50] is the sub-list for method input_type
-	34, // [34:34] is the sub-list for extension type_name
-	34, // [34:34] is the sub-list for extension extendee
-	0,  // [0:34] is the sub-list for field type_name
+	12, // 0: feos.pod.v1.PodSpec.resources:type_name -> feos.pod.v1.Resources
+	13, // 1: feos.pod.v1.PodSpec.containers:type_name -> feos.pod.v1.ContainerSpec
+	15, // 2: feos.pod.v1.PodSpec.network:type_name -> feos.pod.v1.PodNetwork
+	50, // 3: feos.pod.v1.PodSpec.labels:type_name -> feos.pod.v1.PodSpec.LabelsEntry
+	11, // 4: feos.pod.v1.PodSpec.volumes:type_name -> feos.pod.v1.PodVolume
+	51, // 5: feos.pod.v1.PodSpec.metadata:type_name -> feos.pod.v1.PodSpec.MetadataEntry
+	10, // 6: feos.pod.v1.PodSpec.http_bindings:type_name -> feos.pod.v1.PodHttpBindings
+	9,  // 7: feos.pod.v1.PodSpec.tls_bindings:type_name -> feos.pod.v1.TlsBinding
+	0,  // 8: feos.pod.v1.PodSpec.identity_key_type:type_name -> feos.pod.v1.IdentityKeyType
+	52, // 9: feos.pod.v1.ContainerSpec.env:type_name -> feos.pod.v1.ContainerSpec.EnvEntry
+	14, // 10: feos.pod.v1.ContainerSpec.volume_mounts:type_name -> feos.pod.v1.VolumeMount
+	8,  // 11: feos.pod.v1.PodInfo.spec:type_name -> feos.pod.v1.PodSpec
+	1,  // 12: feos.pod.v1.PodInfo.state:type_name -> feos.pod.v1.PodState
+	20, // 13: feos.pod.v1.PodInfo.containers:type_name -> feos.pod.v1.ContainerStatus
+	19, // 14: feos.pod.v1.PodInfo.microvm:type_name -> feos.pod.v1.MicroVm
+	18, // 15: feos.pod.v1.PodInfo.checkpoint:type_name -> feos.pod.v1.Checkpoint
+	17, // 16: feos.pod.v1.PodInfo.hibernation:type_name -> feos.pod.v1.Hibernation
+	22, // 17: feos.pod.v1.PodInfo.image_layers:type_name -> feos.pod.v1.ImageLayers
+	23, // 18: feos.pod.v1.PodInfo.disk:type_name -> feos.pod.v1.BakedLayer
+	23, // 19: feos.pod.v1.PodInfo.baked:type_name -> feos.pod.v1.BakedLayer
+	53, // 20: feos.pod.v1.PodInfo.log_labels:type_name -> feos.pod.v1.PodInfo.LogLabelsEntry
+	2,  // 21: feos.pod.v1.Hibernation.phase:type_name -> feos.pod.v1.HibernationPhase
+	3,  // 22: feos.pod.v1.ContainerStatus.state:type_name -> feos.pod.v1.ContainerState
+	8,  // 23: feos.pod.v1.CreatePodRequest.spec:type_name -> feos.pod.v1.PodSpec
+	22, // 24: feos.pod.v1.CreatePodRequest.image_layers:type_name -> feos.pod.v1.ImageLayers
+	54, // 25: feos.pod.v1.CreatePodRequest.log_labels:type_name -> feos.pod.v1.CreatePodRequest.LogLabelsEntry
+	23, // 26: feos.pod.v1.ImageLayers.layers:type_name -> feos.pod.v1.BakedLayer
+	16, // 27: feos.pod.v1.CreatePodResponse.pod:type_name -> feos.pod.v1.PodInfo
+	16, // 28: feos.pod.v1.ListPodsResponse.pods:type_name -> feos.pod.v1.PodInfo
+	1,  // 29: feos.pod.v1.PodEvent.state:type_name -> feos.pod.v1.PodState
+	18, // 30: feos.pod.v1.HibernatePodResponse.checkpoint:type_name -> feos.pod.v1.Checkpoint
+	55, // 31: feos.pod.v1.RestorePodRequest.log_labels:type_name -> feos.pod.v1.RestorePodRequest.LogLabelsEntry
+	16, // 32: feos.pod.v1.RestorePodResponse.pod:type_name -> feos.pod.v1.PodInfo
+	10, // 33: feos.pod.v1.SetPodHttpBindingsRequest.http_bindings:type_name -> feos.pod.v1.PodHttpBindings
+	9,  // 34: feos.pod.v1.SetPodTlsBindingsRequest.tls_bindings:type_name -> feos.pod.v1.TlsBinding
+	21, // 35: feos.pod.v1.PodService.CreatePod:input_type -> feos.pod.v1.CreatePodRequest
+	25, // 36: feos.pod.v1.PodService.StartPod:input_type -> feos.pod.v1.StartPodRequest
+	27, // 37: feos.pod.v1.PodService.StopPod:input_type -> feos.pod.v1.StopPodRequest
+	29, // 38: feos.pod.v1.PodService.DeletePod:input_type -> feos.pod.v1.DeletePodRequest
+	31, // 39: feos.pod.v1.PodService.GetPod:input_type -> feos.pod.v1.GetPodRequest
+	32, // 40: feos.pod.v1.PodService.ListPods:input_type -> feos.pod.v1.ListPodsRequest
+	34, // 41: feos.pod.v1.PodService.StreamPodEvents:input_type -> feos.pod.v1.StreamPodEventsRequest
+	36, // 42: feos.pod.v1.PodService.SuspendPod:input_type -> feos.pod.v1.SuspendPodRequest
+	38, // 43: feos.pod.v1.PodService.ResumePod:input_type -> feos.pod.v1.ResumePodRequest
+	46, // 44: feos.pod.v1.PodService.SetPodHttpBindings:input_type -> feos.pod.v1.SetPodHttpBindingsRequest
+	48, // 45: feos.pod.v1.PodService.SetPodTlsBindings:input_type -> feos.pod.v1.SetPodTlsBindingsRequest
+	40, // 46: feos.pod.v1.PodService.HibernatePod:input_type -> feos.pod.v1.HibernatePodRequest
+	42, // 47: feos.pod.v1.PodService.RestorePod:input_type -> feos.pod.v1.RestorePodRequest
+	44, // 48: feos.pod.v1.PodService.StreamPodConsole:input_type -> feos.pod.v1.PodConsoleInput
+	6,  // 49: feos.pod.v1.PodService.SweepObjectStore:input_type -> feos.pod.v1.SweepObjectStoreRequest
+	4,  // 50: feos.pod.v1.PodService.ListLiveObjects:input_type -> feos.pod.v1.ListLiveObjectsRequest
+	24, // 51: feos.pod.v1.PodService.CreatePod:output_type -> feos.pod.v1.CreatePodResponse
+	26, // 52: feos.pod.v1.PodService.StartPod:output_type -> feos.pod.v1.StartPodResponse
+	28, // 53: feos.pod.v1.PodService.StopPod:output_type -> feos.pod.v1.StopPodResponse
+	30, // 54: feos.pod.v1.PodService.DeletePod:output_type -> feos.pod.v1.DeletePodResponse
+	16, // 55: feos.pod.v1.PodService.GetPod:output_type -> feos.pod.v1.PodInfo
+	33, // 56: feos.pod.v1.PodService.ListPods:output_type -> feos.pod.v1.ListPodsResponse
+	35, // 57: feos.pod.v1.PodService.StreamPodEvents:output_type -> feos.pod.v1.PodEvent
+	37, // 58: feos.pod.v1.PodService.SuspendPod:output_type -> feos.pod.v1.SuspendPodResponse
+	39, // 59: feos.pod.v1.PodService.ResumePod:output_type -> feos.pod.v1.ResumePodResponse
+	47, // 60: feos.pod.v1.PodService.SetPodHttpBindings:output_type -> feos.pod.v1.SetPodHttpBindingsResponse
+	49, // 61: feos.pod.v1.PodService.SetPodTlsBindings:output_type -> feos.pod.v1.SetPodTlsBindingsResponse
+	41, // 62: feos.pod.v1.PodService.HibernatePod:output_type -> feos.pod.v1.HibernatePodResponse
+	43, // 63: feos.pod.v1.PodService.RestorePod:output_type -> feos.pod.v1.RestorePodResponse
+	45, // 64: feos.pod.v1.PodService.StreamPodConsole:output_type -> feos.pod.v1.PodConsoleOutput
+	7,  // 65: feos.pod.v1.PodService.SweepObjectStore:output_type -> feos.pod.v1.SweepObjectStoreResponse
+	5,  // 66: feos.pod.v1.PodService.ListLiveObjects:output_type -> feos.pod.v1.ListLiveObjectsResponse
+	51, // [51:67] is the sub-list for method output_type
+	35, // [35:51] is the sub-list for method input_type
+	35, // [35:35] is the sub-list for extension type_name
+	35, // [35:35] is the sub-list for extension extendee
+	0,  // [0:35] is the sub-list for field type_name
 }
 
 func init() { file_feos_pod_v1_pod_proto_init() }
@@ -3608,7 +3681,7 @@ func file_feos_pod_v1_pod_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_feos_pod_v1_pod_proto_rawDesc), len(file_feos_pod_v1_pod_proto_rawDesc)),
-			NumEnums:      3,
+			NumEnums:      4,
 			NumMessages:   52,
 			NumExtensions: 0,
 			NumServices:   1,

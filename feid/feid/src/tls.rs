@@ -106,17 +106,22 @@ impl fmt::Debug for Resolver {
 
 impl Resolver {
     fn key(&self, schemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
-        if !schemes.contains(&SignatureScheme::ED25519) {
-            log::warn!("feid: the peer does not take Ed25519; no certificate is presented");
-            return None;
-        }
-        match self.0.certified_key() {
-            Ok(key) => Some(key),
+        let key = match self.0.certified_key() {
+            Ok(key) => key,
             Err(e) => {
                 log::error!("feid: the workload's certificate: {e}");
-                None
+                return None;
             }
+        };
+        if key.key.choose_scheme(schemes).is_none() {
+            log::warn!(
+                "feid: the peer does not take the workload's key ({:?}); no certificate is \
+                 presented",
+                key.key.algorithm()
+            );
+            return None;
         }
+        Some(key)
     }
 }
 

@@ -462,6 +462,7 @@ impl feid_proto::Handler for Conn<'_> {
 mod tests {
     use super::*;
     use crate::dest::Net;
+    use crate::keys::KeyType;
     use crate::testkit::{
         await_record, records, seqpacket_listener, Feosd, IdentityPki, MapResolver, POD_ID,
     };
@@ -492,6 +493,11 @@ mod tests {
     /// A feos-authn with its control socket, its audit file and its vsock
     /// listener, as feosd starts it, and feosd's hello said.
     async fn pod(wait: Duration) -> Pod {
+        pod_of(wait, KeyType::Ed25519).await
+    }
+
+    /// As [`pod`], with an identity key of `key_type`.
+    async fn pod_of(wait: Duration, key_type: KeyType) -> Pod {
         let dir = tempfile::tempdir().unwrap();
         let control = dir.path().join("authn.sock");
         let listener = seqpacket_listener(&control);
@@ -505,7 +511,7 @@ mod tests {
         let vsock_listener = UnixListener::bind(&vsock).unwrap();
         let authn = Arc::new(Authn::new(
             POD_ID.into(),
-            Keys::generate().unwrap(),
+            Keys::generate_for(key_type).unwrap(),
             Arc::new(Audit::new(file.into())),
             Arc::new(Net::allowing_loopback(Arc::new(MapResolver::default()))),
         ));
@@ -598,6 +604,40 @@ mod tests {
             report["report"]["peer_spiffe"].as_str().unwrap().len(),
             REPORT_FIELD_MAX
         );
+    }
+
+    /// A pod whose control plane chose P-256: the signer checks the whole
+    /// input as for Ed25519, hashes it itself and signs, DER as TLS wants.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_p256_pods_signer_checks_the_input_and_hashes_it_itself() {
+        let pod = pod_of(IDENTITY_WAIT, KeyType::P256).await;
+        pod.feosd.answer_identity(&IdentityPki::new(), SPIFFE, 2700);
+        pod.feosd.ready("");
+        let public = pod.authn.keys.identity_public().to_vec();
+        assert_eq!(public.len(), 65);
+        let vsock = pod.vsock.clone();
+        blocking(move || {
+            let mut c = Client::connect(dial(&vsock, b"feid\n"), "test").unwrap();
+            for hash in [&[9u8; 32][..], &[7u8; 48][..]] {
+                let message = cv_input(hash);
+                let sig = c.sign(&message).unwrap();
+                ring::signature::UnparsedPublicKey::new(
+                    &ring::signature::ECDSA_P256_SHA256_ASN1,
+                    &public,
+                )
+                .verify(&message, &sig)
+                .expect("ecdsa_secp256r1_sha256 over the whole input");
+            }
+            // A digest alone is no CertificateVerify, and is not signed.
+            let e = c.sign(&[5u8; 32]).unwrap_err();
+            assert_eq!(e.code(), Some(code::REFUSED_NOT_CERTIFICATE_VERIFY));
+        })
+        .await;
+        let signed = await_record(&pod.audit, |r| {
+            r["type"] == "tls_signature" && r["error"].is_null()
+        })
+        .await;
+        assert_eq!(signed["identity"], SPIFFE);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -709,10 +749,25 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn two_pods_handshake_through_feid_with_their_keys_in_feos_authn() {
+        handshake_through_feid(KeyType::Ed25519, KeyType::Ed25519).await;
+    }
+
+    /// The same with P-256 keys, which a control plane chose for pods
+    /// whose peers do not verify Ed25519; and with one of each.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pods_with_p256_keys_handshake_through_feid() {
+        handshake_through_feid(KeyType::P256, KeyType::P256).await;
+        handshake_through_feid(KeyType::P256, KeyType::Ed25519).await;
+    }
+
+    async fn handshake_through_feid(web_key: KeyType, api_key: KeyType) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         const WEB: &str = "spiffe://run.example/project/acme/env/prod/service/web";
         let pki = IdentityPki::new();
-        let (web, api) = (pod(IDENTITY_WAIT).await, pod(IDENTITY_WAIT).await);
+        let (web, api) = (
+            pod_of(IDENTITY_WAIT, web_key).await,
+            pod_of(IDENTITY_WAIT, api_key).await,
+        );
         web.feosd
             .answer_named(&pki, WEB, &["web.acme.internal"], 2700);
         api.feosd

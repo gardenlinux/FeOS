@@ -30,6 +30,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	fleetv1 "github.com/gardenlinux/feos/go/gen/feos/fleet/v1"
+	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 )
 
 // backdate is how far before its issuance a certificate becomes valid:
@@ -238,7 +239,14 @@ func (i *Issuer) IssueIngress(csrDER []byte, name string, ttl time.Duration) (*f
 }
 
 // IssuePod issues a pod's certificate (ADR 0014) for the Ed25519 key of
-// csrDER: ClientAuth and ServerAuth, the URI spiffeID (its workload's,
+// csrDER, as IssuePodOfKeyType does for a pod made without a key type.
+func (i *Issuer) IssuePod(csrDER []byte, spiffeID string, subject pkix.Name, dnsNames []string, ttl time.Duration) (*fleetv1.Certificate, *x509.Certificate, error) {
+	return i.IssuePodOfKeyType(csrDER, podv1.IdentityKeyType_IDENTITY_KEY_TYPE_UNSPECIFIED, spiffeID, subject, dnsNames, ttl)
+}
+
+// IssuePodOfKeyType issues a pod's certificate (ADR 0014) for the key of
+// csrDER, which must be of keyType, the type the pod was made with
+// (CheckPodCSR): ClientAuth and ServerAuth, the URI spiffeID (its workload's,
 // WorkloadID) and the DNS names given, the subject given (PodSubject: the
 // pod in the CN, its workload in the OU, ADR 0036), valid for ttl. It refuses the
 // control plane's SPIFFE ID and every ID in the node and ingress
@@ -247,7 +255,8 @@ func (i *Issuer) IssueIngress(csrDER []byte, name string, ttl time.Duration) (*f
 // domains. The CSR's own
 // subject and names are ignored. It is renewed at three quarters of its
 // lifetime.
-func (i *Issuer) IssuePod(csrDER []byte, spiffeID string, subject pkix.Name, dnsNames []string, ttl time.Duration) (*fleetv1.Certificate, *x509.Certificate, error) {
+func (i *Issuer) IssuePodOfKeyType(csrDER []byte, keyType podv1.IdentityKeyType, spiffeID string, subject pkix.Name,
+	dnsNames []string, ttl time.Duration) (*fleetv1.Certificate, *x509.Certificate, error) {
 	if err := validatePodID(i.td, spiffeID); err != nil {
 		return nil, nil, err
 	}
@@ -268,7 +277,7 @@ func (i *Issuer) IssuePod(csrDER []byte, spiffeID string, subject pkix.Name, dns
 			return nil, nil, fmt.Errorf("DNS name %q lies outside the platform's DNS domains %v", n, i.cert.PermittedDNSDomains)
 		}
 	}
-	csr, _, err := CheckCSR(csrDER, false)
+	csr, _, err := CheckPodCSR(csrDER, keyType)
 	if err != nil {
 		return nil, nil, err
 	}

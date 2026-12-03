@@ -224,7 +224,7 @@ mod tests {
         authn.set_issuer(Arc::new(|_| {
             Box::pin(async { Ok(IssuePodCredentialsResponse::default()) })
         }));
-        authn.want(POD, true, "");
+        authn.want(POD, true, "", KeyType::Ed25519);
         authn
             .wait_ready(POD, Duration::from_secs(10))
             .await
@@ -265,7 +265,7 @@ mod tests {
         );
 
         // A pod whose process does not run: reset.
-        authn.want(POD, false, "");
+        authn.want(POD, false, "", KeyType::Ed25519);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while authn.pid(POD).is_some() {
             assert!(tokio::time::Instant::now() < deadline);

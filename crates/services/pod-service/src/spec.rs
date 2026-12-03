@@ -9,7 +9,7 @@ use feos_proto::microvm::{
     BalloonConfig, CpuConfig, DataDiskConfig, GuestNetworkConfig, GuestRoute, MemoryConfig,
     NetConfig, TapConfig, VmConfig,
 };
-use feos_proto::pod_service::{PodHttpBindings, PodSpec, Resources};
+use feos_proto::pod_service::{IdentityKeyType, PodHttpBindings, PodSpec, Resources};
 use feos_utils::filesystem::volume as feos_volume;
 use feos_utils::pod_id::PodId;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -116,8 +116,36 @@ pub fn normalize(mut spec: PodSpec) -> Result<PodSpec, Status> {
         check_http_bindings(&spec, bindings)?;
     }
     check_tls_bindings(&spec)?;
+    spec.identity_key_type = check_key_type(&spec)? as i32;
 
     Ok(spec)
+}
+
+/// The type of the pod's identity key (ADR 0014): a known one, only with
+/// an identity. Ed25519 stated is Ed25519 unset, so that a create that
+/// states it and one that does not are the same create.
+pub fn check_key_type(spec: &PodSpec) -> Result<IdentityKeyType, Status> {
+    let key_type = IdentityKeyType::try_from(spec.identity_key_type).map_err(|_| {
+        Status::invalid_argument(format!(
+            "unknown identity key type {}",
+            spec.identity_key_type
+        ))
+    })?;
+    match key_type {
+        IdentityKeyType::Unspecified | IdentityKeyType::Ed25519 => Ok(IdentityKeyType::Unspecified),
+        IdentityKeyType::EcdsaP256 if has_identity(spec) => Ok(key_type),
+        IdentityKeyType::EcdsaP256 => Err(Status::invalid_argument(
+            "an identity key type needs the pod's identity, which it has none of",
+        )),
+    }
+}
+
+/// The type of the key the pod's feos-authn makes.
+pub fn key_type(spec: &PodSpec) -> crate::authn::KeyType {
+    match IdentityKeyType::try_from(spec.identity_key_type) {
+        Ok(IdentityKeyType::EcdsaP256) => crate::authn::KeyType::P256,
+        _ => crate::authn::KeyType::Ed25519,
+    }
 }
 
 /// The most outbound TLS bindings a pod has.
@@ -993,5 +1021,30 @@ mod tests {
         let mut none = with("");
         none.identity.clear();
         assert!(check_tls_bindings(&none).is_err());
+    }
+
+    // The control plane states the key's type with the pod's identity;
+    // Ed25519 stated is Ed25519 unset.
+    #[test]
+    fn an_identity_key_type_is_known_and_needs_the_identity() {
+        let with = |t: IdentityKeyType| PodSpec {
+            identity: "spiffe://run.example/project/t/env/e/sandbox/s1".into(),
+            identity_key_type: t as i32,
+            ..spec(vec![container("main")])
+        };
+        let p256 = normalize(with(IdentityKeyType::EcdsaP256)).unwrap();
+        assert_eq!(p256.identity_key_type, IdentityKeyType::EcdsaP256 as i32);
+        assert_eq!(key_type(&p256), crate::authn::KeyType::P256);
+        let ed = normalize(with(IdentityKeyType::Ed25519)).unwrap();
+        assert_eq!(ed, normalize(with(IdentityKeyType::Unspecified)).unwrap());
+        assert_eq!(key_type(&ed), crate::authn::KeyType::Ed25519);
+        let mut unknown = with(IdentityKeyType::Unspecified);
+        unknown.identity_key_type = 9;
+        assert!(normalize(unknown).is_err());
+        let mut no_identity = with(IdentityKeyType::EcdsaP256);
+        no_identity.identity.clear();
+        assert!(normalize(no_identity).is_err());
+        assert_eq!(crate::authn::KeyType::P256.arg(), Some("p256"));
+        assert_eq!(crate::authn::KeyType::Ed25519.arg(), None);
     }
 }

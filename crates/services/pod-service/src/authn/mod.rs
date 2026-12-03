@@ -132,6 +132,26 @@ impl Config {
     }
 }
 
+/// The type of a pod's identity key, which its control plane chose (ADR
+/// 0014, `PodSpec.identity_key_type`): its process makes a key of it at
+/// every start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyType {
+    #[default]
+    Ed25519,
+    P256,
+}
+
+impl KeyType {
+    /// The process's `--key-type`; none for Ed25519, its default.
+    pub fn arg(self) -> Option<&'static str> {
+        match self {
+            KeyType::Ed25519 => None,
+            KeyType::P256 => Some("p256"),
+        }
+    }
+}
+
 /// What a pod wants of its `feos-authn`, as its record says.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wanted {
@@ -142,6 +162,8 @@ pub struct Wanted {
     /// The version of the bindings in its record (`PodHttpBindings`);
     /// empty: none stated.
     pub version: String,
+    /// The type of the pod's identity key, for the next start.
+    pub key_type: KeyType,
     /// The pod is deleted.
     gone: bool,
 }
@@ -285,8 +307,9 @@ impl Authn {
     }
 
     /// Follows what the pod wants: a process while `run`, a new one each
-    /// time it comes to want one, and its bindings of `version`.
-    pub fn want(&self, pod_id: &str, run: bool, version: &str) {
+    /// time it comes to want one, with an identity key of `key_type`, and
+    /// its bindings of `version`.
+    pub fn want(&self, pod_id: &str, run: bool, version: &str, key_type: KeyType) {
         let mut pods = lock(&self.inner.pods);
         // A pod that never wanted one has no slot; a process a feosd before
         // started for it is ended by `end_unclaimed`.
@@ -303,6 +326,7 @@ impl Authn {
             }
             wanted.run = run;
             wanted.version = version.to_string();
+            wanted.key_type = key_type;
             *wanted != before
         });
     }
@@ -589,7 +613,7 @@ async fn actor(
                 continue;
             }
             None if want.run && Instant::now() >= not_before => {
-                match start(&inner, &pod_id, want.generation).await {
+                match start(&inner, &pod_id, want.generation, want.key_type).await {
                     Ok(run) => {
                         let run = Arc::new(run);
                         connect(&inner, &run, wanted.clone(), error.clone()).await;
@@ -664,7 +688,12 @@ async fn sleep_until_or_pending(instant: Instant, waiting: bool) {
 
 /// Starts a run of the pod's process: its directory, its control socket's
 /// listener, its audit file, a user, and the process in its jail.
-async fn start(inner: &Arc<Inner>, pod_id: &str, generation: u64) -> io::Result<Run> {
+async fn start(
+    inner: &Arc<Inner>,
+    pod_id: &str,
+    generation: u64,
+    key_type: KeyType,
+) -> io::Result<Run> {
     let uid = {
         let mut uids = lock(&inner.uids);
         let uid = (jail::UID_BASE..jail::UID_BASE + jail::UID_COUNT)
@@ -674,7 +703,7 @@ async fn start(inner: &Arc<Inner>, pod_id: &str, generation: u64) -> io::Result<
         uid
     };
     let (inner2, id) = (inner.clone(), pod_id.to_string());
-    let started = tokio::task::spawn_blocking(move || launch(&inner2, &id, uid))
+    let started = tokio::task::spawn_blocking(move || launch(&inner2, &id, uid, key_type))
         .await
         .map_err(io::Error::other)
         .and_then(|started| started);
@@ -693,7 +722,7 @@ async fn start(inner: &Arc<Inner>, pod_id: &str, generation: u64) -> io::Result<
 }
 
 /// [`start`]'s blocking part: returns the pid and its pidfd.
-fn launch(inner: &Inner, pod_id: &str, uid: u32) -> io::Result<(i32, OwnedFd)> {
+fn launch(inner: &Inner, pod_id: &str, uid: u32, key_type: KeyType) -> io::Result<(i32, OwnedFd)> {
     let dir = inner.dir.join(pod_id);
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -728,6 +757,7 @@ fn launch(inner: &Inner, pod_id: &str, uid: u32) -> io::Result<(i32, OwnedFd)> {
     let pid = (inner.launch)(&jail::Start {
         binary: &inner.config.binary,
         pod_id,
+        key_type,
         audit: &audit,
         control: &listener,
         root: &root,
@@ -1328,7 +1358,7 @@ mod tests {
         let path = jail.join("v.sock_10002");
         let at = path.clone();
         authn.set_vsock_path(Arc::new(move |_| at.clone()));
-        authn.want(POD, true, "v1");
+        authn.want(POD, true, "v1", KeyType::Ed25519);
         authn
             .wait_ready(POD, Duration::from_secs(10))
             .await
@@ -1364,7 +1394,7 @@ mod tests {
         authn.set_issuer(issuer(version.clone()));
 
         // Nothing says hello before the node's prefixes are known.
-        authn.want(POD, true, "v1");
+        authn.want(POD, true, "v1", KeyType::Ed25519);
         let error = authn
             .wait_ready(POD, Duration::from_millis(500))
             .await
@@ -1423,7 +1453,7 @@ mod tests {
 
         // The bindings move on: fetched again.
         *lock(&version) = "v2".to_string();
-        authn.want(POD, true, "v2");
+        authn.want(POD, true, "v2", KeyType::Ed25519);
         within("the refetch", || {
             ops(&seen).contains(&"refetch".to_string())
         })
@@ -1438,14 +1468,14 @@ mod tests {
         assert_eq!(authn.pid(POD), Some(pid), "the same run");
 
         // The run ends with the pod's; another begins with a new process.
-        authn.want(POD, false, "v2");
+        authn.want(POD, false, "v2", KeyType::Ed25519);
         within("the end", || !alive(pid)).await;
         within("the record's removal", || !pod_dir.join(RECORD).exists()).await;
         assert!(authn
             .pass(POD, 80, peer, std::io::stdin().as_fd())
             .await
             .is_err());
-        authn.want(POD, true, "v2");
+        authn.want(POD, true, "v2", KeyType::Ed25519);
         authn
             .wait_ready(POD, Duration::from_secs(10))
             .await
@@ -1471,7 +1501,7 @@ mod tests {
         };
         let authn = Authn::with_launcher(config, dir.path(), fake::deaf_launcher());
         authn.set_deny_prefixes(Vec::new());
-        authn.want(POD, true, "");
+        authn.want(POD, true, "", KeyType::Ed25519);
         let (_ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let peer: std::net::SocketAddr = "169.254.16.5:40000".parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1513,7 +1543,7 @@ mod tests {
         let seen = fake::Shared::default();
         let authn = authn(dir.path(), &seen);
         authn.set_issuer(issuer(Arc::new(Mutex::new(String::new()))));
-        authn.want(POD, true, "");
+        authn.want(POD, true, "", KeyType::Ed25519);
         authn
             .wait_ready(POD, Duration::from_secs(10))
             .await
@@ -1532,7 +1562,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let seen = fake::Shared::default();
         let authn = authn(dir.path(), &seen);
-        authn.want(POD, true, "");
+        authn.want(POD, true, "", KeyType::Ed25519);
         let error = authn
             .wait_ready(POD, Duration::from_millis(500))
             .await
@@ -1557,8 +1587,8 @@ mod tests {
         let pids = first.block_on(async {
             let authn = authn(dir.path(), &seen);
             authn.set_issuer(issuer(Arc::new(Mutex::new("v1".into()))));
-            authn.want(POD, true, "v1");
-            authn.want(other, true, "v1");
+            authn.want(POD, true, "v1", KeyType::Ed25519);
+            authn.want(other, true, "v1", KeyType::Ed25519);
             authn
                 .wait_ready(POD, Duration::from_secs(10))
                 .await
@@ -1577,8 +1607,8 @@ mod tests {
             let authn = authn(dir.path(), &seen);
             authn.set_issuer(issuer(Arc::new(Mutex::new("v1".into()))));
             let hellos = ops(&seen).iter().filter(|op| *op == "hello").count();
-            authn.want(POD, true, "v1");
-            authn.want(other, false, "v1");
+            authn.want(POD, true, "v1", KeyType::Ed25519);
+            authn.want(other, false, "v1", KeyType::Ed25519);
             authn.end_unclaimed().await;
             authn
                 .wait_ready(POD, Duration::from_secs(10))

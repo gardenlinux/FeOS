@@ -5,12 +5,15 @@
 //! started by `feosd` with the pod's microVM:
 //!
 //!     feos-authn --pod-id <id> --audit-fd 3 --control-fd 4 [--vsock-fd 5]
+//!                [--key-type ed25519|p256]
 //!
 //! fd 3 is the pod's audit file, open for appending; fd 4 the listening
 //! `SOCK_SEQPACKET` control socket; fd 5, when given, the listening
 //! stream socket that the microVM's vsock port 10002 connects to, on which
 //! FeID's signer serves. `feosd` hands that socket over the control
-//! socket instead, once the microVM's jail is there. It logs to stderr.
+//! socket instead, once the microVM's jail is there. `--key-type` is the
+//! type of the pod's identity key, which its control plane chose (ADR
+//! 0014); Ed25519 without. It logs to stderr.
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::process::ExitCode;
@@ -19,7 +22,7 @@ use std::sync::Arc;
 use clap::Parser;
 use feos_authn::audit::Audit;
 use feos_authn::dest::SystemResolver;
-use feos_authn::keys::Keys;
+use feos_authn::keys::{KeyType, Keys};
 use feos_authn::{jail, Authn, Net};
 
 #[derive(Parser)]
@@ -43,6 +46,10 @@ struct Args {
     /// which FeID's signer serves. Without, the pod has no signer.
     #[arg(long)]
     vsock_fd: Option<i32>,
+    /// The type of the pod's identity key, made at this start: ed25519 or
+    /// p256, as the pod's control plane chose.
+    #[arg(long, default_value = "ed25519", value_parser = KeyType::parse)]
+    key_type: KeyType,
     /// Skip the seccomp filter, rlimits and the dropping of capabilities:
     /// for debugging only.
     #[arg(long, hide = true)]
@@ -92,7 +99,7 @@ fn main() -> ExitCode {
             args.vsock_fd.map(|fd| OwnedFd::from_raw_fd(fd)),
         )
     };
-    let keys = match Keys::generate() {
+    let keys = match Keys::generate_for(args.key_type) {
         Ok(k) => k,
         Err(e) => {
             log::error!("{e}");
@@ -120,7 +127,11 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let (pod_id, allow_loopback) = (args.pod_id, args.allow_loopback);
-    log::info!("feos-authn {} for pod {pod_id}", env!("CARGO_PKG_VERSION"));
+    log::info!(
+        "feos-authn {} for pod {pod_id}, its identity key {}",
+        env!("CARGO_PKG_VERSION"),
+        keys.key_type().as_str()
+    );
     runtime.block_on(async move {
         let net = Arc::new(match allow_loopback {
             true => Net::allowing_loopback(Arc::new(SystemResolver)),
