@@ -64,7 +64,17 @@ feosd)
 	done
 	# The pods' upstream resolvers, instead of feosd's public defaults
 	# (IPv6 first), e.g. the VPC's resolver where the node has no IPv6
-	# address of its own.
+	# address of its own. "resolv.conf": the nameservers of this pod's
+	# /etc/resolv.conf, the cluster's DNS that the kubelet gives a pod with
+	# dnsPolicy ClusterFirstWithHostNet.
+	if [ "${DNS_UPSTREAMS:-}" = resolv.conf ]; then
+		DNS_UPSTREAMS=$(sed -n 's/^[[:space:]]*nameserver[[:space:]][[:space:]]*\([^[:space:]#]*\).*/\1/p' /etc/resolv.conf | tr '\n' ' ')
+		[ -n "$DNS_UPSTREAMS" ] || {
+			echo "run: DNS_UPSTREAMS=resolv.conf, and /etc/resolv.conf names no nameserver" >&2
+			exit 1
+		}
+		log "DNS upstreams from /etc/resolv.conf: $DNS_UPSTREAMS"
+	fi
 	for upstream in ${DNS_UPSTREAMS:-}; do
 		set -- "$@" --dns-upstream "$upstream"
 	done
