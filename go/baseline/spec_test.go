@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package tools
+package baseline
 
 import (
 	"bytes"
@@ -88,63 +88,63 @@ func TestSpecsGolden(t *testing.T) {
 // in argv[0]: a placeholder as bash -c needs would shift every argument by
 // one, and the timeout would arrive as the command.
 func TestProcessArgv(t *testing.T) {
-	c, err := prepare(ToolProcessStart, json.RawMessage(`{"command":"npm run dev","timeout":1800,"name":"dev","cwd":"/workspace"}`), DefaultTimeout)
+	c, err := Prepare(ToolProcessStart, json.RawMessage(`{"command":"npm run dev","timeout":1800,"name":"dev","cwd":"/workspace"}`), DefaultTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.argv) != 7 || c.argv[0] != "python3" || c.argv[1] != "-c" || c.argv[2] != processStartScript {
-		t.Fatalf("argv %q", c.argv)
+	if len(c.Argv) != 7 || c.Argv[0] != "python3" || c.Argv[1] != "-c" || c.Argv[2] != ProcessStartScript {
+		t.Fatalf("argv %q", c.Argv)
 	}
-	if got := c.argv[3:]; got[0] != "npm run dev" || got[1] != "1800" || got[2] != "dev" || got[3] != "/workspace" {
+	if got := c.Argv[3:]; got[0] != "npm run dev" || got[1] != "1800" || got[2] != "dev" || got[3] != "/workspace" {
 		t.Errorf("arguments %q", got)
 	}
-	if c.startTimeout != 1800*time.Second || c.timeout != DefaultTimeout {
-		t.Errorf("start timeout %v, call timeout %v", c.startTimeout, c.timeout)
+	if c.StartTimeout != 1800*time.Second || c.Timeout != DefaultTimeout {
+		t.Errorf("start timeout %v, call timeout %v", c.StartTimeout, c.Timeout)
 	}
 	for args, want := range map[string]string{
 		`{"command":"x","timeout":-1}`:  "timeout must be 0 (no limit) or a number of seconds",
 		`{"command":"  ","timeout":0}`:  "command is required",
 		`{"command":"x","timeout":"1"}`: "json: cannot unmarshal string into Go struct field ProcessStartParams.timeout of type int",
 	} {
-		if _, err := prepare(ToolProcessStart, json.RawMessage(args), DefaultTimeout); err == nil || err.Error() != want {
+		if _, err := Prepare(ToolProcessStart, json.RawMessage(args), DefaultTimeout); err == nil || err.Error() != want {
 			t.Errorf("%s: %v, want %q", args, err, want)
 		}
 	}
-	c, err = prepare(ToolProcessLogs, json.RawMessage(`{"id":"120001-abc"}`), DefaultTimeout)
+	c, err = Prepare(ToolProcessLogs, json.RawMessage(`{"id":"120001-abc"}`), DefaultTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.argv[2] != processLogsScript || c.argv[3] != "120001-abc" || c.argv[4] != "100" {
-		t.Errorf("process_logs argv %q (the default is 100 lines)", c.argv[3:])
+	if c.Argv[2] != ProcessLogsScript || c.Argv[3] != "120001-abc" || c.Argv[4] != "100" {
+		t.Errorf("process_logs argv %q (the default is 100 lines)", c.Argv[3:])
 	}
-	c, _ = prepare(ToolProcessStop, json.RawMessage(`{"id":"120001-abc"}`), DefaultTimeout)
-	if len(c.argv) != 4 || c.argv[2] != processStopScript || c.argv[3] != "120001-abc" {
-		t.Errorf("process_stop argv %q", c.argv)
+	c, _ = Prepare(ToolProcessStop, json.RawMessage(`{"id":"120001-abc"}`), DefaultTimeout)
+	if len(c.Argv) != 4 || c.Argv[2] != ProcessStopScript || c.Argv[3] != "120001-abc" {
+		t.Errorf("process_stop argv %q", c.Argv)
 	}
-	c, _ = prepare(ToolProcessList, json.RawMessage(`{}`), DefaultTimeout)
-	if len(c.argv) != 3 || c.argv[2] != processListScript {
-		t.Errorf("process_list argv %q", c.argv)
+	c, _ = Prepare(ToolProcessList, json.RawMessage(`{}`), DefaultTimeout)
+	if len(c.Argv) != 3 || c.Argv[2] != ProcessListScript {
+		t.Errorf("process_list argv %q", c.Argv)
 	}
-	c, _ = prepare(ToolBash, json.RawMessage(`{"command":"ls","timeout":7}`), DefaultTimeout)
-	if strings.Join(c.argv, "|") != "bash|-c|ls" || c.timeout != 7*time.Second {
-		t.Errorf("bash argv %q timeout %v", c.argv, c.timeout)
+	c, _ = Prepare(ToolBash, json.RawMessage(`{"command":"ls","timeout":7}`), DefaultTimeout)
+	if strings.Join(c.Argv, "|") != "bash|-c|ls" || c.Timeout != 7*time.Second {
+		t.Errorf("bash argv %q timeout %v", c.Argv, c.Timeout)
 	}
-	c, _ = prepare(ToolBash, json.RawMessage(`{"command":"ls","timeout":-3}`), DefaultTimeout)
-	if c.timeout != DefaultTimeout {
-		t.Errorf("bash with a negative timeout: %v", c.timeout)
+	c, _ = Prepare(ToolBash, json.RawMessage(`{"command":"ls","timeout":-3}`), DefaultTimeout)
+	if c.Timeout != DefaultTimeout {
+		t.Errorf("bash with a negative timeout: %v", c.Timeout)
 	}
 
 	// A timeout too large for a time.Duration is cut to the largest one
 	// the pods' protocol carries, never wrapped around into the past; the
 	// script still gets the number as written.
 	limit := time.Duration(math.MaxUint32) * time.Second
-	c, _ = prepare(ToolBash, json.RawMessage(`{"command":"ls","timeout":10000000000}`), DefaultTimeout)
-	if c.timeout != limit {
-		t.Errorf("bash with a huge timeout: %v", c.timeout)
+	c, _ = Prepare(ToolBash, json.RawMessage(`{"command":"ls","timeout":10000000000}`), DefaultTimeout)
+	if c.Timeout != limit {
+		t.Errorf("bash with a huge timeout: %v", c.Timeout)
 	}
-	c, _ = prepare(ToolProcessStart, json.RawMessage(`{"command":"x","timeout":10000000000}`), DefaultTimeout)
-	if c.startTimeout != limit || c.argv[4] != "10000000000" {
-		t.Errorf("process_start with a huge timeout: %v %q", c.startTimeout, c.argv[4])
+	c, _ = Prepare(ToolProcessStart, json.RawMessage(`{"command":"x","timeout":10000000000}`), DefaultTimeout)
+	if c.StartTimeout != limit || c.Argv[4] != "10000000000" {
+		t.Errorf("process_start with a huge timeout: %v %q", c.StartTimeout, c.Argv[4])
 	}
 }
 
@@ -165,15 +165,16 @@ func TestPrepareErrors(t *testing.T) {
 		{ToolRg, `{"pattern":"x","context":-1}`, "context must not be negative, got -1"},
 		{ToolFd, `{"pattern":"x","limit":-5}`, "limit must not be negative, got -5"},
 		{ToolRead, `[1]`, "json: cannot unmarshal array into Go value of type tools.ReadParams"},
+		{ToolEdit, `{"path":"/a","edits":5}`, "json: cannot unmarshal number into Go struct field EditParams.edits of type []tools.EditOp"},
 		{"nope", `{}`, `unknown tool "nope"`},
 	} {
-		_, err := prepare(tc.tool, json.RawMessage(tc.args), DefaultTimeout)
+		_, err := Prepare(tc.tool, json.RawMessage(tc.args), DefaultTimeout)
 		if err == nil || err.Error() != tc.want {
 			t.Errorf("%s %s: %v, want %q", tc.tool, tc.args, err, tc.want)
 		}
 	}
 	// An empty bash command is a command: bash -c "" exits 0.
-	if _, err := prepare(ToolBash, json.RawMessage(`{}`), DefaultTimeout); err != nil {
+	if _, err := Prepare(ToolBash, json.RawMessage(`{}`), DefaultTimeout); err != nil {
 		t.Errorf("bash without a command: %v", err)
 	}
 }
@@ -185,10 +186,10 @@ func TestProcessScriptsCompile(t *testing.T) {
 		t.Skip("python3 is not installed")
 	}
 	for name, src := range map[string]string{
-		"processStartScript": processStartScript,
-		"processListScript":  processListScript,
-		"processLogsScript":  processLogsScript,
-		"processStopScript":  processStopScript,
+		"ProcessStartScript": ProcessStartScript,
+		"ProcessListScript":  ProcessListScript,
+		"ProcessLogsScript":  ProcessLogsScript,
+		"ProcessStopScript":  ProcessStopScript,
 	} {
 		cmd := exec.Command("python3", "-c", `import sys; compile(sys.stdin.read(), sys.argv[1], "exec")`, name)
 		cmd.Stdin = strings.NewReader(src)
@@ -202,7 +203,7 @@ func TestProcessScriptsCompile(t *testing.T) {
 // the container's directory.
 func runScript(t *testing.T, root, script string, args ...string) (string, int) {
 	t.Helper()
-	src := strings.ReplaceAll(script, processRoot, root)
+	src := strings.ReplaceAll(script, ProcessRoot, root)
 	cmd := exec.Command("python3", append([]string{"-c", src}, args...)...)
 	out, err := cmd.Output()
 	code := 0
@@ -227,15 +228,15 @@ func TestProcessScriptsRun(t *testing.T) {
 	}
 	root := filepath.Join(t.TempDir(), "processes")
 
-	out, code := runScript(t, root, processListScript)
+	out, code := runScript(t, root, ProcessListScript)
 	if out != "no background processes\n" || code != 0 {
 		t.Fatalf("empty list %q, %d", out, code)
 	}
-	if rows, ok := parseProcessList(out); !ok || len(rows) != 0 {
+	if rows, ok := ParseProcessList(out); !ok || len(rows) != 0 {
 		t.Errorf("parse of the empty list: %v %v", rows, ok)
 	}
 
-	out, code = runScript(t, root, processStartScript, "echo hello; echo oops >&2; sleep 30", "60", "dev server", "")
+	out, code = runScript(t, root, ProcessStartScript, "echo hello; echo oops >&2; sleep 30", "60", "dev server", "")
 	if code != 0 {
 		t.Fatalf("start: %d %q", code, out)
 	}
@@ -252,11 +253,11 @@ func TestProcessScriptsRun(t *testing.T) {
 	if handle.Timeout != 60 || handle.Name != "dev server" || handle.Log != filepath.Join(root, handle.ID, "log") || handle.PGID == 0 {
 		t.Errorf("handle %+v", handle)
 	}
-	if id, ok := parseHandle(out); !ok || id != handle.ID {
-		t.Errorf("parseHandle %q %v", id, ok)
+	if id, ok := ParseHandle(out); !ok || id != handle.ID {
+		t.Errorf("ParseHandle %q %v", id, ok)
 	}
-	quick, _ := runScript(t, root, processStartScript, "sh -c 'exit 7'", "0", "", "")
-	quickID, _ := parseHandle(quick)
+	quick, _ := runScript(t, root, ProcessStartScript, "sh -c 'exit 7'", "0", "", "")
+	quickID, _ := ParseHandle(quick)
 
 	waitFor(t, "the log", func() bool {
 		b, _ := os.ReadFile(handle.Log)
@@ -267,7 +268,7 @@ func TestProcessScriptsRun(t *testing.T) {
 		return err == nil
 	})
 
-	out, _ = runScript(t, root, processListScript)
+	out, _ = runScript(t, root, ProcessListScript)
 	if !strings.HasPrefix(out, "[\n  {\n") {
 		t.Errorf("list is not an indented JSON array: %q", out)
 	}
@@ -286,38 +287,38 @@ func TestProcessScriptsRun(t *testing.T) {
 	if done["running"] != false || done["exit_code"] != float64(7) || done["seconds_left"] != nil {
 		t.Errorf("ended row %v", done)
 	}
-	rows, ok := parseProcessList(out)
+	rows, ok := ParseProcessList(out)
 	if !ok || len(rows) != 2 {
 		t.Fatalf("parse %v %v", rows, ok)
 	}
 
-	out, code = runScript(t, root, processLogsScript, handle.ID, "100")
+	out, code = runScript(t, root, ProcessLogsScript, handle.ID, "100")
 	if code != 0 || !strings.Contains(out, "hello\n") || !strings.Contains(out, "oops\n") {
 		t.Errorf("logs %d %q", code, out)
 	}
-	out, code = runScript(t, root, processLogsScript, quickID, "100")
+	out, code = runScript(t, root, ProcessLogsScript, quickID, "100")
 	if code != 0 || out != "(no output yet)\n" {
 		t.Errorf("logs of a silent process %d %q", code, out)
 	}
-	out, code = runScript(t, root, processLogsScript, "000000-nope", "100")
+	out, code = runScript(t, root, ProcessLogsScript, "000000-nope", "100")
 	if code != 1 || out != "no such process: 000000-nope\n" {
 		t.Errorf("logs of an unknown process %d %q", code, out)
 	}
 
-	out, code = runScript(t, root, processStopScript, handle.ID)
+	out, code = runScript(t, root, ProcessStopScript, handle.ID)
 	if code != 0 || out != "process "+handle.ID+" stopped\n" {
 		t.Errorf("stop %d %q", code, out)
 	}
-	out, code = runScript(t, root, processStopScript, handle.ID)
+	out, code = runScript(t, root, ProcessStopScript, handle.ID)
 	if code != 0 || out != "process "+handle.ID+" was not running any more\n" {
 		t.Errorf("second stop %d %q", code, out)
 	}
-	out, code = runScript(t, root, processStopScript, "000000-nope")
+	out, code = runScript(t, root, ProcessStopScript, "000000-nope")
 	if code != 1 || out != "no such process: 000000-nope\n" {
 		t.Errorf("stop of an unknown process %d %q", code, out)
 	}
-	out, _ = runScript(t, root, processListScript)
-	rows, _ = parseProcessList(out)
+	out, _ = runScript(t, root, ProcessListScript)
+	rows, _ = ParseProcessList(out)
 	for _, r := range rows {
 		if r.Running {
 			t.Errorf("%s still runs after the stop: %q", r.ID, out)

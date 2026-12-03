@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gardenlinux/feos/go/baseline"
 	containerv1 "github.com/gardenlinux/feos/go/gen/feos/container/v1"
 	toolv1 "github.com/gardenlinux/feos/go/gen/feos/tool/v1"
 	"github.com/gardenlinux/feos/go/internal/model"
@@ -39,9 +40,9 @@ const noCwdExit = 3
 // that restarts for days leaves no more behind.
 const keptExited = 3
 
-// detachedStartScript is processStartScript with a check of the working
-// directory first, so that a directory that does not exist yet (an
-// attached service whose checkout is not there) is told apart from a
+// detachedStartScript is baseline.ProcessStartScript with a check of the
+// working directory first, so that a directory that does not exist yet
+// (an attached service whose checkout is not there) is told apart from a
 // failed start: it exits noCwdExit then. Before it starts a named
 // process, it removes the records of processes of that name that are
 // over (exited, stopped, or lost with a cold restore) but the newest
@@ -72,8 +73,8 @@ def prune(root, name, keep):
     for _,tid in sorted(over)[:-keep]:
         shutil.rmtree(os.path.join(root,tid), ignore_errors=True)
 if sys.argv[3] and len(sys.argv) > 5:
-    prune("` + processRoot + `", sys.argv[3], int(sys.argv[5]))
-` + processStartScript
+    prune("` + baseline.ProcessRoot + `", sys.argv[3], int(sys.argv[5]))
+` + baseline.ProcessStartScript
 
 // detachedListScript prints the records of the processes named argv[1]
 // (every one for ""), and of the ids argv[2:] whatever their names, as one
@@ -83,7 +84,7 @@ if sys.argv[3] and len(sys.argv) > 5:
 // processes nor the agent's own make the answer longer than a tool's
 // output may be.
 const detachedListScript = `import json,os,sys
-root = "` + processRoot + `"
+root = "` + baseline.ProcessRoot + `"
 name = sys.argv[1]
 ids = set(sys.argv[2:])
 def read(d,k,default=""):
@@ -138,13 +139,13 @@ func (r *Runner) ExecDetached(ctx context.Context, lease model.Lease, argv []str
 	actx, cancel := withLimit(ctx, lease.SandboxID, timeout)
 	defer cancel()
 	stream, err := containerv1.NewContainerServiceClient(conn).Exec(actx, &containerv1.ExecRequest{
-		ContainerId: mainContainer, Command: argv, Env: env, WorkingDir: cwd,
+		ContainerId: baseline.MainContainer, Command: argv, Env: env, WorkingDir: cwd,
 	})
 	if err != nil {
 		return -1, "", "", r.callError(lease.Node, deadline(ctx, actx, timeout, err))
 	}
 	var out, errs strings.Builder
-	var outCap, errCap streamCap
+	var outCap, errCap baseline.StreamCap
 	code, exited := -1, false
 	for {
 		f, err := stream.Recv()
@@ -156,11 +157,11 @@ func (r *Runner) ExecDetached(ctx context.Context, lease model.Lease, argv []str
 		}
 		switch fr := f.GetFrame().(type) {
 		case *containerv1.ExecStreamFrame_Stdout:
-			if s, ok := outCap.take(fr.Stdout); ok {
+			if s, ok := outCap.Take(fr.Stdout); ok {
 				out.WriteString(s)
 			}
 		case *containerv1.ExecStreamFrame_Stderr:
-			if s, ok := errCap.take(fr.Stderr); ok {
+			if s, ok := errCap.Take(fr.Stderr); ok {
 				errs.WriteString(s)
 			}
 		case *containerv1.ExecStreamFrame_ExitCode:
@@ -242,7 +243,7 @@ func (r *Runner) StartProcessDetached(ctx context.Context, lease model.Lease, p 
 	case code != 0:
 		return "", fmt.Errorf("start %s: exited %d: %s", p.Name, code, firstLine(stderr+stdout))
 	}
-	id, ok := parseHandle(stdout)
+	id, ok := baseline.ParseHandle(stdout)
 	if !ok {
 		return "", fmt.Errorf("start %s: no handle in %q", p.Name, firstLine(stdout))
 	}
@@ -270,7 +271,7 @@ func (r *Runner) ProcessesDetached(ctx context.Context, lease model.Lease, name 
 	if code != 0 {
 		return nil, fmt.Errorf("process_list exited with %d: %s", code, firstLine(stderr+stdout))
 	}
-	if strings.Contains(stdout, streamMarker) {
+	if strings.Contains(stdout, baseline.StreamMarker) {
 		return nil, errors.New("process_list: the output is longer than a tool's output may be")
 	}
 	var rows []detachedRow
@@ -292,12 +293,12 @@ func (r *Runner) ProcessLogsDetached(ctx context.Context, lease model.Lease, id 
 		lines = 100
 	}
 	code, stdout, stderr, err := r.ExecDetached(ctx, lease,
-		[]string{"python3", "-c", processLogsScript, id, strconv.Itoa(lines)}, nil, "/", r.defaultTimeout)
+		[]string{"python3", "-c", baseline.ProcessLogsScript, id, strconv.Itoa(lines)}, nil, "/", r.defaultTimeout)
 	if err != nil {
 		return nil, err
 	}
 	switch {
-	case code == 1 && strings.HasPrefix(stdout, unknownProcess):
+	case code == 1 && strings.HasPrefix(stdout, baseline.UnknownProcess):
 		return nil, fmt.Errorf("process %s: %w", id, ErrNoProcess)
 	case code != 0:
 		return nil, fmt.Errorf("process_logs exited with %d: %s", code, firstLine(stderr+stdout))
@@ -317,7 +318,7 @@ func (r *Runner) ReadDetached(ctx context.Context, lease model.Lease, path strin
 	var resp *toolv1.ReadResponse
 	err := r.unaryDetached(ctx, lease, func(ctx context.Context, c toolv1.ToolServiceClient) error {
 		var err error
-		resp, err = c.Read(ctx, &toolv1.ReadRequest{Container: mainContainer, Path: path})
+		resp, err = c.Read(ctx, &toolv1.ReadRequest{Container: baseline.MainContainer, Path: path})
 		return err
 	})
 	switch {
@@ -335,13 +336,13 @@ func (r *Runner) ReadDetached(ctx context.Context, lease model.Lease, path strin
 // nil when it was not running any more, an error wrapping ErrNoProcess for
 // an id the container does not know.
 func (r *Runner) StopProcessDetached(ctx context.Context, lease model.Lease, id string) error {
-	code, stdout, stderr, err := r.ExecDetached(ctx, lease, []string{"python3", "-c", processStopScript, id}, nil, "/",
+	code, stdout, stderr, err := r.ExecDetached(ctx, lease, []string{"python3", "-c", baseline.ProcessStopScript, id}, nil, "/",
 		r.defaultTimeout)
 	if err != nil {
 		return err
 	}
 	switch {
-	case code == 1 && strings.HasPrefix(stdout, unknownProcess):
+	case code == 1 && strings.HasPrefix(stdout, baseline.UnknownProcess):
 		return fmt.Errorf("process %s: %w", id, ErrNoProcess)
 	case code != 0:
 		return fmt.Errorf("process_stop exited with %d: %s", code, firstLine(stderr+stdout))

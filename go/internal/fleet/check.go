@@ -76,9 +76,9 @@ func checkInTx(ctx context.Context, tx *store.Store, node, serial string) error 
 // node may connect from peerAddr, decided in one statement on the database
 // clock, never from a cache. It returns the certificate's revocation time
 // when one lies ahead (a superseded certificate in its grace). A definitive
-// refusal wraps model.ErrNodeRefused, with the text the refusal server
+// refusal wraps nodelink.ErrNodeRefused, with the text the refusal server
 // answers; a re-check of a superseded certificate past its grace returns
-// model.ErrCertSuperseded. Presented at accept (atAccept) past its grace,
+// nodelink.ErrCertSuperseded. Presented at accept (atAccept) past its grace,
 // a superseded certificate means that two holders use the node's identity:
 // the node is declared forked (§8 "Certificate lineage"). Any other error
 // is transient.
@@ -92,7 +92,7 @@ func (s *Service) CheckNode(ctx context.Context, node, serial, peerAddr string, 
 	}
 	if supersededPast(c) {
 		if !atAccept {
-			return time.Time{}, fmt.Errorf("certificate %s of node %s: %w", serial, node, model.ErrCertSuperseded)
+			return time.Time{}, fmt.Errorf("certificate %s of node %s: %w", serial, node, nodelink.ErrCertSuperseded)
 		}
 		return s.fork(ctx, node, serial, peerAddr)
 	}

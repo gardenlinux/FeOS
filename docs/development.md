@@ -66,7 +66,9 @@ go/                     the Go module github.com/gardenlinux/feos/go: ferund,
                         ferun-ingress, ferun-auth, ferun-testnode and
                         feos-k8s (cmd/),
                         their packages (internal/), the generated code of
-                        proto/ (gen/)
+                        proto/ (gen/), and what a control plane other than
+                        FeRun imports (ADR 0069): nodelink/, pki/, podid/
+                        and baseline/
 web/                    ferund's management UI (React, Vite), built into
                         go/internal/ui/dist
 fechat/                 FeChat, FeRun's reference client, at chat.fecode.dev

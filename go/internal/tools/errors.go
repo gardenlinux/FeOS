@@ -50,12 +50,6 @@ var ErrExecCap = errors.New("too many execs at once")
 // exec): the sandbox's node is being drained by force.
 var ErrCancelled = errors.New("the call was cancelled by the control plane: the sandbox's node is being drained")
 
-// TimeoutError is a call into the guest that ran past its deadline. It
-// reads "timeout after <N>s", the deadline in seconds.
-type TimeoutError struct{ Seconds int }
-
-func (e *TimeoutError) Error() string { return fmt.Sprintf("timeout after %ds", e.Seconds) }
-
 // The answers of the calls with an id (ADR 0023, keyed.go).
 var (
 	// ErrBadCallKey is a call id outside the alphabet or the length.

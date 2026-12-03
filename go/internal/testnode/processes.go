@@ -27,7 +27,7 @@ import (
 // records.
 
 // processRoot is where the control plane's process scripts keep their
-// records (tools.processRoot); it tells the scripts apart from other
+// records (baseline.ProcessRoot); it tells the scripts apart from other
 // commands.
 const processRoot = `root = "/var/lib/sandbox-processes"`
 

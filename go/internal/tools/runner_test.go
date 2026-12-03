@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/gardenlinux/feos/go/baseline"
 	containerv1 "github.com/gardenlinux/feos/go/gen/feos/container/v1"
 	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 	toolv1 "github.com/gardenlinux/feos/go/gen/feos/tool/v1"
@@ -583,7 +584,7 @@ func TestActivityRows(t *testing.T) {
 	if s := rows[6]; len(s.Params) > 4<<10 || !strings.Contains(string(s.Params), "… (102400 bytes)") || s.Name != "write: /big" {
 		t.Errorf("a large write's params: %d bytes, name %q", len(s.Params), s.Name)
 	}
-	if e := rows[9]; !strings.HasSuffix(e.Output, streamMarker) || len(e.Output) > 50000+len(streamMarker) || e.OutputTruncated {
+	if e := rows[9]; !strings.HasSuffix(e.Output, baseline.StreamMarker) || len(e.Output) > 50000+len(baseline.StreamMarker) || e.OutputTruncated {
 		t.Errorf("audit output %d bytes, truncated %v", len(e.Output), e.OutputTruncated)
 	}
 	// The audit copy is cut at the activity log's cap and says so.
@@ -611,7 +612,7 @@ func TestActivityRows(t *testing.T) {
 func pythonRoot(env *toolstest.Env, root string) {
 	env.Node.Script().SetExec(func(_ context.Context, _ podid.ID, req *containerv1.ExecRequest, _ testnode.ExecOutput) (int32, bool, error) {
 		if len(req.Command) > 2 && req.Command[0] == "python3" {
-			req.Command[2] = strings.ReplaceAll(req.Command[2], processRoot, root)
+			req.Command[2] = strings.ReplaceAll(req.Command[2], baseline.ProcessRoot, root)
 		}
 		return 0, false, nil
 	})
@@ -634,7 +635,7 @@ func TestProcessTools(t *testing.T) {
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("%+v %v", res, err)
 	}
-	forever, ok := parseHandle(res.Text)
+	forever, ok := baseline.ParseHandle(res.Text)
 	if !ok {
 		t.Fatalf("no handle in %q", res.Text)
 	}
@@ -642,7 +643,7 @@ func TestProcessTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	short, _ := parseHandle(res.Text)
+	short, _ := baseline.ParseHandle(res.Text)
 	if got := env.Engine.Processes(sb.ID); len(got) != 2 || got[forever] != 0 || got[short] != 30*time.Second {
 		t.Fatalf("holds %v", got)
 	}

@@ -54,6 +54,17 @@ func scriptExec(env *toolstest.Env, f func(req *containerv1.ExecRequest, out tes
 
 func image(n int) []byte { return bytes.Repeat([]byte{0x89}, n) }
 
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // The answers of the ToolService tools rendered into the texts and exit
 // codes the clients parse.
 func TestRenderToolService(t *testing.T) {

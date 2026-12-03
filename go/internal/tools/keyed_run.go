@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/gardenlinux/feos/go/baseline"
 	"github.com/gardenlinux/feos/go/internal/auth"
 	"github.com/gardenlinux/feos/go/internal/model"
 	"github.com/gardenlinux/feos/go/internal/store"
@@ -26,10 +27,10 @@ import (
 // by keyedState.bg. The call is cancellable from its registration on.
 // The caller holds the per-key lock; the slot it reserved moves to the
 // call.
-func (r *Runner) startKeyed(reqCtx context.Context, sb auth.Sandbox, c *call, args json.RawMessage, ref callRef,
+func (r *Runner) startKeyed(reqCtx context.Context, sb auth.Sandbox, c *baseline.Prepared, args json.RawMessage, ref callRef,
 	row store.ToolCall) *keyedCall {
 	ctx, cancel := context.WithCancelCause(context.WithoutCancel(reqCtx))
-	timer := time.AfterFunc(r.k.budget(c.timeout), func() { cancel(errCallBudget) })
+	timer := time.AfterFunc(r.k.budget(c.Timeout), func() { cancel(errCallBudget) })
 	stopBg := context.AfterFunc(r.k.bg, func() { cancel(context.Cause(r.k.bg)) })
 	kc := &keyedCall{
 		id: row.ID, ref: ref, tool: row.Tool, hash: row.ArgsHash, instance: r.instanceID, started: row.StartedAt,
@@ -52,7 +53,7 @@ func (r *Runner) startKeyed(reqCtx context.Context, sb auth.Sandbox, c *call, ar
 // runKeyed runs the call kc to its end, writes its outcome into its row
 // and hands it to its local waiters. It ends with kc.ctx, which ends with
 // keyedState.bg, plus the final write (finishKeyed's bounds).
-func (r *Runner) runKeyed(kc *keyedCall, sb auth.Sandbox, c *call, args json.RawMessage) {
+func (r *Runner) runKeyed(kc *keyedCall, sb auth.Sandbox, c *baseline.Prepared, args json.RawMessage) {
 	res, sent, err := r.callRun(kc.ctx, sb, c, args, kc.ref.key, kc.beat,
 		func(timeout time.Duration) error { return r.gate(kc, timeout) })
 	kc.stop()

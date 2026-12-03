@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package tools
+package baseline
 
 import (
 	"fmt"
@@ -19,7 +19,7 @@ import (
 func RenderText(res Result, err error) (text string, isError bool) {
 	text = res.Text
 	if res.FirstLine > 0 {
-		text = numbered(text, res.FirstLine)
+		text = Numbered(text, res.FirstLine)
 	}
 	if res.Truncated {
 		text += TruncatedMarker
@@ -44,10 +44,10 @@ func RenderText(res Result, err error) (text string, isError bool) {
 	return text, res.IsError
 }
 
-// numbered puts each line's number in front of it, as cat -n does: right
+// Numbered puts each line's number in front of it, as cat -n does: right
 // aligned in six columns, then a tab. An agent finds its place by them and
 // edits by the text after the tab.
-func numbered(text string, first int) string {
+func Numbered(text string, first int) string {
 	var b strings.Builder
 	b.Grow(len(text) + 8*(strings.Count(text, "\n")+1))
 	for n := first; text != ""; n++ {

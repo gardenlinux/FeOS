@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/gardenlinux/feos/go/baseline"
 	containerv1 "github.com/gardenlinux/feos/go/gen/feos/container/v1"
 	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 	toolv1 "github.com/gardenlinux/feos/go/gen/feos/tool/v1"
@@ -287,13 +288,13 @@ func (r *Runner) giveExec(id podid.ID) {
 // Text, with the error. A call whose ctx ends returns ctx's error.
 func (r *Runner) Call(ctx context.Context, sb auth.Sandbox, tool string, args json.RawMessage,
 	progress func(chunk string)) (Result, error) {
-	if !known(tool) {
+	if !baseline.Known(tool) {
 		return Result{}, fmt.Errorf("unknown tool %q", tool)
 	}
 	if len(bytes.TrimSpace(args)) == 0 {
 		args = json.RawMessage("{}")
 	}
-	c, err := prepare(tool, args, r.defaultTimeout)
+	c, err := baseline.Prepare(tool, args, r.defaultTimeout)
 	if err != nil {
 		return Result{}, err
 	}
@@ -301,19 +302,19 @@ func (r *Runner) Call(ctx context.Context, sb auth.Sandbox, tool string, args js
 }
 
 // writeFileKeyed is the write tool with its content as bytes
-// (prepareWrite), as CallKeyed runs it otherwise: with the id key, or as
-// Call does without one (""). Its argument hash is writeHash's, so that
-// REST's write of a body and MCP's write of the same bytes are the same
-// call.
+// (baseline.PrepareWrite), as CallKeyed runs it otherwise: with the id
+// key, or as Call does without one (""). Its argument hash is writeHash's,
+// so that REST's write of a body and MCP's write of the same bytes are the
+// same call.
 func (r *Runner) writeFileKeyed(ctx context.Context, sb auth.Sandbox, path string, content []byte, key string) (Result, CallInfo, error) {
-	c, err := prepareWrite(path, content, r.defaultTimeout)
+	c, err := baseline.PrepareWrite(path, content, r.defaultTimeout)
 	if err != nil {
 		return Result{}, CallInfo{}, err
 	}
 	if key != "" && !ValidCallKey(key) {
 		return Result{}, CallInfo{}, ErrBadCallKey
 	}
-	args := writeArgs(path, content)
+	args := baseline.WriteArgs(path, content)
 	if key == "" || r.d == nil {
 		res, err := r.callPrepared(ctx, sb, c, args, nil)
 		return res, CallInfo{}, err
@@ -323,7 +324,7 @@ func (r *Runner) writeFileKeyed(ctx context.Context, sb auth.Sandbox, path strin
 
 // callPrepared runs the call c on the caller's ctx, recorded in the
 // activity log with args.
-func (r *Runner) callPrepared(ctx context.Context, sb auth.Sandbox, c *call, args json.RawMessage,
+func (r *Runner) callPrepared(ctx context.Context, sb auth.Sandbox, c *baseline.Prepared, args json.RawMessage,
 	progress func(chunk string)) (Result, error) {
 	res, _, err := r.callRun(ctx, sb, c, args, "", progress, nil)
 	return res, err
@@ -344,13 +345,13 @@ func causeOf(ctx context.Context) error {
 
 // callRun runs the call c on ctx, recorded in the activity log with args
 // (and key, the call's id, "" for none). beforeSend, when not nil, runs
-// before every request into the guest (output.beforeSend). sent reports
-// that the call may have run in the guest. A ctx that ends with one of
-// the Runner's own causes (causeOf) answers that cause in place of ctx's
-// error.
-func (r *Runner) callRun(ctx context.Context, sb auth.Sandbox, c *call, args json.RawMessage, key string,
+// before every request into the guest (baseline.Output's BeforeSend). sent
+// reports that the call may have run in the guest. A ctx that ends with
+// one of the Runner's own causes (causeOf) answers that cause in place of
+// ctx's error.
+func (r *Runner) callRun(ctx context.Context, sb auth.Sandbox, c *baseline.Prepared, args json.RawMessage, key string,
 	progress func(chunk string), beforeSend func(timeout time.Duration) error) (res Result, sent bool, err error) {
-	tool := c.tool
+	tool := c.Tool
 	// The call is cancellable by ferun_cancel from here on, while Acquire
 	// waits for the sandbox too: a forced drain must not miss a call that
 	// is about to run on the node it drains.
@@ -371,7 +372,7 @@ func (r *Runner) callRun(ctx context.Context, sb auth.Sandbox, c *call, args jso
 
 	start := time.Now()
 	spanID := r.toolStart(ctx, sb, lease, tool, args, key)
-	o := &output{progress: progress, beforeSend: beforeSend}
+	o := &baseline.Output{Progress: progress, BeforeSend: beforeSend, AuditCap: activity.OutputCap}
 	code, err := r.attempts(cctx, sb.ID, &lease, &release, c, o)
 	if err != nil {
 		switch {
@@ -387,19 +388,19 @@ func (r *Runner) callRun(ctx context.Context, sb auth.Sandbox, c *call, args jso
 	}
 	r.toolEnd(ctx, sb, lease, tool, spanID, start, code, err, o)
 	if err != nil {
-		return o.partial(), o.sent, err
+		return o.Partial(), o.Sent, err
 	}
-	res = o.result(tool, code)
+	res = o.Result(tool, code)
 	r.processHolds(ctx, sb.ID, c, res)
-	return res, o.sent, nil
+	return res, o.Sent, nil
 }
 
 // attempts makes the call into the guest, and once more when the first
 // attempt found the pod elsewhere, not running or still starting. lease
 // and release follow a new Acquire.
-func (r *Runner) attempts(cctx context.Context, id podid.ID, lease *model.Lease, release *func(), c *call, o *output) (int, error) {
+func (r *Runner) attempts(cctx context.Context, id podid.ID, lease *model.Lease, release *func(), c *baseline.Prepared, o *baseline.Output) (int, error) {
 	for attempt := 0; ; attempt++ {
-		before := o.sent
+		before := o.Sent
 		code, received, err := r.invoke(cctx, *lease, c, o)
 		if err == nil {
 			r.sb.Reachable(id)
@@ -409,7 +410,7 @@ func (r *Runner) attempts(cctx context.Context, id podid.ID, lease *model.Lease,
 			// feosd refused the call before routing it to the guest:
 			// this attempt did not run. An earlier attempt that may have
 			// run still counts.
-			o.sent = before
+			o.Sent = before
 		}
 		if cctx.Err() != nil {
 			return -1, r.callError(lease.Node, err)
@@ -507,39 +508,39 @@ func (r *Runner) podState(ctx context.Context, lease model.Lease) (podv1.PodStat
 // invoke makes one attempt of the call on the lease's node. received
 // reports that output arrived before a failure: such a call is never made
 // again.
-func (r *Runner) invoke(ctx context.Context, lease model.Lease, c *call, o *output) (code int, received bool, err error) {
-	if c.argv != nil {
-		return r.exec(ctx, lease, c.argv, c.timeout, o)
+func (r *Runner) invoke(ctx context.Context, lease model.Lease, c *baseline.Prepared, o *baseline.Output) (code int, received bool, err error) {
+	if c.Argv != nil {
+		return r.exec(ctx, lease, c.Argv, c.Timeout, o)
 	}
 	conn, err := r.conns.Conn(ctx, lease.Node)
 	if err != nil {
 		return -1, false, err
 	}
-	prev, err := o.send(c.timeout)
+	prev, err := send(o, c.Timeout)
 	if err != nil {
 		return -1, false, err
 	}
-	actx, cancel := withLimit(ctx, lease.SandboxID, c.timeout)
+	actx, cancel := withLimit(ctx, lease.SandboxID, c.Timeout)
 	defer cancel()
-	code, err = c.unary(actx, toolv1.NewToolServiceClient(conn), lease.Workdir, o)
+	code, err = c.Unary(actx, toolv1.NewToolServiceClient(conn), lease.Workdir, o)
 	if err != nil {
 		if localRefusal(err) {
-			o.sent = prev
+			o.Sent = prev
 		}
-		return -1, false, deadline(ctx, actx, c.timeout, err)
+		return -1, false, deadline(ctx, actx, c.Timeout, err)
 	}
 	return code, false, nil
 }
 
-// send runs the call's beforeSend, if any, and marks the call sent; prev
-// is what sent was before, for a call the nodes' port refuses locally.
-func (o *output) send(timeout time.Duration) (prev bool, err error) {
-	if o.beforeSend != nil {
-		if err := o.beforeSend(timeout); err != nil {
-			return o.sent, err
+// send runs the call's BeforeSend, if any, and marks the call sent; prev
+// is what Sent was before, for a call the nodes' port refuses locally.
+func send(o *baseline.Output, timeout time.Duration) (prev bool, err error) {
+	if o.BeforeSend != nil {
+		if err := o.BeforeSend(timeout); err != nil {
+			return o.Sent, err
 		}
 	}
-	prev, o.sent = o.sent, true
+	prev, o.Sent = o.Sent, true
 	return prev, nil
 }
 
@@ -550,7 +551,7 @@ func (o *output) send(timeout time.Duration) (prev bool, err error) {
 // end, past the cap, for the exit code. Leaving it (at the deadline, or
 // when ctx ends) cancels it, and the guest kills the command's process
 // group.
-func (r *Runner) exec(ctx context.Context, lease model.Lease, argv []string, timeout time.Duration, o *output) (code int, received bool, err error) {
+func (r *Runner) exec(ctx context.Context, lease model.Lease, argv []string, timeout time.Duration, o *baseline.Output) (code int, received bool, err error) {
 	if err := r.takeExec(lease.SandboxID); err != nil {
 		return -1, false, err
 	}
@@ -559,22 +560,22 @@ func (r *Runner) exec(ctx context.Context, lease model.Lease, argv []string, tim
 	if err != nil {
 		return -1, false, err
 	}
-	prev, err := o.send(timeout)
+	prev, err := send(o, timeout)
 	if err != nil {
 		return -1, false, err
 	}
 	actx, cancel := withLimit(ctx, lease.SandboxID, timeout)
 	defer cancel()
 	stream, err := containerv1.NewContainerServiceClient(conn).Exec(actx, &containerv1.ExecRequest{
-		ContainerId: mainContainer, Command: argv, WorkingDir: cmp.Or(lease.Workdir, "/"),
+		ContainerId: baseline.MainContainer, Command: argv, WorkingDir: cmp.Or(lease.Workdir, "/"),
 	})
 	if err != nil {
 		if localRefusal(err) {
-			o.sent = prev
+			o.Sent = prev
 		}
 		return -1, false, deadline(ctx, actx, timeout, err)
 	}
-	var stdout, stderr streamCap
+	var stdout, stderr baseline.StreamCap
 	code, exited := -1, false
 	for {
 		f, err := stream.Recv()
@@ -587,12 +588,12 @@ func (r *Runner) exec(ctx context.Context, lease model.Lease, argv []string, tim
 		received = true
 		switch fr := f.GetFrame().(type) {
 		case *containerv1.ExecStreamFrame_Stdout:
-			if s, ok := stdout.take(fr.Stdout); ok {
-				o.emit(s)
+			if s, ok := stdout.Take(fr.Stdout); ok {
+				o.Emit(s)
 			}
 		case *containerv1.ExecStreamFrame_Stderr:
-			if s, ok := stderr.take(fr.Stderr); ok {
-				o.emit(s)
+			if s, ok := stderr.Take(fr.Stderr); ok {
+				o.Emit(s)
 			}
 		case *containerv1.ExecStreamFrame_ExitCode:
 			code, exited = int(fr.ExitCode), true
@@ -638,8 +639,8 @@ func deadline(ctx, actx context.Context, timeout time.Duration, err error) error
 // one released, and so is one that process_list shows as not running or
 // process_logs does not know. The writes outlive the caller's request: the
 // process has been started or stopped whatever the client does now.
-func (r *Runner) processHolds(ctx context.Context, id podid.ID, c *call, res Result) {
-	if c.tool != ToolProcessStart && c.tool != ToolProcessStop && c.tool != ToolProcessList && c.tool != ToolProcessLogs {
+func (r *Runner) processHolds(ctx context.Context, id podid.ID, c *baseline.Prepared, res Result) {
+	if c.Tool != ToolProcessStart && c.Tool != ToolProcessStop && c.Tool != ToolProcessList && c.Tool != ToolProcessLogs {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
@@ -649,29 +650,29 @@ func (r *Runner) processHolds(ctx context.Context, id podid.ID, c *call, res Res
 			r.rl.warn("release", "release a background process's hold", "sandbox", id, "process", pid, "err", err)
 		}
 	}
-	switch c.tool {
+	switch c.Tool {
 	case ToolProcessStart:
-		pid, ok := parseHandle(res.Text)
+		pid, ok := baseline.ParseHandle(res.Text)
 		if !ok {
 			if res.ExitCode == 0 {
 				r.rl.warn("handle", "process_start printed no handle; the process is not held", "sandbox", id)
 			}
 			return
 		}
-		if err := r.sb.HoldProcess(ctx, id, pid, c.startTimeout); err != nil {
+		if err := r.sb.HoldProcess(ctx, id, pid, c.StartTimeout); err != nil {
 			r.rl.warn("hold", "hold a background process", "sandbox", id, "process", pid, "err", err)
 		}
 	case ToolProcessStop:
-		release(c.processID)
+		release(c.ProcessID)
 	case ToolProcessLogs:
-		if res.ExitCode == 1 && strings.HasPrefix(res.Text, unknownProcess) {
-			release(c.processID)
+		if res.ExitCode == 1 && strings.HasPrefix(res.Text, baseline.UnknownProcess) {
+			release(c.ProcessID)
 		}
 	case ToolProcessList:
 		if res.ExitCode != 0 || res.Truncated {
 			return
 		}
-		rows, ok := parseProcessList(res.Text)
+		rows, ok := baseline.ParseProcessList(res.Text)
 		if !ok {
 			return
 		}
@@ -689,12 +690,12 @@ func (r *Runner) processHolds(ctx context.Context, id podid.ID, c *call, res Res
 // ProcessLister, which releases the holds of processes that ended by
 // themselves.
 func (r *Runner) RunningProcesses(ctx context.Context, lease model.Lease) (map[string]bool, error) {
-	o := &output{}
-	code, _, err := r.exec(ctx, lease, []string{"python3", "-c", processListScript}, r.defaultTimeout, o)
+	o := &baseline.Output{AuditCap: activity.OutputCap}
+	code, _, err := r.exec(ctx, lease, []string{"python3", "-c", baseline.ProcessListScript}, r.defaultTimeout, o)
 	if err != nil {
 		return nil, r.callError(lease.Node, err)
 	}
-	res := o.result(ToolProcessList, code)
+	res := o.Result(ToolProcessList, code)
 	if code != 0 {
 		line, _, _ := strings.Cut(strings.TrimSpace(res.Text), "\n")
 		return nil, fmt.Errorf("process_list exited with %d: %s", code, line)
@@ -702,7 +703,7 @@ func (r *Runner) RunningProcesses(ctx context.Context, lease model.Lease) (map[s
 	if res.Truncated {
 		return nil, errors.New("process_list: the output is longer than a tool's output may be")
 	}
-	rows, ok := parseProcessList(res.Text)
+	rows, ok := baseline.ParseProcessList(res.Text)
 	if !ok {
 		return nil, fmt.Errorf("process_list: unexpected output %q", firstLine(res.Text))
 	}
@@ -739,12 +740,13 @@ func (r *Runner) toolStart(ctx context.Context, sb auth.Sandbox, lease model.Lea
 // toolEnd records a call's tool_end row: exit code (-1 for a failure),
 // duration, the audit copy of its output, and the error or the
 // cancellation.
-func (r *Runner) toolEnd(ctx context.Context, sb auth.Sandbox, lease model.Lease, tool, spanID string, start time.Time, code int, err error, o *output) {
+func (r *Runner) toolEnd(ctx context.Context, sb auth.Sandbox, lease model.Lease, tool, spanID string, start time.Time, code int, err error, o *baseline.Output) {
 	if r.rec == nil {
 		return
 	}
 	exit := int64(code)
 	dur := time.Since(start).Nanoseconds()
+	audit, auditCut := o.Audit()
 	cancelled := ctx.Err() != nil || errors.Is(err, ErrCancelled)
 	var detail map[string]any
 	switch {
@@ -759,7 +761,7 @@ func (r *Runner) toolEnd(ctx context.Context, sb auth.Sandbox, lease model.Lease
 		RequestID: spanID, SpanID: spanID,
 		Name: toolEndName(tool, exit, cancelled), Tool: tool,
 		ExitCode: &exit, DurationNs: &dur,
-		Output: o.audit.String(), OutputTruncated: o.auditCut, Detail: detail,
+		Output: audit, OutputTruncated: auditCut, Detail: detail,
 	})
 }
 

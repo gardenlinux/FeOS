@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/gardenlinux/feos/go/baseline"
 	containerv1 "github.com/gardenlinux/feos/go/gen/feos/container/v1"
 	"github.com/gardenlinux/feos/go/internal/model"
 	"github.com/gardenlinux/feos/go/internal/podid"
@@ -106,8 +107,8 @@ func detachedRoot(env *toolstest.Env, root string) {
 	env.Node.Script().SetExec(func(_ context.Context, pod podid.ID, req *containerv1.ExecRequest, _ testnode.ExecOutput) (int32, bool, error) {
 		argv := req.Command
 		if len(argv) > 2 && argv[0] == "python3" {
-			argv[2] = strings.ReplaceAll(argv[2], processRoot, root)
-			if argv[2] == strings.ReplaceAll(detachedStartScript, processRoot, root) && len(argv) > 6 && argv[6] != "" {
+			argv[2] = strings.ReplaceAll(argv[2], baseline.ProcessRoot, root)
+			if argv[2] == strings.ReplaceAll(detachedStartScript, baseline.ProcessRoot, root) && len(argv) > 6 && argv[6] != "" {
 				argv[6] = filepath.Join(env.Node.PodDir(pod), argv[6])
 			}
 		}

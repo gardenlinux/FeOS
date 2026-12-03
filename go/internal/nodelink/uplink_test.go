@@ -20,7 +20,6 @@ import (
 
 	fleetv1 "github.com/gardenlinux/feos/go/gen/feos/fleet/v1"
 	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
-	"github.com/gardenlinux/feos/go/internal/model"
 )
 
 func TestUplink(t *testing.T) {
@@ -113,11 +112,11 @@ func TestRefusalServer(t *testing.T) {
 		t.Error("a refused uplink was registered")
 	}
 
-	// A refusal that is an error wrapping model.ErrNodeRefused the usual
+	// A refusal that is an error wrapping ErrNodeRefused the usual
 	// way answers with its own text, without the sentinel's.
 	for name, refusal := range map[string]error{
-		"n2": fmt.Errorf("identity of node n2 forked; join it again with a token pinned to its name: %w", model.ErrNodeRefused),
-		"n3": fmt.Errorf("%w: certificate of node n3 was revoked (removed); join it again", model.ErrNodeRefused),
+		"n2": fmt.Errorf("identity of node n2 forked; join it again with a token pinned to its name: %w", ErrNodeRefused),
+		"n3": fmt.Errorf("%w: certificate of node n3 was revoked (removed); join it again", ErrNodeRefused),
 	} {
 		m := e.node(name, time.Hour)
 		e.chk.set(m.serial, time.Time{}, refusal)
@@ -140,17 +139,17 @@ func TestRefusalText(t *testing.T) {
 	}{
 		{Refusal("node %s was removed; join it again", "n1"), "node n1 was removed; join it again"},
 		{fmt.Errorf("check: %w", Refusal("node n1 was removed; join it again")), "node n1 was removed; join it again"},
-		{fmt.Errorf("%w: node n1 was removed; join it again", model.ErrNodeRefused), "node n1 was removed; join it again"},
-		{fmt.Errorf("identity of node n1 forked; join it again with a token pinned to its name: %w", model.ErrNodeRefused),
+		{fmt.Errorf("%w: node n1 was removed; join it again", ErrNodeRefused), "node n1 was removed; join it again"},
+		{fmt.Errorf("identity of node n1 forked; join it again with a token pinned to its name: %w", ErrNodeRefused),
 			"identity of node n1 forked; join it again with a token pinned to its name"},
-		{model.ErrNodeRefused, "node refused"},
-		{fmt.Errorf("%w: past its grace", model.ErrCertSuperseded), "past its grace"},
+		{ErrNodeRefused, "node refused"},
+		{fmt.Errorf("%w: past its grace", ErrCertSuperseded), "past its grace"},
 	} {
 		if got := refusalText(c.err); got != c.want {
 			t.Errorf("refusalText(%q) = %q, want %q", c.err, got, c.want)
 		}
 	}
-	if !errors.Is(Refusal("x"), model.ErrNodeRefused) {
+	if !errors.Is(Refusal("x"), ErrNodeRefused) {
 		t.Error("Refusal does not wrap ErrNodeRefused")
 	}
 }

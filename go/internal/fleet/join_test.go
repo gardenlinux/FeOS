@@ -20,6 +20,7 @@ import (
 	"github.com/gardenlinux/feos/go/internal/apierr"
 	"github.com/gardenlinux/feos/go/internal/db"
 	"github.com/gardenlinux/feos/go/internal/model"
+	"github.com/gardenlinux/feos/go/internal/nodelink"
 	"github.com/gardenlinux/feos/go/internal/pki"
 	"github.com/gardenlinux/feos/go/internal/store"
 )
@@ -277,7 +278,7 @@ func TestJoinPinned(t *testing.T) {
 	if c, _ := h.st.GetNodeCert(bg, newSerial); c.Kind != store.CertRejoin || !c.RevokedAt.IsZero() {
 		t.Fatalf("new certificate %+v", c)
 	}
-	if _, err := h.s.CheckNode(bg, "n1", old, "x", true); !errors.Is(err, model.ErrNodeRefused) {
+	if _, err := h.s.CheckNode(bg, "n1", old, "x", true); !errors.Is(err, nodelink.ErrNodeRefused) {
 		t.Fatalf("old certificate after the re-join: %v", err)
 	}
 	if _, err := h.s.CheckNode(bg, "n1", newSerial, "x", true); err != nil {

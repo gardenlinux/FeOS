@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gardenlinux/feos/go/baseline"
 	"github.com/gardenlinux/feos/go/internal/apierr"
 	"github.com/gardenlinux/feos/go/internal/auth"
 	"github.com/gardenlinux/feos/go/internal/model"
@@ -21,8 +22,8 @@ import (
 // maxRequestBody caps what a tool route reads of a JSON request, which
 // may be larger than the call it makes (escapes): it bounds a stuck or
 // hostile client, and the call's own bound is the guest's
-// (maxGuestRequest). A file write's body is the content and is read up to
-// that bound. A larger body is refused, never cut.
+// (baseline.MaxGuestRequest). A file write's body is the content and is
+// read up to that bound. A larger body is refused, never cut.
 const maxRequestBody = 32 << 20
 
 // retryAfter is the Retry-After of a tool route's 502 for a cause worth
@@ -270,7 +271,7 @@ func (h *REST) WriteFile(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, err)
 		return
 	}
-	body, err := readAtMost(r, maxGuestRequest, func() error {
+	body, err := readAtMost(r, baseline.MaxGuestRequest, func() error {
 		return apierr.New(http.StatusRequestEntityTooLarge, "%s: %v", ToolWrite, &TooLargeError{Tool: ToolWrite})
 	})
 	if err != nil {
@@ -610,7 +611,7 @@ func queryCount(r *http.Request, name string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := notNegative(name, n); err != nil {
+	if err := baseline.NotNegative(name, n); err != nil {
 		return 0, apierr.New(http.StatusBadRequest, "%v", err)
 	}
 	return n, nil

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package tools
+package baseline
 
 import (
 	"encoding/json"
@@ -43,11 +43,11 @@ type Spec struct {
 	InputSchema json.RawMessage
 }
 
-// baseline is the frozen tool surface, in the order every listing serves
+// specs is the frozen tool surface, in the order every listing serves
 // it. The descriptions and schemas are byte for byte those the clients
 // were built against; the schemas' keys are sorted, as an encoding of a
 // map gives them. Extending it is a deliberate change, not configuration.
-var baseline = []Spec{
+var specs = []Spec{
 	{
 		Name:        ToolBash,
 		Description: "Execute a bash command and return its output with exit code: for building, testing, git, package managers and running programs. Do not read, search or change files with it — read, rg, fd, edit and write do that, and their answers are made for you. Output is truncated to 2000 lines / 50KB.",
@@ -113,16 +113,16 @@ var baseline = []Spec{
 // Specs returns the tool baseline, in order. The caller may keep the slice;
 // it is a copy.
 func Specs() []Spec {
-	out := make([]Spec, len(baseline))
-	for i, s := range baseline {
+	out := make([]Spec, len(specs))
+	for i, s := range specs {
 		out[i] = Spec{Name: s.Name, Description: s.Description, InputSchema: append(json.RawMessage(nil), s.InputSchema...)}
 	}
 	return out
 }
 
-// known reports whether name is a tool of the baseline.
-func known(name string) bool {
-	for _, s := range baseline {
+// Known reports whether name is a tool of the baseline.
+func Known(name string) bool {
+	for _, s := range specs {
 		if s.Name == name {
 			return true
 		}
@@ -135,37 +135,44 @@ func known(name string) bool {
 // type names appear in decoding errors ("Go struct field
 // BashParams.timeout"), which the clients have seen in this form.
 
+// BashParams are bash's arguments.
 type BashParams struct {
 	Command string `json:"command"`
 	Timeout int    `json:"timeout"`
 }
 
+// ReadParams are read's arguments.
 type ReadParams struct {
 	Path   string `json:"path"`
 	Offset int    `json:"offset"`
 	Limit  int    `json:"limit"`
 }
 
+// WriteParams are write's arguments.
 type WriteParams struct {
 	Path    string `json:"path"`
 	Content string `json:"content"`
 }
 
+// EditOp is one replacement of an edit.
 type EditOp struct {
 	Old string `json:"old"`
 	New string `json:"new"`
 }
 
+// EditParams are edit's arguments.
 type EditParams struct {
 	Path  string   `json:"path"`
 	Edits []EditOp `json:"edits"`
 }
 
+// LsParams are ls's arguments.
 type LsParams struct {
 	Path  string `json:"path"`
 	Limit int    `json:"limit"`
 }
 
+// RgParams are rg's arguments.
 type RgParams struct {
 	Pattern    string `json:"pattern"`
 	Path       string `json:"path"`
@@ -176,6 +183,7 @@ type RgParams struct {
 	Limit      int    `json:"limit"`
 }
 
+// FdParams are fd's arguments.
 type FdParams struct {
 	Pattern string `json:"pattern"`
 	Path    string `json:"path"`
@@ -183,6 +191,7 @@ type FdParams struct {
 	Limit   int    `json:"limit"`
 }
 
+// ProcessStartParams are process_start's arguments.
 type ProcessStartParams struct {
 	Command string `json:"command"`
 	Timeout int    `json:"timeout"` // seconds the process may run; 0: no limit
@@ -190,15 +199,18 @@ type ProcessStartParams struct {
 	Cwd     string `json:"cwd"`
 }
 
+// ProcessLogsParams are process_logs' arguments.
 type ProcessLogsParams struct {
 	ID    string `json:"id"`
 	Lines int    `json:"lines"`
 }
 
+// ProcessStopParams are process_stop's arguments.
 type ProcessStopParams struct {
 	ID string `json:"id"`
 }
 
+// WebFetchParams are webfetch's arguments.
 type WebFetchParams struct {
 	URL string `json:"url"`
 }

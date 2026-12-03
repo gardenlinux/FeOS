@@ -20,7 +20,6 @@ import (
 	"google.golang.org/grpc/keepalive"
 
 	"github.com/gardenlinux/feos/go/internal/ingress/wire"
-	"github.com/gardenlinux/feos/go/internal/model"
 	"github.com/gardenlinux/feos/go/internal/pki"
 )
 
@@ -63,8 +62,8 @@ type Config struct {
 	MaxStreams int
 	// CheckNode is asked at accept (atAccept) and at every re-check, never
 	// cached. revokeAt is the certificate's revocation time when it lies
-	// ahead (zero otherwise). An error wrapping model.ErrNodeRefused or
-	// model.ErrCertSuperseded is definitive; any other error is transient.
+	// ahead (zero otherwise). An error wrapping ErrNodeRefused or
+	// ErrCertSuperseded is definitive; any other error is transient.
 	// The text of a definitive refusal at accept is what the refusal server
 	// answers an uplink with (see Refusal).
 	CheckNode func(ctx context.Context, node, serial, peerAddr string, atAccept bool) (revokeAt time.Time, err error)
@@ -541,13 +540,13 @@ func (s *Server) checkSlot(ctx context.Context, kind string) (release func(), er
 
 // definitive reports whether a CheckNode error refuses for good.
 func definitive(err error) bool {
-	return errors.Is(err, model.ErrNodeRefused) || errors.Is(err, model.ErrCertSuperseded)
+	return errors.Is(err, ErrNodeRefused) || errors.Is(err, ErrCertSuperseded)
 }
 
 // Refusal returns a definitive refusal for CheckNode: it wraps
-// model.ErrNodeRefused, and its text, exactly as given, is what the
+// ErrNodeRefused, and its text, exactly as given, is what the
 // refusal server answers the node's uplink calls with, e.g. "node n1 was
-// removed; join it again". An error that wraps model.ErrNodeRefused the
+// removed; join it again". An error that wraps ErrNodeRefused the
 // usual way answers with its text too (refusalText).
 func Refusal(format string, args ...any) error {
 	return &refusalError{msg: fmt.Sprintf(format, args...)}
@@ -556,7 +555,7 @@ func Refusal(format string, args ...any) error {
 type refusalError struct{ msg string }
 
 func (e *refusalError) Error() string { return e.msg }
-func (e *refusalError) Unwrap() error { return model.ErrNodeRefused }
+func (e *refusalError) Unwrap() error { return ErrNodeRefused }
 
 // refusalText is what the refusal server answers for a definitive refusal
 // at accept: the text of a Refusal as given, or the error's text without
@@ -569,7 +568,7 @@ func refusalText(err error) string {
 		return r.msg
 	}
 	text := err.Error()
-	for _, sentinel := range []error{model.ErrNodeRefused, model.ErrCertSuperseded} {
+	for _, sentinel := range []error{ErrNodeRefused, ErrCertSuperseded} {
 		text = strings.TrimPrefix(text, sentinel.Error()+": ")
 		text = strings.TrimSuffix(text, ": "+sentinel.Error())
 	}

@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
+	"github.com/gardenlinux/feos/go/baseline"
 	containerv1 "github.com/gardenlinux/feos/go/gen/feos/container/v1"
 	toolv1 "github.com/gardenlinux/feos/go/gen/feos/tool/v1"
 	"github.com/gardenlinux/feos/go/internal/activity"
@@ -842,7 +843,7 @@ func TestKeyedProcessStart(t *testing.T) {
 	if err != nil || info.State != CallDone || info.Replay {
 		t.Fatalf("%+v %+v %v", res, info, err)
 	}
-	handle, ok := parseHandle(res.Text)
+	handle, ok := baseline.ParseHandle(res.Text)
 	if !ok {
 		t.Fatalf("no handle in %q", res.Text)
 	}

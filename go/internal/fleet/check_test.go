@@ -15,13 +15,13 @@ import (
 
 	fleetv1 "github.com/gardenlinux/feos/go/gen/feos/fleet/v1"
 	"github.com/gardenlinux/feos/go/internal/db"
-	"github.com/gardenlinux/feos/go/internal/model"
+	"github.com/gardenlinux/feos/go/internal/nodelink"
 	"github.com/gardenlinux/feos/go/internal/store"
 )
 
 // definitive reports an error nodelink acts on.
 func definitive(err error) bool {
-	return errors.Is(err, model.ErrNodeRefused) || errors.Is(err, model.ErrCertSuperseded)
+	return errors.Is(err, nodelink.ErrNodeRefused) || errors.Is(err, nodelink.ErrCertSuperseded)
 }
 
 func TestCheckNode(t *testing.T) {
@@ -37,7 +37,7 @@ func TestCheckNode(t *testing.T) {
 		t.Helper()
 		for _, atAccept := range []bool{true, false} {
 			_, err := h.s.CheckNode(bg, node, serial, "x", atAccept)
-			if !errors.Is(err, model.ErrNodeRefused) || err.Error() != text {
+			if !errors.Is(err, nodelink.ErrNodeRefused) || err.Error() != text {
 				t.Fatalf("CheckNode(%s, %s, atAccept %v) = %v; want the refusal %q", node, serial, atAccept, err, text)
 			}
 		}
@@ -125,7 +125,7 @@ func TestCertificateLineageAndFork(t *testing.T) {
 	// Past the grace: a re-check of an old connection closes it, as at
 	// the drain timeout, and forks nothing.
 	h.exec("UPDATE node_certs SET revoked_at = now() - interval '1 second' WHERE serial = $1", first)
-	if _, err := h.s.CheckNode(bg, "n1", first, "198.51.100.1:5000", false); !errors.Is(err, model.ErrCertSuperseded) {
+	if _, err := h.s.CheckNode(bg, "n1", first, "198.51.100.1:5000", false); !errors.Is(err, nodelink.ErrCertSuperseded) {
 		t.Fatalf("re-check past the grace: %v", err)
 	}
 	if n := h.node("n1"); n.Forked() {
@@ -138,7 +138,7 @@ func TestCertificateLineageAndFork(t *testing.T) {
 	// A new handshake with it: two holders use the identity. The node is
 	// forked, every certificate revoked, ferun_node sent.
 	_, err = h.s.CheckNode(bg, "n1", first, "203.0.113.9:4444", true)
-	if !errors.Is(err, model.ErrNodeRefused) || err.Error() != "identity of node n1 forked; join it again with a token pinned to its name" {
+	if !errors.Is(err, nodelink.ErrNodeRefused) || err.Error() != "identity of node n1 forked; join it again with a token pinned to its name" {
 		t.Fatalf("superseded certificate presented past its grace: %v", err)
 	}
 	expectPayload(t, ch, "n1")
@@ -153,7 +153,7 @@ func TestCertificateLineageAndFork(t *testing.T) {
 	if c, _ := h.st.GetNodeCert(bg, second); c.RevokedReason != store.RevokedForked || c.RevokedAt.IsZero() {
 		t.Fatalf("the current certificate after the fork %+v", c)
 	}
-	if _, err := h.s.CheckNode(bg, "n1", second, "x", false); !errors.Is(err, model.ErrNodeRefused) {
+	if _, err := h.s.CheckNode(bg, "n1", second, "x", false); !errors.Is(err, nodelink.ErrNodeRefused) {
 		t.Fatalf("the current certificate after the fork: %v", err)
 	}
 	// Renewing and pod credentials are refused for a forked node.

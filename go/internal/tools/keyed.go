@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/gardenlinux/feos/go/baseline"
 	"github.com/gardenlinux/feos/go/internal/auth"
 	"github.com/gardenlinux/feos/go/internal/config"
 	"github.com/gardenlinux/feos/go/internal/db"
@@ -408,13 +409,13 @@ func (k *keyedState) attach(id podid.ID) (func(), error) {
 // for every chunk of a call that runs here (heartbeats only).
 func (r *Runner) CallKeyed(ctx context.Context, sb auth.Sandbox, tool string, args json.RawMessage, key string,
 	progress func(chunk string)) (Result, CallInfo, error) {
-	if !known(tool) {
+	if !baseline.Known(tool) {
 		return Result{}, CallInfo{}, fmt.Errorf("unknown tool %q", tool)
 	}
 	if len(bytes.TrimSpace(args)) == 0 {
 		args = json.RawMessage("{}")
 	}
-	c, err := prepare(tool, args, r.defaultTimeout)
+	c, err := baseline.Prepare(tool, args, r.defaultTimeout)
 	if err != nil {
 		return Result{}, CallInfo{}, err
 	}
@@ -427,7 +428,7 @@ func (r *Runner) CallKeyed(ctx context.Context, sb auth.Sandbox, tool string, ar
 		res, err := r.callPrepared(ctx, sb, c, args, progress)
 		return res, CallInfo{}, err
 	}
-	if tool == ToolBash && c.timeout > MaxKeyedTimeout {
+	if tool == ToolBash && c.Timeout > MaxKeyedTimeout {
 		return Result{}, CallInfo{}, &KeyedTimeoutError{Max: MaxKeyedTimeout}
 	}
 	hash, err := callHash(tool, args)
@@ -440,7 +441,7 @@ func (r *Runner) CallKeyed(ctx context.Context, sb auth.Sandbox, tool string, ar
 // callKeyed joins the call c with the id key and the argument hash hash,
 // up to maxAttempts times while the row it waited for was replaced or
 // deleted.
-func (r *Runner) callKeyed(ctx context.Context, sb auth.Sandbox, c *call, args json.RawMessage, key string, hash []byte,
+func (r *Runner) callKeyed(ctx context.Context, sb auth.Sandbox, c *baseline.Prepared, args json.RawMessage, key string, hash []byte,
 	progress func(chunk string)) (Result, CallInfo, error) {
 	ref := callRef{sandbox: sb.ID, key: key}
 	for range maxAttempts {
@@ -461,7 +462,7 @@ func (r *Runner) notRun() CallInfo {
 // to the call or its record, refuses it, or records and starts it, and
 // waits for the answer. again reports that the row it waited for was
 // replaced or deleted: the caller joins once more.
-func (r *Runner) join(ctx context.Context, sb auth.Sandbox, c *call, args json.RawMessage, ref callRef, hash []byte,
+func (r *Runner) join(ctx context.Context, sb auth.Sandbox, c *baseline.Prepared, args json.RawMessage, ref callRef, hash []byte,
 	progress func(chunk string)) (res Result, info CallInfo, again bool, err error) {
 	// A request already gone starts nothing.
 	if err := ctx.Err(); err != nil {
@@ -474,7 +475,7 @@ func (r *Runner) join(ctx context.Context, sb auth.Sandbox, c *call, args json.R
 	kc := r.k.calls[ref]
 	r.k.mu.Unlock()
 	if kc != nil {
-		if kc.tool != c.tool || !bytes.Equal(kc.hash, hash) {
+		if kc.tool != c.Tool || !bytes.Equal(kc.hash, hash) {
 			return Result{}, CallInfo{Keyed: true}, false, &CallIDConflictError{Tool: kc.tool}
 		}
 		unlock()
@@ -488,11 +489,11 @@ func (r *Runner) join(ctx context.Context, sb auth.Sandbox, c *call, args json.R
 	}
 
 	if refusal := r.k.reserve(ref.sandbox, r.instanceID); refusal != nil {
-		return r.refused(ctx, ref, c.tool, hash, refusal, unlock)
+		return r.refused(ctx, ref, c.Tool, hash, refusal, unlock)
 	}
 	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
 	row, inserted, err := r.k.begin(bctx, store.NewToolCall{
-		SandboxID: ref.sandbox, Key: ref.key, Tool: c.tool, ArgsHash: hash, InstanceID: r.instanceID, Lease: r.lease(),
+		SandboxID: ref.sandbox, Key: ref.key, Tool: c.Tool, ArgsHash: hash, InstanceID: r.instanceID, Lease: r.lease(),
 	})
 	cancel()
 	if err != nil {
@@ -511,7 +512,7 @@ func (r *Runner) join(ctx context.Context, sb auth.Sandbox, c *call, args json.R
 	}
 	if !inserted {
 		r.k.unreserve(ref.sandbox)
-		return r.existing(ctx, ref, row, c.tool, hash, unlock)
+		return r.existing(ctx, ref, row, c.Tool, hash, unlock)
 	}
 	kc = r.startKeyed(ctx, sb, c, args, ref, row)
 	unlock()

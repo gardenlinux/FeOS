@@ -22,6 +22,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/gardenlinux/feos/go/baseline"
 	containerv1 "github.com/gardenlinux/feos/go/gen/feos/container/v1"
 	toolv1 "github.com/gardenlinux/feos/go/gen/feos/tool/v1"
 	"github.com/gardenlinux/feos/go/internal/auth"
@@ -124,7 +125,7 @@ func TestRESTRoutes(t *testing.T) {
 		{"GET", base + "/search?q=x&kind=name&limit=-3", ``, 400, `{"error":"limit must not be negative, got -3"}` + "\n", ""},
 		// A body past the cap is refused, not cut; a file write's cap is the
 		// guest's.
-		{"PUT", base + "/files/big", strings.Repeat("x", maxGuestRequest+1), 413,
+		{"PUT", base + "/files/big", strings.Repeat("x", baseline.MaxGuestRequest+1), 413,
 			`{"error":"write: the content is larger than 4032 KiB, the most one write carries into the sandbox"}` + "\n", ""},
 		{"POST", base + "/exec", `{"command":"` + strings.Repeat("x", maxRequestBody) + `"}`, 413, `{"error":"request body larger than 32 MiB"}` + "\n", ""},
 	} {
@@ -186,7 +187,7 @@ func TestRESTRoutes(t *testing.T) {
 	var argv [][]string
 	scriptExec(env, func(req *containerv1.ExecRequest, out testnode.ExecOutput) int32 {
 		argv = append(argv, req.GetCommand())
-		if req.GetCommand()[2] == processStartScript {
+		if req.GetCommand()[2] == baseline.ProcessStartScript {
 			_ = out.Stdout([]byte(`{"id": "120001-abcdef", "pgid": 42, "log": "/l", "timeout": 0, "name": ""}` + "\n"))
 		}
 		return 0
@@ -197,7 +198,7 @@ func TestRESTRoutes(t *testing.T) {
 	doREST(t, h, restCase{"GET", base + "/processes/120001-abcdef/logs?lines=5", ``, 200, "", ""})
 	doREST(t, h, restCase{"DELETE", base + "/processes/120001-abcdef", ``, 200, "", ""})
 	if len(argv) != 4 || argv[0][3] != "npm run dev" || argv[0][4] != "0" || argv[2][3] != "120001-abcdef" || argv[2][4] != "5" ||
-		argv[3][2] != processStopScript || argv[3][3] != "120001-abcdef" {
+		argv[3][2] != baseline.ProcessStopScript || argv[3][3] != "120001-abcdef" {
 		t.Errorf("argv %q", argv)
 	}
 	if got := env.Engine.Released(sb.ID); len(got) != 1 || got[0] != "120001-abcdef" {
@@ -416,16 +417,16 @@ func TestRESTGuestLimit(t *testing.T) {
 	})
 
 	path := "/workspace/big.bin"
-	// The content whose request is exactly maxGuestRequest bytes: 1 byte of
+	// The content whose request is exactly baseline.MaxGuestRequest bytes: 1 byte of
 	// tag and 4 of length besides the rest of the request.
-	n := maxGuestRequest - proto.Size(&toolv1.WriteRequest{Container: mainContainer, Path: path}) - 5
-	if s := proto.Size(&toolv1.WriteRequest{Container: mainContainer, Path: path, Content: make([]byte, n)}); s != maxGuestRequest {
+	n := baseline.MaxGuestRequest - proto.Size(&toolv1.WriteRequest{Container: baseline.MainContainer, Path: path}) - 5
+	if s := proto.Size(&toolv1.WriteRequest{Container: baseline.MainContainer, Path: path, Content: make([]byte, n)}); s != baseline.MaxGuestRequest {
 		t.Fatalf("a request of %d bytes", s)
 	}
 	doREST(t, h, restCase{"PUT", base + "/files" + path, strings.Repeat("\xff", n), 200,
 		`{"exitCode":0,"output":"wrote /workspace/big.bin\n"}` + "\n", ""})
 	mu.Lock()
-	if len(sizes) != 1 || sizes[0] != maxGuestRequest {
+	if len(sizes) != 1 || sizes[0] != baseline.MaxGuestRequest {
 		t.Errorf("the node received requests of %v bytes", sizes)
 	}
 	mu.Unlock()

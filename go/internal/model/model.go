@@ -93,12 +93,6 @@ var (
 	ErrStopping     = errors.New("instance is stopping") // retryable
 	ErrNotRunning   = errors.New("sandbox is not running")
 	ErrUnknownToken = errors.New("unknown token")
-	// ErrNodeRefused is a definitive refusal of a node's certificate,
-	// wrapped with the reason.
-	ErrNodeRefused = errors.New("node refused")
-	// ErrCertSuperseded is a re-check of a superseded certificate past its
-	// grace: the connection closes as at the drain timeout.
-	ErrCertSuperseded = errors.New("superseded certificate")
 	// ErrImageRefused is an image whose registry refused it to the create,
 	// or does not have it for it (ADR 0025), wrapped with the answer.
 	ErrImageRefused = errors.New("image refused")

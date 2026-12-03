@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package tools
+package baseline
 
 import (
 	"errors"
@@ -16,7 +16,7 @@ import (
 func oldRender(res Result, err error) (string, bool) {
 	text := res.Text
 	if res.FirstLine > 0 {
-		text = numbered(text, res.FirstLine)
+		text = Numbered(text, res.FirstLine)
 	}
 	if res.Truncated {
 		text += TruncatedMarker

@@ -8,8 +8,6 @@ import (
 	"errors"
 	"sort"
 	"time"
-
-	"github.com/gardenlinux/feos/go/internal/model"
 )
 
 // Recheck runs CheckNode again for every connection of node on this
@@ -124,11 +122,11 @@ func (s *Server) apply(l *link, revokeAt time.Time, err error) (transient bool) 
 			s.updateCurrentLocked(st, &d)
 		}
 		return false
-	case errors.Is(err, model.ErrNodeRefused):
+	case errors.Is(err, ErrNodeRefused):
 		s.log.Info("node refused on re-check", "node", l.node, "serial", l.serial, "err", err)
 		s.closeLinkLocked(l, "refused: "+err.Error(), &d)
 		return false
-	case errors.Is(err, model.ErrCertSuperseded):
+	case errors.Is(err, ErrCertSuperseded):
 		if l.kind == uplinkLink {
 			s.closeLinkLocked(l, "superseded certificate", &d)
 		} else {

@@ -18,7 +18,6 @@ import (
 
 	containerv1 "github.com/gardenlinux/feos/go/gen/feos/container/v1"
 	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
-	"github.com/gardenlinux/feos/go/internal/model"
 	"github.com/gardenlinux/feos/go/internal/podid"
 )
 
@@ -140,7 +139,7 @@ func TestRecheckRefusedCloses(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, 3*time.Second, "connected", func() bool { return e.srv.Connected("n1") })
-	e.chk.set(n.serial, time.Time{}, fmt.Errorf("certificate revoked: %w", model.ErrNodeRefused))
+	e.chk.set(n.serial, time.Time{}, fmt.Errorf("certificate revoked: %w", ErrNodeRefused))
 	e.srv.Recheck(context.Background(), "n1")
 	ns.waitClosed(t, 3*time.Second)
 	if e.srv.Connected("n1") {
@@ -194,7 +193,7 @@ func TestRevocationAheadArmsRecheck(t *testing.T) {
 	n := e.node("n1", time.Hour)
 	revokeAt := time.Now().Add(700 * time.Millisecond)
 	e.chk.set(n.serial, revokeAt, nil)
-	e.chk.setRecheck(n.serial, time.Time{}, fmt.Errorf("%w: past its grace", model.ErrCertSuperseded))
+	e.chk.setRecheck(n.serial, time.Time{}, fmt.Errorf("%w: past its grace", ErrCertSuperseded))
 	ns := e.dialNode(n, "a")
 	eventually(t, 3*time.Second, "connected", func() bool { return e.srv.Connected("n1") })
 	// The only connection is current although superseded.
@@ -254,7 +253,7 @@ func TestRevocationPassedByInstanceClock(t *testing.T) {
 		t.Error("the only connection is not current")
 	}
 	// Once the database's clock passes the revocation, the re-check retires it.
-	e.chk.setRecheck(n.serial, time.Time{}, fmt.Errorf("%w: past its grace", model.ErrCertSuperseded))
+	e.chk.setRecheck(n.serial, time.Time{}, fmt.Errorf("%w: past its grace", ErrCertSuperseded))
 	ns.waitClosed(t, 3*time.Second)
 
 	// An uplink accepted in the same window is superseded too: it takes no
