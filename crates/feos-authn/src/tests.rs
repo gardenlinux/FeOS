@@ -15,7 +15,7 @@ use base64::Engine;
 use bytes::Bytes;
 use feos_proto::fleet_service::{
     http_binding, BasicCredential, HeaderCredential, HttpBinding, HttpBindingMode, InterceptCa,
-    OAuthClientCredentials, PodBindings, RateLimit,
+    OAuthClientCredentials, PodBindings, PodIdentityCredential, RateLimit,
 };
 use http::{Request, StatusCode};
 use http_body_util::Full;
@@ -24,7 +24,7 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
 use crate::audit::Audit;
-use crate::keys::Keys;
+use crate::keys::{KeyType, Keys};
 use crate::testkit::*;
 use crate::{Authn, Net};
 
@@ -37,6 +37,11 @@ struct Harness {
 }
 
 async fn start(resolver: MapResolver) -> Harness {
+    start_with(resolver, Keys::generate().unwrap()).await
+}
+
+/// As [`start`], with the run's keys given.
+async fn start_with(resolver: MapResolver, keys: Keys) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("authn.sock");
     let listener = seqpacket_listener(&sock);
@@ -48,7 +53,7 @@ async fn start(resolver: MapResolver) -> Harness {
         .unwrap();
     let authn = Arc::new(Authn::new(
         POD_ID.into(),
-        Keys::generate().unwrap(),
+        keys,
         Arc::new(Audit::new(file.into())),
         Arc::new(Net::allowing_loopback(Arc::new(resolver))),
     ));
@@ -1171,4 +1176,220 @@ async fn basic_and_oauth_credentials_are_redacted() {
     for v in [SECRET, &basic_of_client, TOKEN, "pa55-w0rd"] {
         assert!(!all.contains(v), "{v} in the audit");
     }
+}
+
+const SANDBOX: &str = "spiffe://run.example/project/acme/env/dev/sandbox/s1";
+const BILLING: &str = "spiffe://cluster.local/ns/payments/sa/billing";
+
+/// A binding that presents the pod's identity to `upstream`, verified by
+/// `roots` and `ids`, dialed at `address` when one is stated.
+fn identity_binding(
+    name: &str,
+    upstream: &str,
+    roots: &str,
+    ids: &[&str],
+    address: Option<SocketAddr>,
+) -> HttpBinding {
+    HttpBinding {
+        name: name.into(),
+        upstream: upstream.into(),
+        credential: Some(http_binding::Credential::PodIdentity(
+            PodIdentityCredential {
+                roots_pem: roots.into(),
+                server_ids: ids.iter().map(|i| i.to_string()).collect(),
+                address: address.map(|a| a.to_string()).unwrap_or_default(),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }
+}
+
+/// A pod calls a service of a mesh by a name; feos-authn presents the
+/// pod's certificate in TLS 1.3 with the key it holds, Ed25519 or P-256,
+/// and dials the address the control plane stated although it is inside
+/// the node's denied prefixes. The same address reached any other way is
+/// refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_binding_presents_the_pods_identity_to_a_mesh_service() {
+    for key_type in [KeyType::Ed25519, KeyType::P256] {
+        let platform = IdentityPki::new();
+        let mesh = MeshPki::new();
+        // A proxy that verifies no Ed25519 takes the P-256 pod.
+        let no_ed25519 = key_type == KeyType::P256;
+        let up = Upstream::start(mesh.server_config(BILLING, &platform.ca_der, no_ed25519)).await;
+        let port = up.addr.port();
+        let host = "billing.payments.svc.cluster.local";
+        let upstream = format!("https://{host}:{port}");
+        let mut r = MapResolver::default();
+        r.0.insert((host.into(), port), local(up.addr));
+        r.0.insert(("other.test".into(), port), local(up.addr));
+        let h = start_with(r, Keys::generate_for(key_type).unwrap()).await;
+        let set = PodBindings {
+            http: vec![
+                identity_binding(
+                    "billing",
+                    &upstream,
+                    &mesh.ca_pem,
+                    &[BILLING],
+                    Some(up.addr),
+                ),
+                // The same upstream without the stated address: resolved
+                // and checked as any binding's.
+                identity_binding("byname", &upstream, &mesh.ca_pem, &[BILLING], None),
+                // The address under another binding.
+                headers(
+                    "plain",
+                    &format!("https://other.test:{port}"),
+                    &mesh.ca_pem,
+                    &[("X-Key", "k")],
+                ),
+            ],
+            ..Default::default()
+        };
+        h.feosd.hello(&["127.0.0.0/8", "10.0.0.0/8"], None);
+        h.feosd.answer_both(&set, "v1", &platform, SANDBOX);
+        h.feosd.ready("v1");
+
+        let mut s = h1(h.node.connect(&h.feosd, 80).await).await;
+        let req = Request::get("/api/invoices")
+            .header("host", "billing")
+            .header("authorization", "Bearer the-pods-own")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, _, body) = read(send1(&mut s, req).await).await;
+        assert_eq!(status, StatusCode::OK, "{key_type:?}: {body:?}");
+        let seen = up.last();
+        assert_eq!(seen.client_id.as_deref(), Some(SANDBOX), "{key_type:?}");
+        assert_eq!(authority(&seen), format!("{host}:{port}"));
+        assert!(header(&seen, "authorization").is_empty());
+
+        let rec = await_record(&h.audit, |r| {
+            r["type"] == "http" && r["binding"] == "billing" && r["status"] == 200
+        })
+        .await;
+        assert_eq!(rec["credential"], "podIdentity");
+        assert_eq!(rec["upstreamAddr"], up.addr.to_string());
+        let sig = await_record(&h.audit, |r| {
+            r["type"] == "tls_signature" && r["binding"] == "billing"
+        })
+        .await;
+        assert_eq!(sig["identity"], SANDBOX);
+        assert_eq!(sig["role"], "client");
+        assert!(sig["error"].is_null());
+
+        // The exception is the stated address's, for its binding alone.
+        for name in ["byname", "plain"] {
+            let (got, hdrs, body) = read(send1(&mut s, get(name, "/")).await).await;
+            assert_eq!(got, StatusCode::FORBIDDEN, "{name}");
+            assert_eq!(refusal_code(&hdrs, &body), "denied_destination", "{name}");
+        }
+        assert_eq!(up.count(), 1);
+    }
+}
+
+/// The upstream is verified by the stated roots and IDs alone: another
+/// ID, or a chain under other roots, is refused before a request leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mesh_service_of_another_id_or_root_is_refused() {
+    let platform = IdentityPki::new();
+    let mesh = MeshPki::new();
+    let up = Upstream::start(mesh.server_config(BILLING, &platform.ca_der, false)).await;
+    let upstream = format!(
+        "https://billing.payments.svc.cluster.local:{}",
+        up.addr.port()
+    );
+    let other = MeshPki::new();
+    let set = PodBindings {
+        http: vec![
+            identity_binding(
+                "wrongid",
+                &upstream,
+                &mesh.ca_pem,
+                &["spiffe://cluster.local/ns/payments/sa/ledger"],
+                Some(up.addr),
+            ),
+            identity_binding(
+                "wrongroot",
+                &upstream,
+                &other.ca_pem,
+                &[BILLING],
+                Some(up.addr),
+            ),
+            identity_binding("right", &upstream, &mesh.ca_pem, &[BILLING], Some(up.addr)),
+        ],
+        ..Default::default()
+    };
+    let h = start(MapResolver::default()).await;
+    h.feosd.hello(&["127.0.0.0/8"], None);
+    h.feosd.answer_both(&set, "v1", &platform, SANDBOX);
+    h.feosd.ready("v1");
+    let mut s = h1(h.node.connect(&h.feosd, 80).await).await;
+    for name in ["wrongid", "wrongroot"] {
+        let (got, hdrs, body) = read(send1(&mut s, get(name, "/")).await).await;
+        assert_eq!(got, StatusCode::BAD_GATEWAY, "{name}");
+        assert_eq!(refusal_code(&hdrs, &body), "tls", "{name}");
+    }
+    let (_, _, body) = read(send1(&mut s, get("wrongid", "/")).await).await;
+    let message = String::from_utf8_lossy(&body);
+    assert!(message.contains("ns/payments/sa/billing"), "{message}");
+    assert_eq!(up.count(), 0);
+    let (got, _, _) = read(send1(&mut s, get("right", "/")).await).await;
+    assert_eq!(got, StatusCode::OK);
+    assert_eq!(up.count(), 1);
+}
+
+/// Without a certificate valid now no request leaves: the pod's identity
+/// is the credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_certificate_a_binding_with_the_pods_identity_is_refused() {
+    let mesh = MeshPki::new();
+    let platform = IdentityPki::new();
+    let up = Upstream::start(mesh.server_config(BILLING, &platform.ca_der, false)).await;
+    let upstream = format!(
+        "https://billing.payments.svc.cluster.local:{}",
+        up.addr.port()
+    );
+    let set = PodBindings {
+        http: vec![
+            identity_binding(
+                "billing",
+                &upstream,
+                &mesh.ca_pem,
+                &[BILLING],
+                Some(up.addr),
+            ),
+            // Only in the name mode, and with its roots in the credential.
+            HttpBinding {
+                mode: HttpBindingMode::Intercept as i32,
+                ..identity_binding(
+                    "intercept",
+                    "https://billing.example",
+                    &mesh.ca_pem,
+                    &[BILLING],
+                    None,
+                )
+            },
+            HttpBinding {
+                ca_pem: mesh.ca_pem.clone(),
+                ..identity_binding("withca", &upstream, &mesh.ca_pem, &[BILLING], None)
+            },
+        ],
+        ..Default::default()
+    };
+    let h = start(MapResolver::default()).await;
+    h.feosd.hello(&[], None);
+    h.feosd.answer(&set, "v1");
+    h.feosd.ready("v1");
+    let mut s = h1(h.node.connect(&h.feosd, 80).await).await;
+    let (got, hdrs, body) = read(send1(&mut s, get("billing", "/")).await).await;
+    assert_eq!(got, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal_code(&hdrs, &body), "credential_unavailable");
+    let (got, hdrs, body) = read(send1(&mut s, get("withca", "/")).await).await;
+    assert_eq!(got, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refusal_code(&hdrs, &body), "binding_invalid");
+    let rec = await_record(&h.audit, |r| r["type"] == "bindings").await;
+    let invalid = rec["invalid"].to_string();
+    assert!(invalid.contains("name mode only"), "{invalid}");
+    assert_eq!(up.count(), 0);
 }

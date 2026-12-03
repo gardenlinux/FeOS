@@ -6,7 +6,9 @@
 //! deny prefixes (`feosd`'s `--deny-prefix` and its own networks, from its
 //! `hello`), and the checked address is dialed from the pod's second
 //! address. One denied address refuses the name: a name that answers with
-//! both can be made to answer with the denied one only.
+//! both can be made to answer with the denied one only. The one exception
+//! is an address the control plane stated for a binding that presents
+//! the pod's identity ([`Net::dial_stated`]).
 //!
 //! Names are resolved with the system's resolver (getaddrinfo), which
 //! reads `/etc/resolv.conf` in the process's mount namespace.
@@ -266,6 +268,35 @@ impl Net {
             format!("connect to {host}: {last}"),
         ))
     }
+
+    /// Dials `addr`, which the control plane stated for one binding (ADR
+    /// 0028): it is not checked against the deny prefixes, and the
+    /// exception holds for this dial alone. An address that is no unicast
+    /// destination, or the node's own (loopback, link-local), is still
+    /// refused, and nothing is dialed before `feosd`'s hello.
+    pub async fn dial_stated(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<(TcpStream, SocketAddr), ConnectError> {
+        use ConnectErrorKind::*;
+        let cfg = self.config().ok_or_else(|| {
+            ConnectError::new(Unreachable, "the node has not configured the network yet")
+        })?;
+        let a = SocketAddr::new(canonical(addr.ip()), addr.port());
+        check_address(a.ip(), &[], self.loopback_ok)
+            .map_err(|why| ConnectError::new(Denied, format!("the stated address: {why}")))?;
+        match tokio::time::timeout(CONNECT_TIMEOUT, connect_from(a, &cfg)).await {
+            Ok(Ok(s)) => Ok((s, a)),
+            Ok(Err(e)) => Err(ConnectError::new(
+                Unreachable,
+                format!("connect to {a}: {e}"),
+            )),
+            Err(_) => Err(ConnectError::new(
+                Unreachable,
+                format!("connect to {a}: timed out"),
+            )),
+        }
+    }
 }
 
 /// Connects from the pod's address of the destination's family, when
@@ -415,6 +446,42 @@ mod tests {
             s.local_addr().unwrap().ip(),
             "127.0.0.1".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_stated_address_is_dialed_inside_the_deny_prefixes_alone() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok = l.local_addr().unwrap();
+        let net = Net::allowing_loopback(Arc::new(Fixed(vec![ok])));
+        // Nothing before feosd's hello.
+        let e = net.dial_stated(ok).await.unwrap_err();
+        assert_eq!(e.kind, ConnectErrorKind::Unreachable);
+        net.set(Some(NetConfig {
+            deny: deny(&["127.0.0.0/8"]),
+            ..Default::default()
+        }));
+        // The stated address is dialed; the same address by a name is not.
+        let (_, a) = net.dial_stated(ok).await.unwrap();
+        assert_eq!(a, ok);
+        let e = net.dial("svc.example", ok.port()).await.unwrap_err();
+        assert_eq!(e.kind, ConnectErrorKind::Denied);
+        let e = net.dial(&ok.ip().to_string(), ok.port()).await.unwrap_err();
+        assert_eq!(e.kind, ConnectErrorKind::Denied);
+        // The node's own addresses stay refused, stated or not.
+        let strict = Net::new(Arc::new(Fixed(vec![])));
+        strict.set(Some(NetConfig::default()));
+        for never in [
+            "127.0.0.1:443",
+            "169.254.169.1:80",
+            "[fe80::1]:443",
+            "0.0.0.0:443",
+        ] {
+            let e = strict
+                .dial_stated(never.parse().unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ConnectErrorKind::Denied, "{never}");
+        }
     }
 
     #[tokio::test]

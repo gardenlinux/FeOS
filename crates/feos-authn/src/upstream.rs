@@ -5,7 +5,9 @@
 //! rule ([`crate::dest`]), TLS 1.2 or 1.3 with ALPN `h2` and `http/1.1`,
 //! the server checked against the binding's CA or the WebPKI, and pooled
 //! per binding by hyper's client. HTTP/1.1 upgrades take a pool of their
-//! own that offers `http/1.1` only.
+//! own that offers `http/1.1` only. A binding that presents the pod's
+//! identity ([`crate::identity`]) has a TLS 1.3 configuration of its own,
+//! its ALPN list, and may have an address and a server name stated.
 
 use std::future::Future;
 use std::io;
@@ -119,6 +121,11 @@ pub struct Connector {
     /// Lowercase, without an IPv6 literal's brackets.
     host: Arc<str>,
     port: u16,
+    /// The address the control plane stated for the binding, dialed in
+    /// place of the host ([`Net::dial_stated`]).
+    stated: Option<SocketAddr>,
+    /// The name sent in the handshake, in place of the host's.
+    server_name: Option<ServerName<'static>>,
 }
 
 impl Connector {
@@ -128,8 +135,29 @@ impl Connector {
             tls,
             host: bare_host(host).to_ascii_lowercase().into(),
             port,
+            stated: None,
+            server_name: None,
         }
     }
+
+    /// Dials `addr` instead of resolving the host: the address a binding
+    /// that presents the pod's identity was given (ADR 0028).
+    pub fn at(mut self, addr: Option<SocketAddr>) -> Connector {
+        self.stated = addr;
+        self
+    }
+
+    /// Sends `name` in the handshake instead of the host.
+    pub fn naming(mut self, name: Option<ServerName<'static>>) -> Connector {
+        self.server_name = name;
+        self
+    }
+}
+
+/// Whether an upstream that selected `alpn` speaks HTTP/2: `h2`, or a
+/// protocol of a mesh's own that ends in `-h2`.
+pub fn speaks_h2(alpn: &[u8]) -> bool {
+    alpn == ALPN_H2 || alpn.ends_with(b"-h2")
 }
 
 /// A host as a URI has it, without an IPv6 literal's brackets.
@@ -152,6 +180,7 @@ impl tower_service::Service<Uri> for Connector {
         let net = self.net.clone();
         let tls = TlsConnector::from(self.tls.clone());
         let (host, port) = (self.host.to_string(), self.port);
+        let (stated, server_name) = (self.stated, self.server_name.clone());
         Box::pin(async move {
             use ConnectErrorKind::*;
             let asked = bare_host(uri.host().unwrap_or_default());
@@ -161,16 +190,22 @@ impl tower_service::Service<Uri> for Connector {
                     format!("a request for another host than {host}:{port}"),
                 ));
             }
-            let name = ServerName::try_from(host.clone())
-                .map_err(|_| ConnectError::new(Tls, format!("{host} is no server name")))?;
-            let (tcp, addr) = net.dial(&host, port).await?;
+            let name = match server_name {
+                Some(name) => name,
+                None => ServerName::try_from(host.clone())
+                    .map_err(|_| ConnectError::new(Tls, format!("{host} is no server name")))?,
+            };
+            let (tcp, addr) = match stated {
+                Some(addr) => net.dial_stated(addr).await?,
+                None => net.dial(&host, port).await?,
+            };
             let stream = tokio::time::timeout(TLS_TIMEOUT, tls.connect(name, tcp))
                 .await
                 .map_err(|_| {
                     ConnectError::new(Tls, format!("TLS with {host} ({addr}): timed out"))
                 })?
                 .map_err(|e| ConnectError::new(Tls, format!("TLS with {host} ({addr}): {e}")))?;
-            let h2 = stream.get_ref().1.alpn_protocol() == Some(ALPN_H2);
+            let h2 = stream.get_ref().1.alpn_protocol().is_some_and(speaks_h2);
             Ok(Conn {
                 io: TokioIo::new(stream),
                 h2,

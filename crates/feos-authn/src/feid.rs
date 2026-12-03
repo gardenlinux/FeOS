@@ -148,12 +148,12 @@ impl Identity {
         })
     }
 
-    fn valid_at(&self, unix: i64) -> bool {
+    pub(crate) fn valid_at(&self, unix: i64) -> bool {
         self.not_before <= unix && unix < self.not_after
     }
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -170,8 +170,37 @@ struct SignatureRecord<'a> {
     /// "client" or "server": whose CertificateVerify; null for a refusal
     /// before the input was read as one.
     role: Option<&'static str>,
+    /// The feid/1 connection's number; 0 for a binding's handshake.
     conn: u64,
+    /// The HTTP binding whose handshake presented the pod's identity
+    /// (ADR 0028); absent for FeID's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<&'a str>,
     error: Option<ErrorRec>,
+}
+
+/// Records a signature with the pod's key, or its refusal, before it is
+/// given.
+pub(crate) fn record_signature(
+    audit: &Audit,
+    identity: Option<&str>,
+    role: Option<&'static str>,
+    conn: u64,
+    binding: Option<&str>,
+    error: Option<&Refusal>,
+) -> io::Result<()> {
+    audit.write(&SignatureRecord {
+        ts: audit::now(),
+        kind: "tls_signature",
+        identity,
+        role,
+        conn,
+        binding,
+        error: error.map(|r| ErrorRec {
+            code: r.code.clone(),
+            message: r.message.clone(),
+        }),
+    })
 }
 
 #[derive(Serialize)]
@@ -371,17 +400,7 @@ impl Signer {
         conn: u64,
         error: Option<&Refusal>,
     ) -> io::Result<()> {
-        self.audit.write(&SignatureRecord {
-            ts: audit::now(),
-            kind: "tls_signature",
-            identity,
-            role,
-            conn,
-            error: error.map(|r| ErrorRec {
-                code: r.code.clone(),
-                message: r.message.clone(),
-            }),
-        })
+        record_signature(&self.audit, identity, role, conn, None, error)
     }
 }
 

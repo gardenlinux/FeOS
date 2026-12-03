@@ -102,6 +102,135 @@ impl Pki {
     }
 }
 
+/// The first URI name of a certificate.
+pub fn uri_name(der: &[u8]) -> Option<String> {
+    use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
+    let (_, cert) = X509Certificate::from_der(der).ok()?;
+    let san = cert.subject_alternative_name().ok()??;
+    san.value.general_names.iter().find_map(|n| match n {
+        GeneralName::URI(u) => Some(u.to_string()),
+        _ => None,
+    })
+}
+
+/// A service mesh's CA, as Istio's: its workloads' certificates carry a
+/// SPIFFE ID and no name that is checked.
+pub struct MeshPki {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    pub ca_pem: String,
+}
+
+impl MeshPki {
+    pub fn new() -> MeshPki {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.distinguished_name
+            .push(rcgen::DnType::CommonName, "test mesh CA");
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_pem = p.self_signed(&key).unwrap().pem();
+        MeshPki {
+            issuer: rcgen::Issuer::new(p, key),
+            ca_pem,
+        }
+    }
+
+    /// A server of the mesh with the ID `spiffe` that requires a client
+    /// certificate under `client_root` (DER), the platform's root: what a
+    /// sidecar's inbound listener does under strict mutual TLS. With
+    /// `no_ed25519`, it verifies no Ed25519 signature, as a proxy built on
+    /// BoringSSL.
+    pub fn server_config(
+        &self,
+        spiffe: &str,
+        client_root: &[u8],
+        no_ed25519: bool,
+    ) -> Arc<rustls::ServerConfig> {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.subject_alt_names = vec![rcgen::SanType::URI(spiffe.try_into().unwrap())];
+        p.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let cert = p.signed_by(&key, &self.issuer).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(client_root.to_vec()))
+            .unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> = match no_ed25519 {
+            true => Arc::new(NoEd25519(verifier)),
+            false => verifier,
+        };
+        let mut c = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Arc::new(c)
+    }
+}
+
+/// A client verifier that takes no Ed25519 signature.
+#[derive(Debug)]
+struct NoEd25519(Arc<dyn rustls::server::danger::ClientCertVerifier>);
+
+impl rustls::server::danger::ClientCertVerifier for NoEd25519 {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.0.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        self.0.verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0
+            .supported_verify_schemes()
+            .into_iter()
+            .filter(|s| *s != rustls::SignatureScheme::ED25519)
+            .collect()
+    }
+}
+
 /// The platform's CA for the pods' identities, which issues a pod's
 /// certificate from its run's signing request, as the control plane does.
 pub struct IdentityPki {
@@ -196,6 +325,8 @@ pub struct Seen {
     pub version: http::Version,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// The URI name of the client's certificate, when it presented one.
+    pub client_id: Option<String>,
 }
 
 /// An HTTPS upstream on 127.0.0.1 with h2 and http/1.1. Paths:
@@ -236,7 +367,14 @@ impl Upstream {
                         return;
                     };
                     let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-                    let svc = service_fn(move |req| upstream_handler(req, s.clone()));
+                    let client_id = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|c| c.first())
+                        .and_then(|c| uri_name(c.as_ref()));
+                    let svc =
+                        service_fn(move |req| upstream_handler(req, s.clone(), client_id.clone()));
                     let io = TokioIo::new(tls);
                     if h2 {
                         let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -433,6 +571,7 @@ async fn ws_echo<T: AsyncRead + AsyncWrite + Unpin>(io: T, credential: String) {
 async fn upstream_handler(
     req: Request<Incoming>,
     seen: Arc<Mutex<Vec<Seen>>>,
+    client_id: Option<String>,
 ) -> Result<Response<TestBody>, Infallible> {
     let (mut parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
@@ -448,6 +587,7 @@ async fn upstream_handler(
         version: parts.version,
         headers: parts.headers.clone(),
         body: body.clone(),
+        client_id,
     };
     let location_host = authority(&s);
     seen.lock().unwrap().push(s);
@@ -796,6 +936,45 @@ impl Feosd {
         .unwrap();
         self.send(
             &json!({"v": 1, "op": "credentials", "certificate": null,
+                "bindings": {"enc": b64.encode(enc), "ciphertext": b64.encode(ct),
+                    "version": version}}),
+            &[],
+        );
+        req
+    }
+
+    /// Answers a credentials request with `set` sealed to its key and a
+    /// certificate that `pki` issued for its signing request with the URI
+    /// name `spiffe`; returns the request.
+    pub fn answer_both(
+        &self,
+        set: &PodBindings,
+        version: &str,
+        pki: &IdentityPki,
+        spiffe: &str,
+    ) -> Value {
+        let req = self.recv();
+        assert_eq!(req["op"], "credentials", "{req}");
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let pk: [u8; 32] = b64
+            .decode(req["hpkePublicKey"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let csr = b64.decode(req["csr"].as_str().unwrap()).unwrap();
+        let mut eph = [0u8; 32];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut eph).unwrap();
+        let (enc, ct) = feos_authn::hpke::seal(
+            pk,
+            &StaticSecret::from(eph),
+            feos_authn::hpke::BINDINGS_INFO,
+            &feos_authn::hpke::bindings_aad(POD_ID, version),
+            &set.encode_to_vec(),
+        )
+        .unwrap();
+        self.send(
+            &json!({"v": 1, "op": "credentials",
+                "certificate": pki.issue(&csr, spiffe, 2700),
                 "bindings": {"enc": b64.encode(enc), "ciphertext": b64.encode(ct),
                     "version": version}}),
             &[],

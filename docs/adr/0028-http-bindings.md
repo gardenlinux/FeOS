@@ -164,6 +164,24 @@ audit file or start order changes for them.
   is dialed under the same address checks. Bearer tokens only.
 - **Client certificate**: a chain and key for mTLS to the upstream. Not
   the pod's identity, which is FeID's (ADR 0014).
+- **The pod's own identity**: `feos-authn` presents the pod's
+  certificate with the key it holds anyway, in TLS 1.3, and adds nothing
+  else; nothing is sealed for it and nothing is redacted. The binding
+  states the roots the upstream is verified by and the SPIFFE IDs it may
+  present, and the upstream is verified by those alone: not by its name,
+  not by the WebPKI. It may state the server name to send and the ALPN
+  protocols to offer, for a peer that routes by them. The name mode
+  only. Every signature is recorded, as FeID's are. It runs on the host
+  although it adds no secret, against ADR 0014's dividing line, for the
+  address below: that is the node's to dial, never the pod's.
+- **An address the control plane states** for a binding with the pod's
+  identity is dialed in place of the upstream's host, even inside the
+  node's denied prefixes. The exception holds for that address and that
+  binding alone: every other dial, the same address reached by a name or
+  by another binding included, is checked as before, and the node's own
+  addresses stay refused. A peer that does not verify the pod's
+  identity is not reached this way, and a control plane that states a
+  wrong address is the control plane taken over.
 
 A binding the set holds but that cannot be served (no credential, a
 value that is no header, a CA that does not parse) keeps its name and
@@ -407,3 +425,8 @@ Amended on 2026-11-20 by ADR 0055: a pod's HTTP bindings come from the
 HTTP secrets its variables reference (at the version its deployment
 pins) and those its sandbox names (at the latest); bindings stated in a
 spec, credentials and a sandbox's own set give way.
+
+Amended on 2026-12-03 for sandboxes that call a service of a
+Kubernetes cluster's mesh with their own certificate (gardener-feos ADR
+0015): the pod's own identity as a credential, and an address stated
+for such a binding that is dialed inside the denied prefixes.

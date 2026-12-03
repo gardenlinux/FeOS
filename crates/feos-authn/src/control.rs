@@ -668,7 +668,19 @@ impl Authn {
             None => (Default::default(), String::new()),
         };
         self.load_identity(c.certificate.as_ref());
-        let snap = bindings::snapshot(set, version.clone(), c.certificate, &self.net, &self.audit);
+        let pod = crate::identity::Source::new(
+            self.keys.clone(),
+            self.audit.clone(),
+            self.identity_tx.subscribe(),
+        );
+        let snap = bindings::snapshot(
+            set,
+            version.clone(),
+            c.certificate,
+            &self.net,
+            &self.audit,
+            &pod,
+        );
         for (name, why) in &snap.invalid {
             log::error!("bindings {version}: {name}: {why}");
         }

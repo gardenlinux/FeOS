@@ -327,7 +327,36 @@ message HttpBinding {
     BasicCredential basic = 11;
     OAuthClientCredentials oauth2 = 12;
     ClientCertificate client_certificate = 13;
+    PodIdentityCredential pod_identity = 14;
   }
+}
+
+// The pod's own identity as the binding's credential (ADR 0014, ADR
+// 0028): feos-authn presents the pod's certificate chain with the key it
+// holds, in TLS 1.3, and adds nothing else; there is no secret. Only in
+// the name mode, and with the binding's ca_pem empty: the upstream is
+// verified by roots_pem and server_ids alone, never by its name and never
+// by the WebPKI.
+message PodIdentityCredential {
+  // PEM: the roots the upstream's chain must verify to. Required.
+  string roots_pem = 1;
+  // The SPIFFE IDs the upstream may present: its certificate's one URI
+  // name must be one of them. At least one.
+  repeated string server_ids = 2;
+  // "ip:port", dialed instead of the upstream's host and port, which the
+  // request still names (Host). feos-authn dials it even inside the
+  // node's denied prefixes: the exception holds for this address and this
+  // binding alone, and never for a loopback, link-local or multicast
+  // address. Empty: the upstream's host is resolved and checked as any
+  // binding's.
+  string address = 3;
+  // The server name sent in the handshake (SNI): a DNS name, or an IP
+  // address, which sends none. Empty: the upstream's host.
+  string server_name = 4;
+  // The ALPN protocols offered, in order; "h2" and "http/1.1" when empty.
+  // A protocol "h2" or ending in "-h2" that the upstream selects is
+  // spoken as HTTP/2, any other as HTTP/1.1.
+  repeated string alpn = 5;
 }
 
 enum HttpBindingMode {

@@ -21,6 +21,7 @@ pub mod dest;
 pub mod feid;
 pub mod gunzip;
 pub mod hpke;
+pub mod identity;
 pub mod intercept;
 pub use feos_jail as jail;
 pub mod keys;

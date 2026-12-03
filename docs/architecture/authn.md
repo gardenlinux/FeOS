@@ -71,7 +71,10 @@ What `feosd` sets up at spawn (the node agent's side):
   reaches, or no upstream name resolves;
 - no network namespace of its own yet: the process shares the node's,
   dials upstreams from the node's address and checks every address it
-  dials against `--deny-prefix` and the node's networks itself. The
+  dials against `--deny-prefix` and the node's networks itself, but
+  for the one address the control plane stated for a binding that
+  presents the pod's identity (below, "Credentials"), which it dials for
+  that binding alone. The
   namespace of the node's proxies (a veth to the node, blackhole routes
   for the denied prefixes, the pods' second addresses from which a
   binding's connections would leave) is decided (ADR 0014) and not
@@ -164,7 +167,7 @@ end, so each request has two records, joined by `spanId`:
   `host` is the upstream's. `path` has no query string. `durationMs` is
   until the answer's head. `upstreamAddr` is the address dialed, null
   for a refusal before any. `credential` is `headers`, `basic`,
-  `oauth2` or `clientCertificate`, never a value. `redacted` is how many
+  `oauth2`, `clientCertificate` or `podIdentity`, never a value. `redacted` is how many
   places of the credential were replaced in the answer's head (its reason
   and header values) or in a refusal's message (below, "Redaction").
   `error` is a refusal's `{"code","message"}` (the codes below), null for
@@ -289,6 +292,21 @@ the `bindings` record and the log say why, never with a value.
   the same address checks, its server checked against the WebPKI and
   the binding's CA. Only `Bearer` tokens.
 - `clientCertificate`: the chain and key for mTLS to the upstream.
+- `podIdentity`: the pod's own certificate, the one FeID's signer serves
+  and valid now, with the run's key (ADR 0014), in TLS 1.3; nothing is
+  added and nothing redacted. The upstream is verified by the
+  credential's `rootsPem` and its one URI name against `serverIds`,
+  never by its name or the WebPKI. `address` ("ip:port"), when stated,
+  is dialed in place of the upstream's host, without the check against
+  the denied prefixes, and only for this binding: the same address
+  reached by a name or by another binding is refused
+  (`denied_destination`), and loopback and link-local addresses stay
+  refused. `serverName` is sent in place of the host; `alpn` is offered
+  in place of `h2` and `http/1.1`, and a protocol `h2` or ending in
+  `-h2` is spoken as HTTP/2. The name mode only, and without the
+  binding's `caPem`. Without a certificate valid now a request is
+  refused (503 `credential_unavailable`). Each handshake's signature is
+  recorded as `tls_signature` with the binding's name.
 
 ### Redaction
 
@@ -434,7 +452,8 @@ Its audit records, written before the answer:
 
 - `tls_signature`: a signature given (`error` null) or refused, with the
   role whose CertificateVerify it was, null when the input was no
-  CertificateVerify at all. A signature whose record cannot be written
+  CertificateVerify at all. A signature for an HTTP binding that
+  presents the pod's identity has its `binding` and `conn` 0. A signature whose record cannot be written
   is not made: `unavailable.audit_log`.
 - `handshake_report`: what a library reported of a handshake, its
   fields cut to 512 characters and its lists to 64 entries.

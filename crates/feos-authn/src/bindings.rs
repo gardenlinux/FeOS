@@ -24,6 +24,7 @@ use tokio::sync::Semaphore;
 
 use crate::audit::Audit;
 use crate::dest::Net;
+use crate::identity;
 use crate::intercept::LeafIssuer;
 use crate::keys::Keys;
 use crate::oauth::{self, OAuth};
@@ -104,6 +105,9 @@ pub enum Credential {
     OAuth2(Arc<OAuth>),
     /// mTLS to the upstream; the client's TLS config holds it.
     ClientCertificate,
+    /// The pod's own identity, presented in mTLS (ADR 0014); its TLS
+    /// config presents the certificate valid at each handshake.
+    PodIdentity(identity::Source),
 }
 
 impl Credential {
@@ -113,6 +117,7 @@ impl Credential {
             Credential::Basic(_) => "basic",
             Credential::OAuth2(_) => "oauth2",
             Credential::ClientCertificate => "clientCertificate",
+            Credential::PodIdentity(_) => "podIdentity",
         }
     }
 
@@ -121,7 +126,7 @@ impl Credential {
         match self {
             Credential::Headers(h) => h.iter().map(|(n, _)| n.clone()).collect(),
             Credential::Basic(_) | Credential::OAuth2(_) => vec![http::header::AUTHORIZATION],
-            Credential::ClientCertificate => Vec::new(),
+            Credential::ClientCertificate | Credential::PodIdentity(_) => Vec::new(),
         }
     }
 }
@@ -291,6 +296,7 @@ fn live(
     upstream: Upstream,
     net: &Arc<Net>,
     audit: &Arc<Audit>,
+    pod: &identity::Source,
 ) -> Result<Live, String> {
     for p in &b.path_prefixes {
         if !p.starts_with('/') {
@@ -298,6 +304,7 @@ fn live(
         }
     }
     let mut client_cert = None;
+    let mut own = None;
     // What goes back to the pod is redacted of (crate::redact): the
     // values as they are sent, and the parts an upstream may repeat alone.
     let mut secrets = Secrets::default();
@@ -367,13 +374,33 @@ fn live(
             secrets = key_secrets(&c.key_pem);
             Credential::ClientCertificate
         }
+        Some(http_binding::Credential::PodIdentity(c)) => {
+            if b.mode != HttpBindingMode::Name as i32 {
+                return Err("the pod's identity is presented in the name mode only".into());
+            }
+            if !b.ca_pem.trim().is_empty() {
+                return Err(
+                    "a binding with the pod's identity takes its roots from its \
+                            credential, not a CA"
+                        .into(),
+                );
+            }
+            own = Some(identity::dialing(pod, &b.name, c)?);
+            Credential::PodIdentity(pod.clone())
+        }
     };
-    let roots = upstream::roots(&b.ca_pem, false)?;
-    let cert_again = client_cert
-        .as_ref()
-        .map(|(chain, key)| (chain.clone(), key.clone_key()));
-    let tls = upstream::tls_config(roots.clone(), cert_again, &[ALPN_H2, ALPN_HTTP11])?;
-    let tls_h1 = upstream::tls_config(roots, client_cert, &[ALPN_HTTP11])?;
+    let (tls, tls_h1, stated, server_name) = match own {
+        Some(d) => (d.tls, d.tls_h1, d.address, d.server_name),
+        None => {
+            let roots = upstream::roots(&b.ca_pem, false)?;
+            let cert_again = client_cert
+                .as_ref()
+                .map(|(chain, key)| (chain.clone(), key.clone_key()));
+            let tls = upstream::tls_config(roots.clone(), cert_again, &[ALPN_H2, ALPN_HTTP11])?;
+            let tls_h1 = upstream::tls_config(roots, client_cert, &[ALPN_HTTP11])?;
+            (tls, tls_h1, None, None)
+        }
+    };
     let limit = b
         .rate_limit
         .as_ref()
@@ -387,18 +414,16 @@ fn live(
         secrets: Arc::new(secrets),
         limit,
         requests: Arc::new(Semaphore::new(MAX_REQUESTS_PER_BINDING)),
-        client: upstream::client(Connector::new(
-            net.clone(),
-            tls,
-            &upstream.host,
-            upstream.port,
-        )),
-        client_h1: upstream::client(Connector::new(
-            net.clone(),
-            tls_h1,
-            &upstream.host,
-            upstream.port,
-        )),
+        client: upstream::client(
+            Connector::new(net.clone(), tls, &upstream.host, upstream.port)
+                .at(stated)
+                .naming(server_name.clone()),
+        ),
+        client_h1: upstream::client(
+            Connector::new(net.clone(), tls_h1, &upstream.host, upstream.port)
+                .at(stated)
+                .naming(server_name),
+        ),
         upstream,
     })
 }
@@ -411,6 +436,7 @@ pub fn snapshot(
     certificate: Option<serde_json::Value>,
     net: &Arc<Net>,
     audit: &Arc<Audit>,
+    pod: &identity::Source,
 ) -> Snapshot {
     let mut s = Snapshot {
         version,
@@ -466,7 +492,7 @@ pub fn snapshot(
             if mode == Mode::Intercept && u.port != 443 {
                 return Err("an intercepted upstream is on port 443 only".into());
             }
-            live(b, u, net, audit)
+            live(b, u, net, audit, pod)
         });
         if let Err(e) = &live {
             s.invalid.push((b.name.clone(), e.clone()));
@@ -698,7 +724,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let s = snapshot(set, "v1".into(), None, &net, &audit);
+        let pod = identity::Source::new(
+            Arc::new(Keys::generate().unwrap()),
+            audit.clone(),
+            tokio::sync::watch::channel(None).1,
+        );
+        let s = snapshot(set, "v1".into(), None, &net, &audit, &pod);
         let redact = |name: &str, text: &str| {
             let live = s.by_name[name].live.as_ref().unwrap();
             live.redactor().redact_str(text)
@@ -778,7 +809,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let s = snapshot(set, "v1".into(), None, &net, &audit);
+        let pod = identity::Source::new(
+            Arc::new(Keys::generate().unwrap()),
+            audit.clone(),
+            tokio::sync::watch::channel(None).1,
+        );
+        let s = snapshot(set, "v1".into(), None, &net, &audit, &pod);
         assert!(s.by_name["erp"].live.is_ok());
         assert_eq!(s.by_name["erp"].host, "api.erp.example");
         assert!(!s.by_name.contains_key("Bad.Name"));

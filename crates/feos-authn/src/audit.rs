@@ -58,7 +58,7 @@ pub struct HttpRecord<'a> {
     /// The address that was dialed, "ip:port"; null for a refusal before
     /// any.
     pub upstream_addr: Option<String>,
-    /// "headers", "basic", "oauth2" or "clientCertificate".
+    /// "headers", "basic", "oauth2", "clientCertificate" or "podIdentity".
     pub credential: Option<&'static str>,
     pub trace_id: String,
     pub span_id: String,

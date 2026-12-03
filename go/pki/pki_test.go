@@ -4,15 +4,21 @@
 package pki_test
 
 import (
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/hpke"
 	"crypto/rand"
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
+	fleetv1 "github.com/gardenlinux/feos/go/gen/feos/fleet/v1"
 	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 	"github.com/gardenlinux/feos/go/pki"
+	"github.com/gardenlinux/feos/go/podid"
 )
 
 func TestAJoinTokenSplitsIntoWhatIsSentAndThePin(t *testing.T) {
@@ -71,5 +77,37 @@ func TestAPodsCSRIsCheckedAgainstItsKeyType(t *testing.T) {
 	}
 	if _, _, err := pki.CheckPodCSR(ec, unset); err == nil {
 		t.Error("P-256 accepted for a pod without a type")
+	}
+}
+
+// A binding that presents the pod's own identity (ADR 0028) is sealed as
+// every binding is, its address and IDs with it.
+func TestAPodIdentityBindingIsSealed(t *testing.T) {
+	priv, err := hpke.DHKEM(ecdh.X25519()).GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := podid.Mint()
+	b := &fleetv1.PodBindings{Http: []*fleetv1.HttpBinding{{
+		Name:     "billing",
+		Upstream: "https://billing.payments.svc.cluster.local:8080",
+		Credential: &fleetv1.HttpBinding_PodIdentity{PodIdentity: &fleetv1.PodIdentityCredential{
+			RootsPem:   "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----\n",
+			ServerIds:  []string{"spiffe://cluster.local/ns/payments/sa/billing"},
+			Address:    "10.96.0.12:8080",
+			ServerName: "billing.payments.svc.cluster.local",
+			Alpn:       []string{"istio-http/1.1"},
+		}},
+	}}}
+	sealed, err := pki.Seal(priv.PublicKey().Bytes(), pod, b, "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := pki.Open(priv, pod, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(got, b) {
+		t.Errorf("opened %v, want %v", got, b)
 	}
 }

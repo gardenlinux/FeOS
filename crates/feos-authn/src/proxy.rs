@@ -617,6 +617,18 @@ async fn forward(
             vec![(AUTHORIZATION, header)]
         }
         Credential::ClientCertificate => Vec::new(),
+        // A request never leaves without the credential: no handshake
+        // without a certificate valid now.
+        Credential::PodIdentity(pod) => {
+            if pod.valid().is_none() {
+                return Err(Refusal::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "credential_unavailable",
+                    "the pod has no valid certificate to present",
+                ));
+            }
+            Vec::new()
+        }
     };
     let token_id = token.as_ref().map(|t| t.id);
 
