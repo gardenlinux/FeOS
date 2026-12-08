@@ -75,7 +75,8 @@ want is in [BACKLOG.md](BACKLOG.md).
 | [0067](0067-people-join-ferun-by-invitation.md) | People join FeRun by invitation, and an invitation is sent to an address | Accepted |
 | [0068](0068-a-node-joins-with-a-token-its-control-plane-reviews.md) | A node joins with a token its control plane issued, or with one the control plane reviews | Accepted |
 | [0069](0069-another-control-plane-builds-on-published-packages.md) | A control plane other than FeRun builds on packages this repository publishes | Accepted |
-| [0070](0070-a-control-plane-on-kubernetes-lives-in-this-repository.md) | A control plane of Kubernetes controllers lives in this repository, in a module of its own | Proposed |
+| [0070](0070-sandboxes-on-kubernetes-without-ferun.md) | Sandboxes on Kubernetes without FeRun: a control plane of Kubernetes controllers, in this repository | Proposed |
+| [0071](0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md) | A sandbox has an identity of its namespace, and a service mesh admits it by an exchange of roots | Proposed |
 
 ## Rules
 
