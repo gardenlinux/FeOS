@@ -226,6 +226,9 @@ struct Inner {
     log_drain: OnceLock<LogDrain>,
     /// The pods' feos-authn processes (ADR 0014, ADR 0028).
     authn: Authn,
+    /// Told of every event of a microVM: the steps of a bring-up that wait
+    /// for their microVM look again at once, and every `POLL` without one.
+    vm_changed: tokio::sync::Notify,
 }
 
 /// Sends what the containers of a running pod wrote to its logs, before
@@ -449,6 +452,7 @@ impl Pods {
                 records: tokio::sync::Mutex::new(()),
                 log_drain: OnceLock::new(),
                 authn,
+                vm_changed: tokio::sync::Notify::new(),
             }),
         };
         pods.inner
@@ -3042,6 +3046,9 @@ impl Pods {
         let volumes = self.open_volumes(pod_id).await?;
         let config = spec::vm_config(pod_id, spec, attachment.as_ref(), Some(&disk), &volumes);
         loop {
+            let changed = self.inner.vm_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let vm = self.vm(pod_id).await?;
             match vm.as_ref().map(|vm| vm.state()) {
                 None => {
@@ -3051,7 +3058,10 @@ impl Pods {
                     });
                     self.inner.vms.create_vm(request).await?;
                 }
-                Some(VmState::Creating) => sleep(POLL).await,
+                // Created within milliseconds: its event ends the wait.
+                Some(VmState::Creating) => {
+                    let _ = timeout(POLL, changed).await;
+                }
                 // One made for another network or disk is made anew, such
                 // as one of the first version's with IPv4, or one from
                 // before pods had disks or a metadata service.
@@ -3093,6 +3103,9 @@ impl Pods {
         // returns: until it runs, a stopped one has not started yet.
         let mut started = false;
         loop {
+            let changed = self.inner.vm_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let vm = self
                 .vm(pod_id)
                 .await?
@@ -3120,7 +3133,8 @@ impl Pods {
                     vm.state().as_str_name()
                 )));
             }
-            sleep(POLL).await;
+            // The guest's attach is an event of its microVM.
+            let _ = timeout(POLL, changed).await;
         }
     }
 
@@ -3360,6 +3374,7 @@ impl Pods {
                     Ok(stream) => {
                         let mut stream = stream.into_inner();
                         while let Some(Ok(event)) = stream.next().await {
+                            pods.inner.vm_changed.notify_waiters();
                             pods.on_vm_event(event).await;
                         }
                     }
@@ -4579,6 +4594,7 @@ mod tests {
                     },
                     &dir.join("pods"),
                 ),
+                vm_changed: tokio::sync::Notify::new(),
             }),
         }
     }
