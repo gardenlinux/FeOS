@@ -5,6 +5,8 @@ package sandbox
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -106,14 +108,57 @@ func defaults(p *sandboxv1.SandboxParameters) {
 
 var errImageRefused = errors.New("image refused")
 
+// maxPullers bounds the registry clients kept, one per credentials: a
+// cluster has few, and more start the set anew.
+const maxPullers = 256
+
+// pullers keep a registry client per credentials, which keeps the token
+// those credentials got per repository. A sandbox's question to the
+// registry (ADR 0070) is then one request, the manifest's, where it was
+// three, one round trip each: the challenge, the token and the manifest.
+// The registry still answers every sandbox's question; a token whose
+// credentials it no longer takes still works until it expires, and the
+// client asks for a new one when the registry refuses the old one.
+type pullers struct {
+	mu sync.Mutex
+	m  map[[sha256.Size]byte]*remote.Puller
+}
+
+func (ps *pullers) get(auth authn.Authenticator) (*remote.Puller, error) {
+	cfg, err := auth.Authorization()
+	if err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	key := sha256.Sum256(b)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if p, ok := ps.m[key]; ok {
+		return p, nil
+	}
+	if ps.m == nil || len(ps.m) >= maxPullers {
+		ps.m = map[[sha256.Size]byte]*remote.Puller{}
+	}
+	p, err := remote.NewPuller(remote.WithAuth(auth), remote.WithPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}))
+	if err != nil {
+		return nil, err
+	}
+	ps.m[key] = p
+	return p, nil
+}
+
 // resolveImage returns the image's reference by the digest of its
-// linux/amd64 manifest, its registry spelled as FeOS pulls it.
-func resolveImage(ctx context.Context, image string, auth authn.Authenticator) (string, error) {
+// linux/amd64 manifest, its registry spelled as FeOS pulls it, as the
+// puller's credentials see it.
+func resolveImage(ctx context.Context, puller *remote.Puller, image string) (string, error) {
 	ref, err := name.ParseReference(image)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", errImageRefused, err)
 	}
-	desc, err := remote.Get(ref, remote.WithContext(ctx), remote.WithAuth(auth), remote.WithPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}))
+	desc, err := puller.Get(ctx, ref)
 	if err != nil {
 		var te *transport.Error
 		if errors.As(err, &te) && (te.StatusCode == 401 || te.StatusCode == 403 || te.StatusCode == 404) {

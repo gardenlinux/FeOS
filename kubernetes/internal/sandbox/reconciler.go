@@ -112,8 +112,9 @@ type Reconciler struct {
 	// 0070); empty: none.
 	ClusterDomain string
 
-	events chan event.GenericEvent
-	locks  keyed
+	events  chan event.GenericEvent
+	locks   keyed
+	pullers pullers
 
 	mu       sync.Mutex
 	activity map[types.NamespacedName]*activity
@@ -267,10 +268,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if !s.DeletionTimestamp.IsZero() {
 		return r.finalize(ctx, &s)
 	}
+	fresh := false
 	if !controllerutil.ContainsFinalizer(&s, Finalizer) {
 		controllerutil.AddFinalizer(&s, Finalizer)
 		if err := r.C.Update(ctx, &s); err != nil {
 			return ctrl.Result{}, err
+		}
+		fresh = true
+	}
+	if s.Status.Resolved == nil && !fresh {
+		// The cache may not hold yet the resolve written a moment ago, which
+		// the finalizer's event brings the sandbox back before: it was
+		// resolved again, a question to the registry more, and its write
+		// failed on the conflict. The API says.
+		if err := r.API.Get(ctx, req.NamespacedName, &s); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if !s.DeletionTimestamp.IsZero() {
+			return r.finalize(ctx, &s)
 		}
 	}
 	if s.Status.Resolved == nil {
@@ -581,7 +596,11 @@ func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 	if err != nil {
 		return r.waiting(ctx, s, "PullSecretUnavailable", err.Error(), resync)
 	}
-	digest, err := resolveImage(ctx, p.Image, auth)
+	puller, err := r.pullers.get(auth)
+	if err != nil {
+		return r.waiting(ctx, s, "PullSecretUnavailable", err.Error(), resync)
+	}
+	digest, err := resolveImage(ctx, puller, p.Image)
 	if err != nil {
 		if errors.Is(err, errImageRefused) {
 			return r.fail(ctx, s, "ImageRefused", err.Error())
