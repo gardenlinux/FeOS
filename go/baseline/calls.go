@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -56,7 +57,13 @@ func Prepare(tool string, args json.RawMessage, defaultTimeout time.Duration) (*
 		if p.Timeout > 0 {
 			c.Timeout = seconds(p.Timeout)
 		}
+		if err := checkUID(p.UID); err != nil {
+			return nil, err
+		}
 		c.Argv = []string{"bash", "-c", p.Command}
+		if p.UID != 0 {
+			c.Argv = append([]string{"python3", "-c", RunAsScript, strconv.Itoa(p.UID)}, c.Argv...)
+		}
 
 	case ToolProcessStart:
 		var p ProcessStartParams
@@ -69,8 +76,11 @@ func Prepare(tool string, args json.RawMessage, defaultTimeout time.Duration) (*
 		if p.Timeout < 0 {
 			return nil, errors.New("timeout must be 0 (no limit) or a number of seconds")
 		}
+		if err := checkUID(p.UID); err != nil {
+			return nil, err
+		}
 		c.StartTimeout = seconds(p.Timeout)
-		c.Argv = []string{"python3", "-c", ProcessStartScript, p.Command, fmt.Sprint(p.Timeout), p.Name, p.Cwd}
+		c.Argv = []string{"python3", "-c", ProcessStartScript, p.Command, fmt.Sprint(p.Timeout), p.Name, p.Cwd, strconv.Itoa(p.UID)}
 
 	case ToolProcessList:
 		c.Argv = []string{"python3", "-c", ProcessListScript}
@@ -416,6 +426,18 @@ const maxTimeoutSeconds int64 = math.MaxUint32
 // seconds is a timeout argument as a duration, at most maxTimeoutSeconds.
 func seconds(n int) time.Duration {
 	return time.Duration(min(int64(n), maxTimeoutSeconds)) * time.Second
+}
+
+// MaxUID is the largest user id a call may name: a uid_t is 32 bits, and
+// its largest value is no user (-1 to setuid(2), which leaves it as it is).
+const MaxUID = math.MaxUint32 - 1
+
+// checkUID refuses a user id that no process can run as.
+func checkUID(uid int) error {
+	if uid < 0 || uid > MaxUID {
+		return fmt.Errorf("uid must be a user id from 0 to %d, got %d", MaxUID, uid)
+	}
+	return nil
 }
 
 // NotNegative refuses a negative count: the guest takes counts unsigned,

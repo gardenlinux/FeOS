@@ -21,6 +21,8 @@ func TestCallWhat(t *testing.T) {
 		{"rg", `{"pattern":"TODO","path":"internal"}`, "TODO in internal"},
 		{"fd", `{"pattern":"*.go"}`, "*.go"},
 		{"process_start", `{"command":"npm run dev","name":"dev server","timeout":0}`, "dev server: npm run dev"},
+		{"bash", `{"command":"claude -p hi","uid":1000}`, "claude -p hi (uid 1000)"},
+		{"process_start", `{"command":"npm run dev","cwd":"/app","timeout":0,"uid":1000}`, "npm run dev in /app (uid 1000)"},
 		{"process_logs", `{"id":"p3"}`, "p3"},
 		{"process_list", `{}`, ""},
 		{"webfetch", `{"url":"https://example.com/a/b?token=abc#x"}`, "https://example.com/a/b"},

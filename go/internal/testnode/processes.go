@@ -40,7 +40,7 @@ const (
 	markStop  = "os.killpg(pgid, signal.SIGTERM)"
 	// markPrune: a start (the detached one) that first removes the
 	// records of its name's processes that are over, but the newest
-	// argv[5].
+	// argv[6], after the user id.
 	markPrune = "shutil.rmtree("
 )
 
@@ -100,7 +100,7 @@ func (s *processService) exec(g *guest, argv []string, out *frameSender) (int32,
 				return say(3, "no such working directory: %s\n", cwd)
 			}
 		}
-		if keep, err := strconv.Atoi(arg(4)); err == nil && name != "" && strings.Contains(script, markPrune) {
+		if keep, err := strconv.Atoi(arg(5)); err == nil && name != "" && strings.Contains(script, markPrune) {
 			s.prune(g.id, name, keep)
 		}
 		p := s.start(g.id, cmd, name, timeout)

@@ -33,6 +33,7 @@ func callWhat(tool string, raw json.RawMessage) string {
 		Content *string           `json:"content"`
 		Bytes   *int              `json:"bytes"`
 		Edits   []json.RawMessage `json:"edits"`
+		UID     int               `json:"uid"`
 	}
 	if len(raw) > 0 && json.Unmarshal(raw, &a) != nil {
 		return ""
@@ -45,13 +46,13 @@ func callWhat(tool string, raw json.RawMessage) string {
 	}
 	switch tool {
 	case baseline.ToolBash:
-		return oneLine(a.Command, whatMax)
+		return as(oneLine(a.Command, whatMax), a.UID)
 	case baseline.ToolProcessStart:
 		s := oneLine(a.Command, whatMax)
 		if a.Name != "" {
 			s = oneLine(a.Name, 60) + ": " + s
 		}
-		return in(s, a.Cwd)
+		return as(in(s, a.Cwd), a.UID)
 	case baseline.ToolRead, baseline.ToolLs:
 		return oneLine(a.Path, whatMax)
 	case baseline.ToolWrite:
@@ -81,6 +82,14 @@ func callWhat(tool string, raw json.RawMessage) string {
 		return oneLine(u.Scheme+"://"+u.Host+u.EscapedPath(), whatMax)
 	}
 	return ""
+}
+
+// as names the user a command runs as when it is not root.
+func as(s string, uid int) string {
+	if uid != 0 {
+		return fmt.Sprintf("%s (uid %d)", s, uid)
+	}
+	return s
 }
 
 // oneLine puts s on one line and cuts it to n runes.

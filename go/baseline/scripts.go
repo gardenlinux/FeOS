@@ -8,7 +8,8 @@ package baseline
 // guest's toolbox has neither Python nor bash, so the image brings both.
 //
 // A process is a directory under ProcessRoot: cmd, name, started_at,
-// timeout, pgid, start, log and, once it is over, exit. Nothing holds the
+// timeout, pgid, start, log, uid when it runs as another user than root,
+// and, once it is over, exit. Nothing holds the
 // process: it starts in a session of its own, so that the Exec stream that
 // created it can end (and its process group be killed) without taking it
 // along. The session id doubles as the process group, which is what stop
@@ -23,16 +24,58 @@ package baseline
 // ProcessRoot is where the process records live in the container.
 const ProcessRoot = "/var/lib/sandbox-processes"
 
+// RunAsScript runs argv[2:] as the user id argv[1], as a container runtime
+// runs a container's process as a user it is given: with the groups and
+// HOME the container's /etc/passwd and /etc/group give that user, and USER
+// and LOGNAME set to its name; a user id they do not name gets group 0, no
+// other groups and HOME=/. The container's root drops its privileges, so
+// it needs no tool of the image but python3, which the process tools need
+// anyway; no guest knows a user, so that every guest runs it alike. The
+// command replaces the script: same process, same exit code, same process
+// group to kill. It exits 126 when it cannot become the user, 127 when the
+// command is not found.
+const RunAsScript = `import errno,os,pwd,sys
+uid = int(sys.argv[1])
+try:
+    pw = pwd.getpwuid(uid)
+except KeyError:
+    pw = None
+if pw:
+    gid, groups = pw.pw_gid, os.getgrouplist(pw.pw_name, pw.pw_gid)
+    os.environ["HOME"] = pw.pw_dir or "/"
+    os.environ["USER"] = os.environ["LOGNAME"] = pw.pw_name
+else:
+    gid, groups = 0, []
+    os.environ["HOME"] = "/"
+    os.environ.pop("USER", None); os.environ.pop("LOGNAME", None)
+try:
+    os.setgroups(groups); os.setgid(gid); os.setuid(uid)
+except OSError as e:
+    sys.stderr.write("run as uid %d: %s\n" % (uid, e.strerror)); raise SystemExit(126)
+try:
+    os.execvp(sys.argv[2], sys.argv[2:])
+except OSError as e:
+    sys.stderr.write("%s: %s\n" % (sys.argv[2], e.strerror))
+    raise SystemExit(127 if e.errno == errno.ENOENT else 126)
+`
+
 // ProcessStartScript detaches the process into its own session and prints
-// its handle as one JSON line.
+// its handle as one JSON line. A user id other than 0 (argv[5]) runs the
+// command, not the script, as that user (RunAsScript): the records stay
+// root's, and the wrapper that writes the exit code too.
 const ProcessStartScript = `import json,os,shlex,subprocess,sys,time,uuid
-cmd,timeout,name,cwd = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+cmd,timeout,name,cwd,uid = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5])
 root = "` + ProcessRoot + `"
+RUNAS = r"""` + RunAsScript + `"""
 tid = time.strftime("%H%M%S") + "-" + uuid.uuid4().hex[:6]
 d = os.path.join(root, tid)
 os.makedirs(d, exist_ok=True)
 # no exec: the wrapper has to outlive the command to record its exit code
-inner = cmd if timeout <= 0 else "timeout --signal=TERM --kill-after=10 %d bash -c %s" % (timeout, shlex.quote(cmd))
+if uid:
+    inner = " ".join(shlex.quote(a) for a in (sys.executable, "-c", RUNAS, str(uid), "bash", "-c", cmd))
+    if timeout > 0: inner = "timeout --signal=TERM --kill-after=10 %d %s" % (timeout, inner)
+else:
+    inner = cmd if timeout <= 0 else "timeout --signal=TERM --kill-after=10 %d bash -c %s" % (timeout, shlex.quote(cmd))
 log = open(os.path.join(d, "log"), "wb")
 proc = subprocess.Popen(["bash","-c","%s; echo $? > %s" % (inner, shlex.quote(os.path.join(d,"exit")))],
     cwd=cwd or None, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -45,7 +88,7 @@ def starttime(pid):
         return ""
 for k,v in (("cmd",cmd),("name",name),("timeout",str(timeout)),
             ("pgid",str(proc.pid)),("start",starttime(proc.pid)),
-            ("started_at",str(int(time.time())))):
+            ("started_at",str(int(time.time())))) + ((("uid",str(uid)),) if uid else ()):
     open(os.path.join(d,k),"w").write(v)
 print(json.dumps({"id":tid,"pgid":proc.pid,"log":os.path.join(d,"log"),
                   "timeout":timeout,"name":name}))
@@ -81,6 +124,7 @@ for tid in sorted(os.listdir(root)) if os.path.isdir(root) else []:
     row={"id":tid,"name":read(d,"name"),"command":read(d,"cmd")[:200],
          "running":bool(running),"started_at":started,"timeout":timeout}
     if exit_code != "": row["exit_code"]=int(exit_code)
+    if read(d,"uid"): row["uid"]=int(read(d,"uid"))
     if running and timeout>0: row["seconds_left"]=max(0, started+timeout-int(time.time()))
     out.append(row)
 print(json.dumps(out, indent=2) if out else "no background processes")

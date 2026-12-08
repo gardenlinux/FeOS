@@ -6,11 +6,14 @@ package baseline
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -19,7 +22,7 @@ import (
 // descriptions and schemas byte for byte.
 var goldenSpecs = []struct{ name, description, schema string }{
 	{"bash", "Execute a bash command and return its output with exit code: for building, testing, git, package managers and running programs. Do not read, search or change files with it — read, rg, fd, edit and write do that, and their answers are made for you. Output is truncated to 2000 lines / 50KB.",
-		`{"properties":{"command":{"description":"Shell command to execute","type":"string"},"timeout":{"description":"Timeout in seconds (default 120); give more for a long build or test run","type":"integer"}},"required":["command"],"type":"object"}`},
+		`{"properties":{"command":{"description":"Shell command to execute","type":"string"},"timeout":{"description":"Timeout in seconds (default 120); give more for a long build or test run","type":"integer"},"uid":{"description":"Run as this user id instead of root (default: 0, root); its groups and HOME come from the container's /etc/passwd","type":"integer"}},"required":["command"],"type":"object"}`},
 	{"read", "Read a file. Use this instead of cat, head, tail or sed -n in bash. Text comes back numbered like cat -n: each line starts with its number and a tab, which are not part of the file — leave them out of an edit. Up to 2000 lines or 50KB per call; when the file goes on, the answer ends with the offset to continue from. Use offset (1-based)/limit to read a part of a large file. Images (png, jpg, gif, webp — e.g. a screenshot) are returned as an image you can look at, up to 3.75 MB and 8000 px per side.",
 		`{"properties":{"limit":{"description":"Maximum number of lines to read","type":"integer"},"offset":{"description":"Line number to start reading from (1-indexed)","type":"integer"},"path":{"description":"Path to the file to read (relative or absolute)","type":"string"}},"required":["path"],"type":"object"}`},
 	{"write", "Write a whole file: creates it and its parent directories, or replaces it if it exists. Use this instead of cat <<EOF, echo > or tee in bash. To change part of an existing file, use edit.",
@@ -33,7 +36,7 @@ var goldenSpecs = []struct{ name, description, schema string }{
 	{"fd", "Find files by name with fd syntax. Use this instead of find or ls -R in bash. Pattern is a regex matched against file names, smart-case (all-lowercase = insensitive); use glob=true for glob patterns like '*.go'. Returns matching file paths. Respects .gitignore, skips hidden files. Truncated to 1000 results (default).",
 		`{"properties":{"glob":{"description":"Treat pattern as glob, e.g. '*.go' (fd --glob)","type":"boolean"},"limit":{"description":"Maximum number of results (default: 1000)","type":"integer"},"path":{"description":"Directory to search in (default: current directory)","type":"string"},"pattern":{"description":"Pattern to match file names (fd regex, smart case)","type":"string"}},"required":["pattern"],"type":"object"}`},
 	{"process_start", "Start a long-running process (a dev server, a watcher, a queue worker) that keeps running after this call returns, and get a handle for it. Use this instead of backgrounding a command inside bash: only a process started here can be listed, read and stopped later. Output goes to a log file, not to this answer. timeout bounds how long the process may run — the sandbox stays awake for that long, so pick what the work needs; 0 means no limit and a sandbox that never falls asleep on its own.",
-		`{"properties":{"command":{"description":"Shell command to run in the background","type":"string"},"cwd":{"description":"Working directory (default: current directory)","type":"string"},"name":{"description":"Short name shown in process_list, e.g. 'dev server'","type":"string"},"timeout":{"description":"Seconds the process may run; 0 = no limit","type":"integer"}},"required":["command","timeout"],"type":"object"}`},
+		`{"properties":{"command":{"description":"Shell command to run in the background","type":"string"},"cwd":{"description":"Working directory (default: current directory)","type":"string"},"name":{"description":"Short name shown in process_list, e.g. 'dev server'","type":"string"},"timeout":{"description":"Seconds the process may run; 0 = no limit","type":"integer"},"uid":{"description":"Run the process as this user id instead of root (default: 0, root); its groups and HOME come from the container's /etc/passwd","type":"integer"}},"required":["command","timeout"],"type":"object"}`},
 	{"process_list", "List the background processes of this sandbox: id, name, whether they are still running, how long they may still run, and the command behind each.",
 		`{"properties":{},"type":"object"}`},
 	{"process_logs", "Read the output a background process has produced so far (stdout and stderr together, newest lines last).",
@@ -92,19 +95,25 @@ func TestProcessArgv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.Argv) != 7 || c.Argv[0] != "python3" || c.Argv[1] != "-c" || c.Argv[2] != ProcessStartScript {
+	if len(c.Argv) != 8 || c.Argv[0] != "python3" || c.Argv[1] != "-c" || c.Argv[2] != ProcessStartScript {
 		t.Fatalf("argv %q", c.Argv)
 	}
-	if got := c.Argv[3:]; got[0] != "npm run dev" || got[1] != "1800" || got[2] != "dev" || got[3] != "/workspace" {
+	if got := c.Argv[3:]; got[0] != "npm run dev" || got[1] != "1800" || got[2] != "dev" || got[3] != "/workspace" || got[4] != "0" {
 		t.Errorf("arguments %q", got)
 	}
 	if c.StartTimeout != 1800*time.Second || c.Timeout != DefaultTimeout {
 		t.Errorf("start timeout %v, call timeout %v", c.StartTimeout, c.Timeout)
 	}
+	c, _ = Prepare(ToolProcessStart, json.RawMessage(`{"command":"npm run dev","timeout":0,"uid":1000}`), DefaultTimeout)
+	if got := c.Argv[3:]; len(got) != 5 || got[4] != "1000" {
+		t.Errorf("process_start as uid 1000: arguments %q", got)
+	}
 	for args, want := range map[string]string{
-		`{"command":"x","timeout":-1}`:  "timeout must be 0 (no limit) or a number of seconds",
-		`{"command":"  ","timeout":0}`:  "command is required",
-		`{"command":"x","timeout":"1"}`: "json: cannot unmarshal string into Go struct field ProcessStartParams.timeout of type int",
+		`{"command":"x","timeout":-1}`:                 "timeout must be 0 (no limit) or a number of seconds",
+		`{"command":"  ","timeout":0}`:                 "command is required",
+		`{"command":"x","timeout":"1"}`:                "json: cannot unmarshal string into Go struct field ProcessStartParams.timeout of type int",
+		`{"command":"x","timeout":0,"uid":-1}`:         "uid must be a user id from 0 to 4294967294, got -1",
+		`{"command":"x","timeout":0,"uid":4294967295}`: "uid must be a user id from 0 to 4294967294, got 4294967295",
 	} {
 		if _, err := Prepare(ToolProcessStart, json.RawMessage(args), DefaultTimeout); err == nil || err.Error() != want {
 			t.Errorf("%s: %v, want %q", args, err, want)
@@ -128,6 +137,22 @@ func TestProcessArgv(t *testing.T) {
 	c, _ = Prepare(ToolBash, json.RawMessage(`{"command":"ls","timeout":7}`), DefaultTimeout)
 	if strings.Join(c.Argv, "|") != "bash|-c|ls" || c.Timeout != 7*time.Second {
 		t.Errorf("bash argv %q timeout %v", c.Argv, c.Timeout)
+	}
+	// Another user than root: the command as RunAsScript's; root (0) is
+	// no other user.
+	c, _ = Prepare(ToolBash, json.RawMessage(`{"command":"ls","uid":1000}`), DefaultTimeout)
+	if len(c.Argv) != 7 || c.Argv[2] != RunAsScript || strings.Join(append(c.Argv[:2:2], c.Argv[3:]...), "|") != "python3|-c|1000|bash|-c|ls" {
+		t.Errorf("bash as uid 1000: argv %q", c.Argv)
+	}
+	c, _ = Prepare(ToolBash, json.RawMessage(`{"command":"ls","uid":0}`), DefaultTimeout)
+	if strings.Join(c.Argv, "|") != "bash|-c|ls" {
+		t.Errorf("bash as uid 0: argv %q", c.Argv)
+	}
+	for _, uid := range []string{"-1", "4294967295"} {
+		if _, err := Prepare(ToolBash, json.RawMessage(`{"command":"ls","uid":`+uid+`}`), DefaultTimeout); err == nil ||
+			err.Error() != "uid must be a user id from 0 to 4294967294, got "+uid {
+			t.Errorf("bash as uid %s: %v", uid, err)
+		}
 	}
 	c, _ = Prepare(ToolBash, json.RawMessage(`{"command":"ls","timeout":-3}`), DefaultTimeout)
 	if c.Timeout != DefaultTimeout {
@@ -190,6 +215,7 @@ func TestProcessScriptsCompile(t *testing.T) {
 		"ProcessListScript":  ProcessListScript,
 		"ProcessLogsScript":  ProcessLogsScript,
 		"ProcessStopScript":  ProcessStopScript,
+		"RunAsScript":        RunAsScript,
 	} {
 		cmd := exec.Command("python3", "-c", `import sys; compile(sys.stdin.read(), sys.argv[1], "exec")`, name)
 		cmd.Stdin = strings.NewReader(src)
@@ -236,7 +262,7 @@ func TestProcessScriptsRun(t *testing.T) {
 		t.Errorf("parse of the empty list: %v %v", rows, ok)
 	}
 
-	out, code = runScript(t, root, ProcessStartScript, "echo hello; echo oops >&2; sleep 30", "60", "dev server", "")
+	out, code = runScript(t, root, ProcessStartScript, "echo hello; echo oops >&2; sleep 30", "60", "dev server", "", "0")
 	if code != 0 {
 		t.Fatalf("start: %d %q", code, out)
 	}
@@ -256,7 +282,7 @@ func TestProcessScriptsRun(t *testing.T) {
 	if id, ok := ParseHandle(out); !ok || id != handle.ID {
 		t.Errorf("ParseHandle %q %v", id, ok)
 	}
-	quick, _ := runScript(t, root, ProcessStartScript, "sh -c 'exit 7'", "0", "", "")
+	quick, _ := runScript(t, root, ProcessStartScript, "sh -c 'exit 7'", "0", "", "", "0")
 	quickID, _ := ParseHandle(quick)
 
 	waitFor(t, "the log", func() bool {
@@ -335,4 +361,99 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// RunAsScript and process_start's uid become the user root asked for: a
+// user /etc/passwd names with its groups and HOME, an unknown one with
+// group 0 and HOME=/. Only root can change its user: the test runs as root
+// alone (go test -c, then sudo ./baseline.test -test.run RunAs).
+func TestRunAsScript(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root can run a command as another user")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not installed")
+	}
+	nobody, err := exec.Command("python3", "-c", `import pwd; p = pwd.getpwnam("nobody"); print(p.pw_uid, p.pw_gid, p.pw_dir)`).Output()
+	if err != nil {
+		t.Skip("no user nobody")
+	}
+	var uid, gid int
+	var home string
+	if _, err := fmt.Sscan(string(nobody), &uid, &gid, &home); err != nil {
+		t.Fatal(err)
+	}
+	unknown := 54321
+	if exec.Command("python3", "-c", `import pwd,sys; pwd.getpwuid(int(sys.argv[1]))`, strconv.Itoa(unknown)).Run() == nil {
+		t.Skipf("uid %d has a user here", unknown)
+	}
+	show := `echo "$(id -u) $(id -g) $(id -G) $HOME ${USER-unset}"`
+	run := func(args ...string) (string, int) {
+		t.Helper()
+		cmd := exec.Command("python3", append([]string{"-c", RunAsScript}, args...)...)
+		cmd.Dir = "/"
+		cmd.Env = append(os.Environ(), "HOME=/root", "USER=root")
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		err := cmd.Run()
+		code := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return out.String(), code
+	}
+	if out, code := run(strconv.Itoa(uid), "bash", "-c", show); code != 0 ||
+		!strings.HasPrefix(out, fmt.Sprintf("%d %d %d", uid, gid, gid)) || !strings.HasSuffix(out, " "+home+" nobody\n") {
+		t.Errorf("as nobody: %d %q", code, out)
+	}
+	if out, code := run(strconv.Itoa(unknown), "bash", "-c", show); code != 0 || out != fmt.Sprintf("%d 0 0 / unset\n", unknown) {
+		t.Errorf("as an unknown uid: %d %q", code, out)
+	}
+	if out, code := run(strconv.Itoa(uid), "bash", "-c", "exit 7"); code != 7 || out != "" {
+		t.Errorf("an exit code: %d %q", code, out)
+	}
+	if out, code := run(strconv.Itoa(uid), "no-such-command-here"); code != 127 || out != "no-such-command-here: No such file or directory\n" {
+		t.Errorf("a command not found: %d %q", code, out)
+	}
+
+	// process_start as nobody: the command runs as nobody, the records and
+	// the exit code stay root's.
+	root := filepath.Join(t.TempDir(), "processes")
+	out, code := runScript(t, root, ProcessStartScript, show+"; exit 3", "0", "as nobody", "/", strconv.Itoa(uid))
+	id, ok := ParseHandle(out)
+	if code != 0 || !ok {
+		t.Fatalf("start: %d %q", code, out)
+	}
+	waitFor(t, "the exit", func() bool {
+		b, _ := os.ReadFile(filepath.Join(root, id, "exit"))
+		return len(b) > 0
+	})
+	if b, _ := os.ReadFile(filepath.Join(root, id, "log")); !strings.HasPrefix(string(b), fmt.Sprintf("%d %d", uid, gid)) {
+		t.Errorf("log %q", b)
+	}
+	for _, f := range []string{"", "log", "exit", "cmd"} {
+		fi, err := os.Stat(filepath.Join(root, id, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if owner := fi.Sys().(*syscall.Stat_t).Uid; owner != 0 {
+			t.Errorf("%s/%s belongs to uid %d, not root", id, f, owner)
+		}
+	}
+	out, _ = runScript(t, root, ProcessListScript)
+	var list []map[string]any
+	if err := json.Unmarshal([]byte(out), &list); err != nil || len(list) != 1 ||
+		list[0]["uid"] != float64(uid) || list[0]["exit_code"] != float64(3) {
+		t.Errorf("list %q: %v", out, err)
+	}
+
+	// With a timeout, timeout(1) ends the command it runs as nobody.
+	out, _ = runScript(t, root, ProcessStartScript, "sleep 30", "1", "", "/", strconv.Itoa(uid))
+	id, _ = ParseHandle(out)
+	waitFor(t, "the timeout", func() bool {
+		b, _ := os.ReadFile(filepath.Join(root, id, "exit"))
+		return strings.TrimSpace(string(b)) == "124"
+	})
 }

@@ -46,7 +46,8 @@ const keptExited = 3
 // failed start: it exits noCwdExit then. Before it starts a named
 // process, it removes the records of processes of that name that are
 // over (exited, stopped, or lost with a cold restore) but the newest
-// argv[5] (keptExited): nothing else removes a record, and every restart
+// argv[6] (keptExited), after the start script's user id: nothing else
+// removes a record, and every restart
 // of an attached service writes one. A running process keeps its record,
 // and so does one whose start is not fully recorded yet (no started_at).
 const detachedStartScript = `import os,shutil,sys
@@ -72,8 +73,8 @@ def prune(root, name, keep):
         over.append((int(read(d,"started_at")), tid))
     for _,tid in sorted(over)[:-keep]:
         shutil.rmtree(os.path.join(root,tid), ignore_errors=True)
-if sys.argv[3] and len(sys.argv) > 5:
-    prune("` + baseline.ProcessRoot + `", sys.argv[3], int(sys.argv[5]))
+if sys.argv[3] and len(sys.argv) > 6:
+    prune("` + baseline.ProcessRoot + `", sys.argv[3], int(sys.argv[6]))
 ` + baseline.ProcessStartScript
 
 // detachedListScript prints the records of the processes named argv[1]
@@ -232,7 +233,7 @@ func (r *Runner) StartProcessDetached(ctx context.Context, lease model.Lease, p 
 	if _, ok := env["HOME"]; !ok {
 		env["HOME"] = "/root"
 	}
-	argv := []string{"python3", "-c", detachedStartScript, shellCommand(p.Argv), "0", p.Name, p.Cwd, strconv.Itoa(keptExited)}
+	argv := []string{"python3", "-c", detachedStartScript, shellCommand(p.Argv), "0", p.Name, p.Cwd, "0", strconv.Itoa(keptExited)}
 	code, stdout, stderr, err := r.ExecDetached(ctx, lease, argv, env, "/", r.defaultTimeout)
 	if err != nil {
 		return "", err

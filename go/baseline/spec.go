@@ -51,7 +51,7 @@ var specs = []Spec{
 	{
 		Name:        ToolBash,
 		Description: "Execute a bash command and return its output with exit code: for building, testing, git, package managers and running programs. Do not read, search or change files with it — read, rg, fd, edit and write do that, and their answers are made for you. Output is truncated to 2000 lines / 50KB.",
-		InputSchema: json.RawMessage(`{"properties":{"command":{"description":"Shell command to execute","type":"string"},"timeout":{"description":"Timeout in seconds (default 120); give more for a long build or test run","type":"integer"}},"required":["command"],"type":"object"}`),
+		InputSchema: json.RawMessage(`{"properties":{"command":{"description":"Shell command to execute","type":"string"},"timeout":{"description":"Timeout in seconds (default 120); give more for a long build or test run","type":"integer"},"uid":{"description":"Run as this user id instead of root (default: 0, root); its groups and HOME come from the container's /etc/passwd","type":"integer"}},"required":["command"],"type":"object"}`),
 	},
 	{
 		Name:        ToolRead,
@@ -86,7 +86,7 @@ var specs = []Spec{
 	{
 		Name:        ToolProcessStart,
 		Description: "Start a long-running process (a dev server, a watcher, a queue worker) that keeps running after this call returns, and get a handle for it. Use this instead of backgrounding a command inside bash: only a process started here can be listed, read and stopped later. Output goes to a log file, not to this answer. timeout bounds how long the process may run — the sandbox stays awake for that long, so pick what the work needs; 0 means no limit and a sandbox that never falls asleep on its own.",
-		InputSchema: json.RawMessage(`{"properties":{"command":{"description":"Shell command to run in the background","type":"string"},"cwd":{"description":"Working directory (default: current directory)","type":"string"},"name":{"description":"Short name shown in process_list, e.g. 'dev server'","type":"string"},"timeout":{"description":"Seconds the process may run; 0 = no limit","type":"integer"}},"required":["command","timeout"],"type":"object"}`),
+		InputSchema: json.RawMessage(`{"properties":{"command":{"description":"Shell command to run in the background","type":"string"},"cwd":{"description":"Working directory (default: current directory)","type":"string"},"name":{"description":"Short name shown in process_list, e.g. 'dev server'","type":"string"},"timeout":{"description":"Seconds the process may run; 0 = no limit","type":"integer"},"uid":{"description":"Run the process as this user id instead of root (default: 0, root); its groups and HOME come from the container's /etc/passwd","type":"integer"}},"required":["command","timeout"],"type":"object"}`),
 	},
 	{
 		Name:        ToolProcessList,
@@ -139,6 +139,7 @@ func Known(name string) bool {
 type BashParams struct {
 	Command string `json:"command"`
 	Timeout int    `json:"timeout"`
+	UID     int    `json:"uid,omitempty"` // the user the command runs as; 0: root
 }
 
 // ReadParams are read's arguments.
@@ -197,6 +198,7 @@ type ProcessStartParams struct {
 	Timeout int    `json:"timeout"` // seconds the process may run; 0: no limit
 	Name    string `json:"name"`
 	Cwd     string `json:"cwd"`
+	UID     int    `json:"uid,omitempty"` // the user the process runs as; 0: root
 }
 
 // ProcessLogsParams are process_logs' arguments.

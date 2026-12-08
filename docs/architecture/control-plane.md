@@ -2175,6 +2175,24 @@ can call them as one would in a shell there:
 - A sandbox without a working directory passes every path on as it is,
   and the guest takes a relative one from `/`.
 
+A command runs as **root**, as the container does, unless `bash` or
+`process_start` names a `uid` other than 0. Then it runs as that user,
+the way a container runtime runs a container's process as a user it is
+given (`docker exec --user <uid>`): with the primary group,
+supplementary groups and `HOME` that the container's `/etc/passwd` and
+`/etc/group` give the user, and `USER` and `LOGNAME` set to its name. A
+uid those files do not list gets group 0, no other groups and `HOME=/`.
+The container's root becomes the user in a small script
+(`baseline.RunAsScript`, python3 like the process tools), which then
+execs the command. This keeps the guest out of it: a sandbox that still
+runs an older guest gets the same user, and no guest version can ignore
+the uid and run the command as root. `bash -c` is that script's command.
+For `process_start`, only the command runs as the user; the start
+script, the process's records and the wrapper that writes its exit code
+stay root's, and `process_list` shows the process's `uid`. A uid outside
+0 to 4294967294 is refused before anything runs. The file tools always
+work as root: a file `write` creates belongs to root.
+
 The working directory comes with the lease (`model.Lease.Workdir`, read
 in Acquire's transaction), so that a keyed call that another instance
 finishes resolves its paths as the first did. Outputs are capped at 50,000 bytes with the old
