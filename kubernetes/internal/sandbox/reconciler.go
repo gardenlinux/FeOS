@@ -950,6 +950,13 @@ func (r *Reconciler) hibernated(ctx context.Context, s *sandboxv1.Sandbox) (ctrl
 	})
 }
 
+// deleteTimeout bounds a pod's deletion on its node. The sandboxes have
+// one worker (the leader books, ADR 0070): a deletion that hung on its
+// node, behind a disk whose reads never ended, held every sandbox of the
+// cluster until the controller restarted. One that runs out is tried
+// again, as a deletion that failed.
+const deleteTimeout = time.Minute
+
 // deleteOn deletes a pod from a node, if the node is there to ask.
 func (r *Reconciler) deleteOn(ctx context.Context, node, podID string, s *sandboxv1.Sandbox) error {
 	if node == "" || podID == "" {
@@ -959,8 +966,10 @@ func (r *Reconciler) deleteOn(ctx context.Context, node, podID string, s *sandbo
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
+	defer cancel()
 	if _, err := pods(c).DeletePod(ctx, &podv1.DeletePodRequest{PodId: podID}); err != nil && !notFound(err) {
-		return err
+		return fmt.Errorf("delete pod %s on %s: %w", podID, node, err)
 	}
 	if s != nil {
 		deleteGroup(ctx, c, s)

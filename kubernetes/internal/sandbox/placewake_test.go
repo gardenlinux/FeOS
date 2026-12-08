@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -112,5 +113,45 @@ func TestAResumeIsWrittenAfterAConflict(t *testing.T) {
 				t.Fatalf("phase %s, want %s", got.Status.Phase, c.want)
 			}
 		})
+	}
+}
+
+// a node whose every call waits for its caller's deadline, and that
+// remembers whether the call had one.
+type hangingNode struct{ deadline chan time.Duration }
+
+func (n hangingNode) Conn(context.Context, string) (grpc.ClientConnInterface, error) { return n, nil }
+func (hangingNode) Connected(string) bool                                            { return true }
+func (n hangingNode) Invoke(ctx context.Context, _ string, _, _ any, _ ...grpc.CallOption) error {
+	d, ok := ctx.Deadline()
+	if !ok {
+		n.deadline <- -1
+		return errors.New("a call without a deadline would hang for good")
+	}
+	n.deadline <- time.Until(d)
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (hangingNode) NewStream(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
+	return nil, errors.New("no streams")
+}
+
+// A pod's deletion on a node that never answers runs out, and its
+// sandbox's finalizer is tried again, instead of holding the one worker
+// that every sandbox waits for: the reconcile's context has no deadline,
+// the deletion has one of its own.
+func TestADeletionOnAHangingNodeRunsOut(t *testing.T) {
+	n := hangingNode{deadline: make(chan time.Duration, 1)}
+	r := testReconciler(t, nil)
+	r.Conns = n
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.deleteOn(ctx, "node-a", "pod-1", nil) }()
+	if d := <-n.deadline; d < 0 || d > deleteTimeout {
+		t.Errorf("the deletion's deadline is %v away, want one within %v", d, deleteTimeout)
+	}
+	cancel() // instead of waiting the minute
+	if err := <-done; err == nil {
+		t.Fatal("a deletion that ran out succeeded")
 	}
 }
