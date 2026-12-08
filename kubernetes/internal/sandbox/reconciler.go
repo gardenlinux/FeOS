@@ -444,6 +444,33 @@ func (r *Reconciler) setStatus(ctx context.Context, s *sandboxv1.Sandbox, f func
 	return nil
 }
 
+// setStatusAfter writes a transition from one phase to another that the
+// node has made already, as a resume. The node does not wait for the
+// write, so a conflict with another write of the object fails no caller:
+// the status is written again on the object as the API has it now, while
+// it is still in the phase the transition leaves. One already in the phase
+// it leads to is left as it is; one in any other phase keeps the conflict.
+func (r *Reconciler) setStatusAfter(ctx context.Context, s *sandboxv1.Sandbox, from, to sandboxv1.SandboxPhase, f func(st *sandboxv1.SandboxStatus)) error {
+	err := r.setStatus(ctx, s, f)
+	for try := 0; try < 5 && apierrors.IsConflict(err); try++ {
+		var now sandboxv1.Sandbox
+		if gerr := r.API.Get(ctx, client.ObjectKeyFromObject(s), &now); gerr != nil {
+			return gerr
+		}
+		switch now.Status.Phase {
+		case to:
+			*s = now
+			return nil
+		case from:
+			*s = now
+			err = r.setStatus(ctx, s, f)
+		default:
+			return err
+		}
+	}
+	return err
+}
+
 func setCondition(st *sandboxv1.SandboxStatus, typ string, ok bool, reason, msg string) {
 	c := metav1.Condition{Type: typ, Status: metav1.ConditionFalse, Reason: reason, Message: msg}
 	if ok {
@@ -1029,7 +1056,7 @@ func (r *Reconciler) wakeStep(ctx context.Context, key types.NamespacedName) (*s
 		}
 		r.Log.Info("sandbox resumed", "namespace", s.Namespace, "name", s.Name)
 		r.noteAt(&s, corev1.EventTypeNormal, ReasonResuming, "for a call (node "+s.Status.Node+")", start)
-		err = r.setStatus(ctx, &s, func(st *sandboxv1.SandboxStatus) {
+		err = r.setStatusAfter(ctx, &s, sandboxv1.PhasePaused, sandboxv1.PhaseRunning, func(st *sandboxv1.SandboxStatus) {
 			st.Phase = sandboxv1.PhaseRunning
 			st.LastActiveTime = &metav1.Time{Time: time.Now()}
 			setCondition(st, "Ready", true, "Running", "resumed for a call in "+roundDuration(time.Since(start)).String())

@@ -249,14 +249,17 @@ const share = 0.6
 
 // place picks the node with the most memory left that the sandbox fits:
 // the sum of what the sandboxes on it have, against its share (ADR 0070:
-// the leader books, so no lock is needed).
+// the leader books, so no lock is needed). The sandboxes are read from the
+// API, not from the cache: the placement a moment before wrote its
+// sandbox's status, which the cache may not hold yet, and that room would
+// be booked twice.
 func (r *Reconciler) place(ctx context.Context, s *sandboxv1.Sandbox) (string, error) {
 	var nodes sandboxv1.SandboxNodeList
 	if err := r.C.List(ctx, &nodes); err != nil {
 		return "", err
 	}
 	var all sandboxv1.SandboxList
-	if err := r.C.List(ctx, &all); err != nil {
+	if err := r.API.List(ctx, &all); err != nil {
 		return "", err
 	}
 	booked := map[string]int64{}
