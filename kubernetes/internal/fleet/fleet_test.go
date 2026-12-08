@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	fleetv1 "github.com/gardenlinux/feos/go/gen/feos/fleet/v1"
+	"github.com/gardenlinux/feos/go/nodelink"
 	"github.com/gardenlinux/feos/go/pki"
 	sandboxv1 "github.com/gardenlinux/feos/kubernetes/api/v1alpha1"
 )
@@ -118,5 +119,24 @@ func TestSilentCountsFromWhenTheReplicaListens(t *testing.T) {
 	s.reports["node-a"] = Report{At: time.Now()}
 	if s.Silent("node-a", time.Minute) {
 		t.Fatal("a node that just reported is silent")
+	}
+}
+
+func TestTheReportNamesTheSink(t *testing.T) {
+	ctx := nodelink.ContextWithPeer(context.Background(), nodelink.Peer{Node: "node-a"})
+	s, _, _ := newService(t)
+	a, err := s.report(ctx, &fleetv1.Telemetry{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.GetSinkEndpoint() != "" {
+		t.Fatalf("no sink configured, the answer names %q", a.GetSinkEndpoint())
+	}
+	s.cfg.SinkEndpoint = "log-shipper.infra.svc.cluster.local:4317"
+	if a, err = s.report(ctx, &fleetv1.Telemetry{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.GetSinkEndpoint(); got != "log-shipper.infra.svc.cluster.local:4317" {
+		t.Fatalf("the answer names the sink %q", got)
 	}
 }

@@ -356,6 +356,8 @@ records. A replica that does not lead refuses the uplink, and the node moves it 
   <tr><td class="nw">Gateway → controller</td><td>Served ports, by host name</td><td>nobody: whoever has the name reaches the port</td></tr>
   <tr><td class="nw">mesh client → entrance</td><td>Ports that name their clients, by host name, over mutual TLS 1.3</td><td>the client's certificate, verified by the mesh's roots, its SPIFFE ID among the port's clients; the door presents <code>spiffe://&lt;trust domain&gt;/feos/door</code></td></tr>
   <tr><td class="nw">node → a Service of the mesh</td><td>An HTTP credential's requests, at the Service's cluster address</td><td>the sandbox's certificate; the server's ID verified by the mesh's roots</td></tr>
+  <tr><td class="nw">node → sink</td><td>A sandbox's output: OTLP <code>LogsService/Export</code>, <code>SinkService/Positions</code> and <code>EndStreams</code>, at <code>--sink-endpoint</code></td><td>the node's certificate; the sink's, of the installation's CA with the one URI <code>spiffe://&lt;trust domain&gt;/sink/&lt;name&gt;</code></td></tr>
+  <tr><td class="nw">sink → door</td><td><code>POST /v1/service-certificates</code>: the sink's certificate, for a key it made</td><td>a TokenReview of its pod's token for the audience <code>feos-sink</code>, the one service account <code>--sink-service-account</code> names</td></tr>
   <tr><td class="nw">diskd → S3</td><td>Chunks, checkpoint heads, layers</td><td>the service account <code>feos-node</code>: a role the platform hands the pod, or keys the installation adds</td></tr>
 </table></div>
 </section>
@@ -718,6 +720,14 @@ metrics for monitoring.</p>
   <tr><td class="nw">Events of the Sandbox</td><td>Every change of phase with how and how fast (<code>restored in 817ms, with its memory</code>; <code>Hibernated</code> with its checkpoint and sizes), and the beginning of the operation that leads to it (<code>Starting</code>, <code>Restoring</code>, <code>Resuming</code>, <code>Pausing</code>, <code>Hibernating</code>); <code>ToolCall</code> per call, with the command or path but never a file's content or a body; warnings for a step that failed and is tried again.</td><td>Read with <code>kubectl describe</code> or in the admin panel, by whoever may read the namespace's events. Call events are bounded: a burst of 120, then 2 a second per sandbox, and what is dropped is counted in a <code>ToolCallsDropped</code> event.</td></tr>
   <tr><td class="nw">Prometheus metrics</td><td><code>feos_sandbox_calls_total</code>, <code>feos_sandbox_call_seconds</code>, <code>feos_sandbox_wake_seconds</code> by the phase a call found, <code>feos_sandbox_transitions_total</code>, <code>feos_sandboxes</code> by phase, <code>feos_nodes</code> by readiness.</td><td>On the controller manager's metrics port, beside controller-runtime's own.</td></tr>
 </table></div>
+<p class="prose">A sandbox's own output is not a record. With <code>--sink-endpoint</code> the nodes ship it, line by line
+with the guest's time, to a sink the installation runs (ADR 0072), as FeOS's nodes ship a pod's to FeRun's sink: each
+container's log followed from where the sink has it, a batch kept until the sink takes it, at most 1 MiB/s a stream, and
+what a sandbox wrote sent before it pauses, hibernates or is deleted. Its streams are labelled with the sandbox's
+namespace and name. The sink hands the lines to the cluster's logging under those names and answers the node once they
+are there; the guest's log is the buffer while it cannot. It holds a certificate of the installation's CA that the
+door issues to the service account <code>--sink-service-account</code> names, for a key the sink made, and asks again at
+half of its day.</p>
 <p class="prose">A sandbox's status carries three conditions: <code>Ready</code>, whose reason and message say why a
 sandbox waits or failed; <code>CredentialsServed</code>; and <code>MemoryRestored</code>, false when a restore had to
 boot from the disk because the node could not use the checkpoint's memory.</p>

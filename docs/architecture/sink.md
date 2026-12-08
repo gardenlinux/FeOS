@@ -626,3 +626,47 @@ Needs write on the project (else 403 `role_required`). Deletes the streams' rows
   the sink it pages back until `lines` + 1 lines have ended. `ferund` redacts a running project job's
   sink lines again; an ended job's (its secrets are gone) are the node's
   redaction alone.
+
+## On Kubernetes
+
+The Kubernetes control plane (ADR 0070) has no `ferun-sink`: the sink is
+a program the installation runs, which serves the ingest above and hands
+the lines to the cluster's logging (ADR 0072). The node is the same.
+
+- `feos-controller-manager --sink-endpoint=<host>:<port>` names the sink
+  in every `TelemetryResponse` (`sink_endpoint`): a Service's name in the
+  cluster's DNS, which `feosd` resolves (it runs with
+  `dnsPolicy: ClusterFirstWithHostNet`), or an address. Without it
+  nothing is shipped.
+- **Labels**: `CreatePodRequest.log_labels` and `RestorePodRequest.log_labels`
+  are `namespace` and `sandbox` (the Sandbox's namespace and name) and
+  `kind` = `sandbox`; no `log_redact`. The resource of a stream has them
+  as they are, beside the node's `ferun.pod`, `ferun.container`,
+  `ferun.log_id`, `ferun.node` (and `ferun.source` = `egress` for
+  `feos-authn`'s requests). There is no `ferun.project`: FeRun's sink
+  would refuse these streams.
+- **Identity**: `--sink-service-account=<namespace>/<name>` names the one
+  service account whose pods get the sink's certificate at the door,
+  `POST https://feos-door.<installation namespace>.svc/v1/service-certificates`,
+  with `Authorization: Bearer <a projected token of that account for the
+  audience feos-sink>` and `{"csr": "<PEM CERTIFICATE REQUEST>"}` (an
+  Ed25519 or ECDSA P-256 key) →
+  `{"certificate": "<PEM: leaf, issuer>", "bundle": "<PEM roots>", "notAfter": "<RFC 3339>"}`:
+  ServerAuth, the one URI `spiffe://<td>/sink/<name>` (the service
+  account's name, a DNS label), no DNS name, 24 h; the sink asks again at
+  half its life. The cluster reviews the token for the audience
+  `feos-sink` (the review's audiences must hold it) and its user must be
+  `system:serviceaccount:<namespace>:<name>`: 401 for a token the
+  cluster does not take for that audience, 403 for another account's,
+  400 for a bad request, 429 beyond ten certificates at once and one
+  every six minutes, 503 when the review fails. Without the flag the
+  route does not exist (404). The sink trusts the door by `ca.crt` of
+  the ConfigMap `feos-sandboxes-ca` in its namespace, and the nodes'
+  certificates by the answer's `bundle`, as `ferun-sink` does (TLS 1.3,
+  a client certificate with the one URI `spiffe://<td>/node/<name>`).
+- **What the sink owes the node**: an Export answered once its lines
+  are kept, `UNAVAILABLE` (or any code but `RESOURCE_EXHAUSTED`) for one
+  it cannot keep now, which the node sends again; `RESOURCE_EXHAUSTED`
+  only for lines it will never keep, which the node drops and counts.
+  `Positions` from what it kept, across its restarts; `EndStreams`
+  forgets them. A call must answer within the node's 30 s.

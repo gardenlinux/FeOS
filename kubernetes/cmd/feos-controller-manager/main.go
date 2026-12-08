@@ -48,6 +48,7 @@ import (
 	"github.com/gardenlinux/feos/kubernetes/internal/records"
 	"github.com/gardenlinux/feos/kubernetes/internal/replicas"
 	"github.com/gardenlinux/feos/kubernetes/internal/sandbox"
+	"github.com/gardenlinux/feos/kubernetes/internal/sink"
 	"github.com/gardenlinux/feos/kubernetes/internal/sweep"
 )
 
@@ -75,6 +76,8 @@ type options struct {
 	entranceListen                          string
 	entranceDomain                          string
 	identityKeyType                         string
+	sinkEndpoint                            string
+	sinkServiceAccount                      string
 }
 
 func main() {
@@ -103,6 +106,8 @@ func main() {
 	flag.StringVar(&o.entranceListen, "entrance-listen", ":8444", "the entrance's port: mutual TLS for the ports that name their clients (ADR 0071)")
 	flag.StringVar(&o.entranceDomain, "entrance-domain", "", "the domain under which the ports that name their clients are served at the entrance, as <port>--<sandbox>--<namespace>.<domain>; empty: no entrance")
 	flag.StringVar(&o.identityKeyType, "identity-key-type", "ed25519", "the type of the identity key of the sandboxes made from now on: ed25519, or p256 for a mesh whose proxies take no Ed25519 key (ADR 0071); a sandbox keeps the type it was made with")
+	flag.StringVar(&o.sinkEndpoint, "sink-endpoint", "", "the installation's sink, HOST:PORT, to which the nodes ship the sandboxes' output (ADR 0072); empty: none, nothing is shipped")
+	flag.StringVar(&o.sinkServiceAccount, "sink-service-account", "", "the service account, <namespace>/<name>, whose pods the door issues the sink's certificate, spiffe://<trust domain>/sink/<name> (ADR 0072); empty: none")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(log)
@@ -138,6 +143,17 @@ func run(o options, log *slog.Logger) error {
 			return fmt.Errorf("--peer-roots: %w", err)
 		}
 		roots = &peers.Roots{Ref: ref, Log: log.With("component", "peers")}
+	}
+	if o.sinkEndpoint != "" {
+		if err := sink.CheckEndpoint(o.sinkEndpoint); err != nil {
+			return fmt.Errorf("--sink-endpoint: %w", err)
+		}
+	}
+	var sinkNS, sinkName string
+	if o.sinkServiceAccount != "" {
+		if sinkNS, sinkName, err = sink.ParseServiceAccount(o.sinkServiceAccount); err != nil {
+			return fmt.Errorf("--sink-service-account: %w", err)
+		}
 	}
 	if o.portScheme != "https" && o.portScheme != "http" {
 		return fmt.Errorf("--port-scheme: %q, want https or http", o.portScheme)
@@ -238,7 +254,8 @@ func run(o options, log *slog.Logger) error {
 			b, _ := protojson.Marshal(ev)
 			recordLog.Info("record", "node", node, "event", rawJSON(b))
 		},
-		Log: log.With("component", "fleet"),
+		Log:          log.With("component", "fleet"),
+		SinkEndpoint: o.sinkEndpoint,
 	}, mgr.GetClient(), mgr.GetAPIReader(), iss)
 
 	certs, err := pki.NewServerCertSource(iss, []string{"feos-nodes." + domain}, 24*time.Hour, log)
@@ -292,6 +309,13 @@ func run(o options, log *slog.Logger) error {
 	}
 	d := &door.Door{Kube: kube, Sandboxes: sbx, Audience: "sandbox.feos.neonephos.org", Version: version, PortDomain: o.portDomain,
 		Log: log.With("component", "door"), Records: recordLog}
+	if sinkName != "" {
+		certs := sink.NewCerts(kube, iss, sinkNS, sinkName, log.With("component", "sink"))
+		d.Sink = certs
+		log.Info("sink", "endpoint", o.sinkEndpoint, "service_account", o.sinkServiceAccount, "id", certs.ID())
+	} else if o.sinkEndpoint != "" {
+		log.Info("sink", "endpoint", o.sinkEndpoint, "service_account", "")
+	}
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		go func() { _ = doorCerts.Run(ctx) }()
 		srv := &http.Server{

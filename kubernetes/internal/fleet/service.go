@@ -60,6 +60,10 @@ type Config struct {
 	// refuses the uplink's calls as unavailable, and the node moves its
 	// uplink on until it has the leader (ADR 0070). Nil: always.
 	Leading func() bool
+	// SinkEndpoint is the installation's sink, HOST:PORT, which every
+	// report's answer names: the nodes ship their sandboxes' output there
+	// (ADR 0072). Empty: no sink, and the nodes ship nothing.
+	SinkEndpoint string
 }
 
 // Service answers the fleet's calls.
@@ -356,6 +360,7 @@ func (s *Service) report(ctx context.Context, t *fleetv1.Telemetry) (*fleetv1.Te
 	return &fleetv1.TelemetryResponse{
 		IntervalSeconds: uint32(s.cfg.ReportInterval / time.Second),
 		Instances:       s.cfg.Instances(),
+		SinkEndpoint:    s.cfg.SinkEndpoint,
 	}, nil
 }
 

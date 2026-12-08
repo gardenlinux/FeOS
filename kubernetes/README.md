@@ -122,6 +122,13 @@ overlay sets, by kustomize patches:
 - **A mesh** (ADR 0071): `--identity-key-type=p256`, `--peer-roots`
   (`<namespace>/<configmap>/<key>`) and `--entrance-domain`; the entrance
   is the Service `feos-entrance`.
+- **A sink** for the sandboxes' own output (ADR 0072): a program of the
+  installation's that serves the node's sink ingest and hands the lines
+  to the cluster's logging, `--sink-endpoint=<host>:<port>` where the
+  nodes reach it, and `--sink-service-account=<namespace>/<name>`, the
+  service account whose pods get its certificate at the door
+  (`docs/architecture/sink.md`, "On Kubernetes" at the top of the
+  repository).
 
 The other flags, the trust domain, the idle times of sandboxes that state
 none and the sweep among them, have defaults; `--help` lists them.

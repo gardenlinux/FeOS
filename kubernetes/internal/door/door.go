@@ -30,6 +30,7 @@ import (
 	"github.com/gardenlinux/feos/go/baseline"
 	"github.com/gardenlinux/feos/kubernetes/internal/metrics"
 	"github.com/gardenlinux/feos/kubernetes/internal/sandbox"
+	"github.com/gardenlinux/feos/kubernetes/internal/sink"
 )
 
 // Door serves the calls.
@@ -46,6 +47,9 @@ type Door struct {
 	Log         *slog.Logger
 	// Records gets a line per call (ADR 0070).
 	Records *slog.Logger
+	// Sink issues the installation's sink its certificate (ADR 0072);
+	// nil: the door issues none.
+	Sink http.Handler
 
 	auth *auth
 }
@@ -75,6 +79,9 @@ func (d *Door) Handler() http.Handler {
 	mux.HandleFunc("GET "+b+"/ports/{port}", d.port)
 	mux.HandleFunc("POST "+b+"/expose", d.expose)
 	mux.HandleFunc("DELETE "+b+"/expose/{port}", d.unexpose)
+	if d.Sink != nil {
+		mux.Handle("POST "+sink.Path, d.Sink)
+	}
 	return mux
 }
 

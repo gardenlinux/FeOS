@@ -172,7 +172,9 @@ spec:
             # --port-scheme=http where they are served inside the cluster
             # as plain HTTP, and
             # with a mesh --peer-roots, --entrance-domain and, for Istio,
-            # --identity-key-type=p256 (ADR 0071).
+            # --identity-key-type=p256 (ADR 0071), and with a sink for the
+            # sandboxes' output --sink-endpoint and --sink-service-account
+            # (ADR 0072).
           env:
             - name: POD_NAME
               valueFrom: {fieldRef: {fieldPath: metadata.name}}

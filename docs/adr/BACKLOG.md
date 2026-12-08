@@ -337,7 +337,6 @@ names; a line that is given up is deleted. Nothing here is a decision.
 - ADR 0070: a checkpoint on a schedule while a sandbox runs, per template, so that a lost node costs at most the interval.
 - ADR 0070: a snapshot that loads across a kernel update of the host, or a pool updated in place; until then an operating system update is announced to the sandboxes' owners as a restart.
 - ADR 0070: a copy of a sandbox, a new one from another's checkpoint, for agents that branch their work.
-- ADR 0070: a sandbox's own output in the cluster's logging, per template.
 - ADR 0070: a keyed call that outlives its caller (ADR 0023), with a record readable from any replica, which the cluster's API is no place for.
 - ADR 0070: a person who calls under their own name, where the cluster knows people by client certificate or gives them tokens only for its API server.
 - ADR 0070: MCP's own authorization at the door, with the cluster's token issuer as the authorization server.
@@ -369,3 +368,8 @@ names; a line that is given up is deleted. Nothing here is a decision.
 - ADR 0071: a sandbox presents its own certificate at a served port, with TLS ended on its node, once FeOS has inbound bindings.
 - ADR 0071: the installation's roots at a SPIFFE bundle endpoint, for a mesh that fetches its anchors and follows a new root by itself.
 - ADR 0071: FeRun's pods admitted by a mesh by the same exchange of roots.
+
+## ADR 0072
+
+- ADR 0072: a template whose sandboxes' output is not shipped, or goes to a sink of its own, for teams that share a cluster and not its logging.
+- ADR 0072: the sink's lines readable per namespace by whoever may read the namespace's sandboxes, where the cluster's logging has no rules per namespace.
