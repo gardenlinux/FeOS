@@ -32,7 +32,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	authnv1 "k8s.io/api/authentication/v1"
@@ -49,13 +48,14 @@ const (
 
 func main() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: kubectl sandbox exec|mcp <sandbox> [-n namespace] [--as-sa service-account] [-- command]")
+		fmt.Fprintln(os.Stderr, "usage: kubectl sandbox exec|mcp <sandbox> [-n namespace] [--as-sa service-account] [--uid uid] [-- command]")
 		os.Exit(2)
 	}
 	verb, name := os.Args[1], os.Args[2]
 	fs := flag.NewFlagSet("sandbox", flag.ExitOnError)
 	ns := fs.String("n", "", "the sandbox's namespace (default: the context's)")
 	sa := fs.String("as-sa", "agent", "the service account of the namespace to call as")
+	uid := fs.Int("uid", 0, "the user exec runs the command as (0: root)")
 	args := os.Args[3:]
 	var ports string
 	if verb == "port-forward" && len(args) > 0 {
@@ -78,7 +78,7 @@ func main() {
 	base := "https://" + doorName + ":" + strconv.Itoa(c.port) + "/v1/namespaces/" + c.ns + "/sandboxes/" + name
 	switch verb {
 	case "exec":
-		os.Exit(c.exec(base, strings.Join(cmd, " ")))
+		os.Exit(c.exec(base, strings.Join(cmd, " "), *uid))
 	case "mcp":
 		if err := c.mcp(base + "/mcp"); err != nil {
 			fmt.Fprintln(os.Stderr, "kubectl-sandbox:", err)
@@ -143,8 +143,9 @@ func connect(ns, sa string) (*conn, error) {
 	port := l.Addr().(*net.TCPAddr).Port
 	l.Close()
 	pf := exec.Command("kubectl", "-n", doorNamespace, "port-forward", "svc/feos-door", fmt.Sprintf("%d:443", port))
-	// The port-forward ends with the plugin, however the plugin ends.
-	pf.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	// The port-forward ends with the plugin, however the plugin ends
+	// (on Linux; elsewhere when the plugin closes it).
+	endWithParent(pf)
 	if err := pf.Start(); err != nil {
 		return nil, err
 	}
@@ -172,8 +173,12 @@ func (c *conn) close() {
 	}
 }
 
-func (c *conn) exec(base, command string) int {
-	body, _ := json.Marshal(map[string]any{"command": command})
+func (c *conn) exec(base, command string, uid int) int {
+	args := map[string]any{"command": command}
+	if uid != 0 {
+		args["uid"] = uid
+	}
+	body, _ := json.Marshal(args)
 	req, _ := http.NewRequest(http.MethodPost, base+"/exec", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	resp, err := c.http.Do(req)
