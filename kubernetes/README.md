@@ -63,6 +63,9 @@ the admin UI; `make` installs controller-gen and ko into `bin/`.
     make -C kubernetes push-images  # pushed to ghcr.io/gardenlinux/feos, tagged with the
                                     # commit's sha7; from a clean tree only
 
+CI pushes the images of every commit on master that changes `kubernetes/`,
+`go/` or `proto/`, once its tests pass.
+
 From the top, `make kubernetes-lint kubernetes-test`; CI runs
 `.github/workflows/kubernetes.yaml`. The tests need no cluster: they use
 the fake clients of client-go and controller-runtime. Without `make ui`,

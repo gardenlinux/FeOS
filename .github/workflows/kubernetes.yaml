@@ -2,7 +2,8 @@ name: Kubernetes
 
 # kubernetes/, the control plane of sandboxes on Kubernetes (ADR 0070): its
 # Go module, which builds on go/ (replace ../go) and with it on proto/, and
-# the admin UI that feos-admin embeds. No image is pushed here.
+# the admin UI that feos-admin embeds. A commit on master pushes its
+# images, tagged with its sha7.
 on:
   push:
     paths:
@@ -72,3 +73,42 @@ jobs:
         # Into kubernetes/internal/admin/ui/dist, which feos-admin embeds,
         # with the architecture pages (kubernetes/docs/architecture) at /docs/.
         run: npm run build
+
+  images:
+    # The images of a commit on master, ghcr.io/gardenlinux/feos/<name>:<sha7>,
+    # beside the node's (ADR 0070). The repository's token may create the
+    # packages, which a person's token may not.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [go, admin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: kubernetes/go.mod
+          cache-dependency-path: kubernetes/go.sum
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: kubernetes/admin/package-lock.json
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push Images
+        run: make -C kubernetes push-images

@@ -20,7 +20,10 @@ TAG ?= $(shell git rev-parse --short=7 HEAD)
 # $(REGISTRY)/<name>:$(TAG).
 IMAGES := feos-controller-manager feos-admin mesh-demo
 KO_ENV = KO_DOCKER_REPO=$(REGISTRY) VERSION=$(TAG)
-KO_FLAGS = --base-import-paths --tags $(TAG)
+# The source label links a new package to the repository, whose workflow
+# token then may push it.
+KO_FLAGS = --base-import-paths --tags $(TAG) \
+	--image-label org.opencontainers.image.source=https://github.com/gardenlinux/FeOS
 
 # The tools, in bin/, each under its version's name, so that a new version
 # is installed.
