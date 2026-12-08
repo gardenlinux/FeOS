@@ -1209,12 +1209,16 @@ fn identity_binding(
 /// pod's certificate in TLS 1.3 with the key it holds, Ed25519 or P-256,
 /// and dials the address the control plane stated although it is inside
 /// the node's denied prefixes. The same address reached any other way is
-/// refused.
+/// refused. The mesh's keys are Istio's, of either kind: RSA 2048 by
+/// default, or P-256.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_binding_presents_the_pods_identity_to_a_mesh_service() {
-    for key_type in [KeyType::Ed25519, KeyType::P256] {
+    for (mesh_keys, key_type) in MeshKeys::ALL
+        .into_iter()
+        .flat_map(|m| [(m, KeyType::Ed25519), (m, KeyType::P256)])
+    {
         let platform = IdentityPki::new();
-        let mesh = MeshPki::new();
+        let mesh = MeshPki::of(mesh_keys);
         // A proxy that verifies no Ed25519 takes the P-256 pod.
         let no_ed25519 = key_type == KeyType::P256;
         let up = Upstream::start(mesh.server_config(BILLING, &platform.ca_der, no_ed25519)).await;
@@ -1258,9 +1262,17 @@ async fn a_binding_presents_the_pods_identity_to_a_mesh_service() {
             .body(Full::new(Bytes::new()))
             .unwrap();
         let (status, _, body) = read(send1(&mut s, req).await).await;
-        assert_eq!(status, StatusCode::OK, "{key_type:?}: {body:?}");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{key_type:?} under {mesh_keys:?}: {body:?}"
+        );
         let seen = up.last();
-        assert_eq!(seen.client_id.as_deref(), Some(SANDBOX), "{key_type:?}");
+        assert_eq!(
+            seen.client_id.as_deref(),
+            Some(SANDBOX),
+            "{key_type:?} under {mesh_keys:?}"
+        );
         assert_eq!(authority(&seen), format!("{host}:{port}"));
         assert!(header(&seen, "authorization").is_empty());
 
@@ -1299,7 +1311,8 @@ async fn a_mesh_service_of_another_id_or_root_is_refused() {
         "https://billing.payments.svc.cluster.local:{}",
         up.addr.port()
     );
-    let other = MeshPki::new();
+    // Of a key made now: every RSA mesh of the test kit has one CA key.
+    let other = MeshPki::of(MeshKeys::P256);
     let set = PodBindings {
         http: vec![
             identity_binding(

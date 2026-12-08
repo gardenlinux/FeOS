@@ -113,16 +113,113 @@ pub fn uri_name(der: &[u8]) -> Option<String> {
     })
 }
 
+/// The keys of a mesh's CA and workloads, as Istio's: RSA 2048 by
+/// default, signed SHA-256 with RSA; P-256 with
+/// `ECC_SIGNATURE_ALGORITHM=ECDSA` and a CA of the mesh owner's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshKeys {
+    Rsa2048,
+    P256,
+}
+
+impl MeshKeys {
+    pub const ALL: [MeshKeys; 2] = [MeshKeys::Rsa2048, MeshKeys::P256];
+
+    /// The CA's key, or a workload's. ring makes no RSA key, so the two
+    /// RSA keys are fixed: made for these tests, and nothing else's. Every
+    /// RSA mesh has the same CA, so another root is a P-256 mesh's.
+    fn key(self, ca: bool) -> rcgen::KeyPair {
+        match self {
+            MeshKeys::Rsa2048 => rcgen::KeyPair::from_pem_and_sign_algo(
+                if ca {
+                    MESH_RSA_CA_KEY
+                } else {
+                    MESH_RSA_WORKLOAD_KEY
+                },
+                &rcgen::PKCS_RSA_SHA256,
+            )
+            .unwrap(),
+            MeshKeys::P256 => rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
+        }
+    }
+}
+
+const MESH_RSA_CA_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----\n\
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQC4cS+RIJA6UmfI\n\
+F9tPaME1yaejmUAVVy1epT8vb1c3ZP34JxGvCZ9cEy5f59PkxJNw1qkYCT95pK+z\n\
+y40ujslLi51Iq3b5yAJ4vmWJgJmLXmv9kC20bIT3WgwIv9P6XOt2QCeZ5Hans8+t\n\
+B6t9d/4XdssQnfP1E4GA+RzINUxxxS0RKsSlavdW5dDHk0szPg6Kkb0hJ7EhncaB\n\
+JmJDRHSP4pepmOj6HyRkt12W5JR0zqxNLdNH7hBYIcfoV4Je7OmnjqR4e1pRDe6m\n\
+vBwDLH8xB75/f2siWJiX09xo1vXIEkZkHqNXT4jx7Rk+Utdfq8fchiFBwsZkrqSP\n\
+MlCPvdsVAgMBAAECggEAANo9vksQfO3bFBzEyHvt4rCtK+9+JpXEfFVsB+0uPG+6\n\
+JclmcUZB3I7WeMktR0zU9/aiCZ38qLRcaeAVEGPxZb4+NUhc8IAeaiOf0VrNEDdu\n\
+QoSGADln2ZiACZKmE+2V2rImt1/L4EVk6ReUkRalem3JN/6G6A6ARidAnQ30AxWZ\n\
+zNpIdPlfBKNPF7JMb54dUKD9QvP1Q5eCdXcNR0XXQOBhypTo/BTOPH262Fv9XUoI\n\
+Ye4SDoNe1c3ufXBvc41Kdo7skgHJw3LXMM3BRjKa+OZM9XhHGSfH+vVwy0oiVD67\n\
+LSViKEB1FYYQT3cWWfTcWyyupYQ7aDzAFVuS0/wa4QKBgQDjmzFqqYEaYT6BG/76\n\
+uXJHYwZihY2srx03d1rzSO5Hn4cFmzuVSSb9LanmwPyXqd0c05OZIHZ90s9+WnIY\n\
+zeg+FcdWbel1gCXLILWW/l+VIgawm3vwIUK3JyMTcApkPUbcKtam20m3AkPmJxeb\n\
+6B0+Wn1ffzcGMM6dry8oc01HNQKBgQDPc4JZ1k9ssTRSRXuNmzSzKLIcVEkODbO3\n\
+Re4EtjQ1NNasx0Zh2rK5366Y6sBKBq6CnlWSnAORPwWOMDi/tW9shkDkmcvEXFVk\n\
+r9WT6zJTV4YjkJHTPBBX1ePFd6CXs3M8sPSgdrbeswotFIAxpAcf6K75OpWsynRb\n\
+A4PzT/pgYQKBgEvBWshKlKroFPq6C7r9wFicUAK4uvfv7QSKGF6DNrPmF/W4vjMo\n\
+/u4jpbolH62HHw46KZU85dNpOCCxD+rLlfIcI5XTzXGLbojWYTpZfgzQH3PmvHCn\n\
+UWJOh3EvyHWmo5AiPgGZWUatXVYcStJchmc7jSEc4X6Q/iQjq8mF3wHFAoGAV1lw\n\
+unkVqlOXD0k4c/C1KPbqwCjxNdypHnNwfEVoCDs+ZTPnO87FUKSRtMurub/EfTVE\n\
+HN5aVi8uHKfLTVWNHCoPavIjLYQfZKzxBj6TSypgTdtSu5nf28wxAvWTBi1GSXjN\n\
+GD/EUlMa5s5qB/zkDxh/jGuRmFcK1UPOrIWxjCECgYBehGQFSUIOe9GnXG8lBMWf\n\
+k0mo/yaRjxIB5ZzTDS67BjVV0ZP39La0UxxCBX4L9IT9Z5BAZMZmKvTHYAxcDGdx\n\
+WNHFlngqtqM9ksyH1x4mcpNucgBG4mNkWcFcuuyMAkSh6/Q3+TLtsXlfPbcFtoQz\n\
+IB73ekPGHFXHO0dEJ0VRbA==\n\
+-----END PRIVATE KEY-----\n";
+
+const MESH_RSA_WORKLOAD_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----\n\
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQDRkKVz1fea4kgu\n\
+hUsVzRzU9hRIOFDlbZuZTFE6YVT9xkT2CUqrYVNT+uol6V/Mz7c5+yUwChFOPLk+\n\
+L1x9X/WP3/9gFqQ6Uw7vbAKcHpgw+y51G0UiTZzIzrI6eYHIJdVEbmUn9OXufxTS\n\
+/R1JymMdmx4/F0C/VLgk02fyZwSfWaYujdE+yHLYvAMH2ZyNiP51zLqGKbZp5Ddg\n\
+LU5t3zR6HEuq1rsIBZN/BWz/RQ8y5JJWognJA3Dq2WKmKwhkHqF1JZ0myiC5KqkC\n\
+XOqzTNt18MrTYsi3KSYivj/doVguaDST3Fv7ekwjltkvOSeSzbjis0WcaQNYE6NS\n\
+0fuLJEl/AgMBAAECggEAEux65FDoAQZ5+ilzNE7HUbu+7R6Yv378VAV+OEVdxWTI\n\
+CWehZIRvX+ACkNXYHsiLBSNWolXmZig5mhHwyimGJS3XA7hHsDSb3qbkPXDN0W59\n\
+LXn+7jAP/lob4gfi3k38Siel3svQj47ONJdCs80g0iWVv6C76gsebcThWBRRaIon\n\
+84cb0OpfCcccH19w03D5qZm4tQHbBUHegbaOpKObi0z+f2nSUDrqraMHkVvnRs89\n\
+jHBYIIyKMh6SQgB4DJp0B1G0qDS4hBnuuT76ER7FjEQEV/aHUHbLGJSIEujdmGby\n\
+RrxCfjaM0+qvJqPCmxnXo5HG6dSHINqd7L57O1zYgQKBgQD5VVsbJbpVYjjOrpVu\n\
+3Eer/iBK84sc3Ev3dmX+DgZ3u4OPQlz3DlMroBxtJouqu4oW4bIVBODc5LZBVq6a\n\
+xNp0kg/05DyreUROcnVeWeZFn4mPhgHMY6HhpaQ85U9x92nZkwBjanBT+oMUHdl6\n\
+dUlS5TFeB4a8T0Wyf2fylwSCIQKBgQDXKxUmvYNusdsb2AfeUcAbPtwBlGl6W/uU\n\
+dQXZczceNVwCuk5Ci66lciwrhSxCAIuFa4MCIy/ekm66gUmkKstfP8Eh56bGoBX8\n\
+/Nc5+2iL1+SRCkqb/clic0FC7eW7mCCWG3ugNqvhu5HG6fg8b0FRFDMniJ9yJV2c\n\
+EW2rb9aXnwKBgQCSBelbltbwFpxKf3jI+n2HP0fOXaAFgQeEoHTPO4uSJ+G+zxD/\n\
+KAaRsC21xzNZBIi1Ke1P3hGLjO8oiQmtXsjKKJjrxZe6nUTh5KrUXTY9ZFf+FG+N\n\
+MnSmYIo1l97VUh9N64f4sWej5z1JVMn/rB0LTWuCNEo2kv6wsWlBbCyZwQKBgQCG\n\
+oed/MQ+/QLxX5Mmvmzl4EtH4jxOcw1dcogiB8mynkz26WzbCvsINta3boV17AvpK\n\
+BmaX/MpkGv375w/cEAbm126SN2+MUvjPLqnBFwVokzLqaiUbDCZpWrKYHWElC2BA\n\
+bHvjWLId8Y6ahyWTMw4MnHYRo5QZCTZUhDc6ESWWAwKBgQCwNj3UWQbfeomnW72B\n\
+Cwy/a1OhxyjCPk/Xo5BUTMAxRqP+PTdfTONDY/waVSoafIZGDLaRy2iN+0PF5/TH\n\
+txoqwAeLOWBmRIAtPX5Uwv1FGOeGfi1F0S8aB8lcgJ9nzi4hKJzcVRqXhK99yHKu\n\
+7o6EhqFgl/cJy2Fy48Yxfq/xaQ==\n\
+-----END PRIVATE KEY-----\n";
+
 /// A service mesh's CA, as Istio's: its workloads' certificates carry a
 /// SPIFFE ID and no name that is checked.
 pub struct MeshPki {
     issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    keys: MeshKeys,
     pub ca_pem: String,
 }
 
 impl MeshPki {
+    /// A mesh with Istio's default keys, RSA 2048.
     pub fn new() -> MeshPki {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        MeshPki::of(MeshKeys::Rsa2048)
+    }
+
+    pub fn of(keys: MeshKeys) -> MeshPki {
+        let key = keys.key(true);
         let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         p.distinguished_name
             .push(rcgen::DnType::CommonName, "test mesh CA");
@@ -134,6 +231,7 @@ impl MeshPki {
         let ca_pem = p.self_signed(&key).unwrap().pem();
         MeshPki {
             issuer: rcgen::Issuer::new(p, key),
+            keys,
             ca_pem,
         }
     }
@@ -149,7 +247,7 @@ impl MeshPki {
         client_root: &[u8],
         no_ed25519: bool,
     ) -> Arc<rustls::ServerConfig> {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let key = self.keys.key(false);
         let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         p.subject_alt_names = vec![rcgen::SanType::URI(spiffe.try_into().unwrap())];
         p.extended_key_usages = vec![
