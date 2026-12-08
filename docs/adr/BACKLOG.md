@@ -373,3 +373,8 @@ names; a line that is given up is deleted. Nothing here is a decision.
 
 - ADR 0072: a template whose sandboxes' output is not shipped, or goes to a sink of its own, for teams that share a cluster and not its logging.
 - ADR 0072: the sink's lines readable per namespace by whoever may read the namespace's sandboxes, where the cluster's logging has no rules per namespace.
+
+## ADR 0073
+
+- ADR 0073: one boot snapshot for several memory sizes, the memory hot-plugged with virtio-mem once the installed Firecracker offers it.
+- ADR 0073: boot snapshots made ahead for the shapes a node will be asked for, from what its control plane creates most, instead of at the first create of a shape.

@@ -78,6 +78,7 @@ want is in [BACKLOG.md](BACKLOG.md).
 | [0070](0070-sandboxes-on-kubernetes-without-ferun.md) | Sandboxes on Kubernetes without FeRun: a control plane of Kubernetes controllers, in this repository | Accepted |
 | [0071](0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md) | A sandbox has an identity of its namespace, and a service mesh admits it by an exchange of roots | Accepted |
 | [0072](0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md) | A sandbox's output goes to a sink the installation runs, which the door gives its certificate | Accepted |
+| [0073](0073-a-new-pod-restores-a-guest-booted-ahead.md) | A new pod restores a guest booted ahead, instead of booting one | Proposed |
 
 ## Rules
 
