@@ -1,0 +1,91 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: imagebakes.sandbox.feos.neonephos.org
+spec:
+  group: sandbox.feos.neonephos.org
+  names:
+    categories:
+    - feos
+    kind: ImageBake
+    listKind: ImageBakeList
+    plural: imagebakes
+    singular: imagebake
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.image
+      name: Image
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ImageBake is the installation's catalog entry of an image baked once
+          (ADR 0070): a new sandbox of the image starts on a baked layer instead
+          of pulling the image, and the object store's sweep keeps the layers.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: ImageBakeSpec names the image, by registry, repository and
+              digest.
+            properties:
+              image:
+                type: string
+            required:
+            - image
+            type: object
+          status:
+            description: ImageBakeStatus lists the image's baked layers.
+            properties:
+              layers:
+                items:
+                  description: |-
+                    BakedLayer is a disk layer in the object store that holds the image
+                    pulled into a guest's image store, made by a node (ADR 0022).
+                  properties:
+                    guestVersion:
+                      type: string
+                    l0:
+                      type: string
+                    layerID:
+                      type: string
+                    node:
+                      type: string
+                    time:
+                      format: date-time
+                      type: string
+                  required:
+                  - guestVersion
+                  - l0
+                  - layerID
+                  type: object
+                type: array
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

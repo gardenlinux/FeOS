@@ -1,0 +1,44 @@
+// SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package metrics are the control plane's metrics for the cluster's
+// monitoring (ADR 0070), on controller-runtime's registry.
+package metrics
+
+import (
+	"github.com/prometheus/client_golang/prometheus"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+)
+
+var (
+	// Calls counts the door's calls by tool and outcome.
+	Calls = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "feos_sandbox_calls_total", Help: "Calls at the door, by tool and outcome (ok, tool_error, failed).",
+	}, []string{"tool", "outcome"})
+	// CallSeconds is how long the door's calls took, waking included.
+	CallSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "feos_sandbox_call_seconds", Help: "Duration of calls at the door, waking the sandbox included.",
+		Buckets: []float64{.01, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120},
+	}, []string{"tool"})
+	// WakeSeconds is how long a call waited for its sandbox.
+	WakeSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "feos_sandbox_wake_seconds", Help: "Time a call waited for its sandbox, by the phase it found.",
+		Buckets: []float64{.001, .01, .1, .5, 1, 2, 5, 10, 30, 60, 180},
+	}, []string{"from"})
+	// Transitions counts the sandboxes' changes of phase.
+	Transitions = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "feos_sandbox_transitions_total", Help: "Sandboxes' changes of phase, by the phase entered.",
+	}, []string{"phase"})
+	// Nodes is the nodes by readiness.
+	Nodes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "feos_nodes", Help: "FeOS nodes of the sandbox pools, by readiness.",
+	}, []string{"ready"})
+	// Sandboxes is the sandboxes by phase.
+	Sandboxes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "feos_sandboxes", Help: "Sandboxes, by phase.",
+	}, []string{"phase"})
+)
+
+func init() {
+	ctrlmetrics.Registry.MustRegister(Calls, CallSeconds, WakeSeconds, Transitions, Nodes, Sandboxes)
+}

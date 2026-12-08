@@ -1,0 +1,1073 @@
+// SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package sandbox reconciles Sandbox objects against FeOS's nodes: it
+// resolves a sandbox's spec, places it, has its node make the pod, pauses,
+// hibernates and expires it by its idle times, wakes it for a call and
+// deletes it (ADR 0070). Its state is the sandboxes' statuses;
+// the last use is held in memory and written with the transition it
+// leads to (ADR 0070).
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/time/rate"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	authzv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/source"
+
+	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
+	"github.com/gardenlinux/feos/go/pki"
+	"github.com/gardenlinux/feos/go/podid"
+	sandboxv1 "github.com/gardenlinux/feos/kubernetes/api/v1alpha1"
+	"github.com/gardenlinux/feos/kubernetes/internal/fleet"
+	"github.com/gardenlinux/feos/kubernetes/internal/metrics"
+	"github.com/gardenlinux/feos/kubernetes/internal/peers"
+)
+
+// Finalizer holds a sandbox until its pod is gone from its node.
+const Finalizer = "sandbox.feos.neonephos.org/pod"
+
+// PodIDIndex indexes sandboxes by their pod's ID.
+const PodIDIndex = "status.podID"
+
+// Conns reaches the nodes: nodelink's server.
+type Conns interface {
+	Conn(ctx context.Context, node string) (grpc.ClientConnInterface, error)
+	Connected(node string) bool
+}
+
+// Reconciler is the sandboxes' controller.
+type Reconciler struct {
+	C client.Client
+	// API reads without a cache: HTTP credentials and Secrets.
+	API   client.Reader
+	Conns Conns
+	Fleet *fleet.Service
+	// DoorURL is the door's address inside the cluster, for the
+	// sandboxes' endpoints.
+	DoorURL string
+	// ExternalURL is the door's address outside the cluster, if any.
+	ExternalURL string
+	Log         *slog.Logger
+	// Events records a sandbox's transitions and failures as Kubernetes
+	// Events of the sandbox (ADR 0070).
+	Events record.EventRecorder
+	// Records gets a line per certificate issued (ADR 0070).
+	Records *slog.Logger
+	// Issuer is the installation's CA, which issues the sandboxes'
+	// certificates (ADR 0071).
+	Issuer *pki.Issuer
+	// IdentityKeyType is the type of the identity key of the sandboxes
+	// made from now on, sandboxv1.IdentityKeyEd25519 or IdentityKeyP256;
+	// empty: Ed25519. A sandbox keeps the type it was made with (ADR 0071).
+	IdentityKeyType string
+	// PeerRoots are the roots of a mesh's workloads the installation was
+	// given, by which a sandbox's node verifies a Service of the mesh
+	// (ADR 0071); nil: none, and no credential with a service is served.
+	PeerRoots *peers.Roots
+	// Retention is how long an expired sandbox's object stays (ADR 0070).
+	Retention time.Duration
+	// Namespace is the installation's, where the sandboxes' interception
+	// CAs are kept.
+	Namespace string
+	// PortDomain is the domain under which the sandboxes' ports are
+	// served, as <port>--<sandbox>--<namespace>.<domain>; empty: none.
+	PortDomain string
+	// PortScheme is the scheme of those ports' URLs: https behind a
+	// Gateway that terminates TLS (the default, when empty), or http
+	// for an installation that serves them inside the cluster as plain
+	// HTTP. The entrance's ports are https whatever it says (ADR 0071).
+	PortScheme string
+	// EntranceDomain is the domain under which the ports that name their
+	// clients are served at the entrance, inside the cluster (ADR 0071);
+	// empty: there is no entrance, and such ports are not served.
+	EntranceDomain string
+	// DefaultIdle are the installation's idle times for a sandbox that
+	// neither it nor its template states (ADR 0070).
+	DefaultIdle sandboxv1.Idle
+	// ClusterDomain is the cluster's DNS domain, such as cluster.local,
+	// whose names a sandbox with restricted egress resolves too (ADR
+	// 0070); empty: none.
+	ClusterDomain string
+
+	events chan event.GenericEvent
+	locks  keyed
+
+	mu       sync.Mutex
+	activity map[types.NamespacedName]*activity
+}
+
+type activity struct {
+	last     time.Time
+	inflight int
+	// hibernating: a hibernation was asked of the node.
+	hibernating bool
+	// restoreFrom is the node a hibernated sandbox's record was on,
+	// deleted once it runs elsewhere.
+	restoreFrom string
+	// callLimit is the rate of its calls' events (calls.go),
+	// callsDropped the calls past it.
+	callLimit    *rate.Limiter
+	callsDropped int
+	// upHow is how it is coming up (started, resumed, restored), since
+	// upSince; upNote says more, e.g. whether the memory came back.
+	upHow, upNote string
+	upSince       time.Time
+	// hibernateSince is when the hibernation was asked; hibernateMemory
+	// and hibernateDisk what the node said it uploaded.
+	hibernateSince                 time.Time
+	hibernateMemory, hibernateDisk uint64
+}
+
+// SetupWithManager registers the controller and its index.
+func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.events = make(chan event.GenericEvent, 1024)
+	r.activity = map[types.NamespacedName]*activity{}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &sandboxv1.Sandbox{}, PodIDIndex,
+		func(o client.Object) []string {
+			if id := o.(*sandboxv1.Sandbox).Status.PodID; id != "" {
+				return []string{id}
+			}
+			return nil
+		}); err != nil {
+		return err
+	}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &sandboxv1.Sandbox{}, HostIndex, hostsOf); err != nil {
+		return err
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&sandboxv1.Sandbox{}).
+		WatchesRawSource(source.Channel(r.events, &handler.EnqueueRequestForObject{})).
+		Complete(r)
+}
+
+// PodChanged is the fleet's news of a pod's change: its sandbox is
+// reconciled.
+func (r *Reconciler) PodChanged(_ string, podID string) {
+	var list sandboxv1.SandboxList
+	if err := r.C.List(context.Background(), &list, client.MatchingFields{PodIDIndex: podID}); err != nil {
+		return
+	}
+	for i := range list.Items {
+		r.trigger(&list.Items[i])
+	}
+}
+
+func (r *Reconciler) trigger(s *sandboxv1.Sandbox) {
+	select {
+	case r.events <- event.GenericEvent{Object: s}:
+	default:
+	}
+}
+
+func (r *Reconciler) act(key types.NamespacedName) *activity {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.activity == nil {
+		r.activity = map[types.NamespacedName]*activity{}
+	}
+	a, ok := r.activity[key]
+	if !ok {
+		a = &activity{}
+		r.activity[key] = a
+	}
+	return a
+}
+
+// Begin marks a call to a sandbox as running: it keeps the sandbox awake.
+func (r *Reconciler) Begin(key types.NamespacedName) {
+	a := r.act(key)
+	r.mu.Lock()
+	a.inflight++
+	a.last = time.Now()
+	r.mu.Unlock()
+}
+
+// End marks a call as ended: the idle times start again.
+func (r *Reconciler) End(key types.NamespacedName) {
+	a := r.act(key)
+	r.mu.Lock()
+	a.inflight--
+	a.last = time.Now()
+	r.mu.Unlock()
+}
+
+// idle is how long a sandbox has had no call; zero while one runs.
+func (r *Reconciler) idle(s *sandboxv1.Sandbox) time.Duration {
+	a := r.act(client.ObjectKeyFromObject(s))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if a.inflight > 0 {
+		return 0
+	}
+	last := a.last
+	if s.Status.LastActiveTime != nil && s.Status.LastActiveTime.After(last) {
+		last = s.Status.LastActiveTime.Time
+	}
+	if last.IsZero() {
+		last = s.CreationTimestamp.Time
+	}
+	return time.Since(last)
+}
+
+func (r *Reconciler) lastActive(s *sandboxv1.Sandbox) *metav1.Time {
+	a := r.act(client.ObjectKeyFromObject(s))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := a.last
+	if s.Status.LastActiveTime != nil && s.Status.LastActiveTime.After(t) {
+		t = s.Status.LastActiveTime.Time
+	}
+	if t.IsZero() {
+		t = time.Now()
+	}
+	return &metav1.Time{Time: t}
+}
+
+// resync is how often a sandbox is looked at without news.
+const resync = 15 * time.Second
+
+// Reconcile brings a sandbox one step towards what its spec, its idle
+// times and its calls ask.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	unlock := r.locks.lock(req.NamespacedName)
+	defer unlock()
+	var s sandboxv1.Sandbox
+	if err := r.C.Get(ctx, req.NamespacedName, &s); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.mu.Lock()
+			delete(r.activity, req.NamespacedName)
+			r.mu.Unlock()
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if !s.DeletionTimestamp.IsZero() {
+		return r.finalize(ctx, &s)
+	}
+	if !controllerutil.ContainsFinalizer(&s, Finalizer) {
+		controllerutil.AddFinalizer(&s, Finalizer)
+		if err := r.C.Update(ctx, &s); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if s.Status.Resolved == nil {
+		return r.resolve(ctx, &s)
+	}
+	if err := r.changeInPlace(ctx, &s); err != nil {
+		return ctrl.Result{}, err
+	}
+	switch s.Status.Phase {
+	case sandboxv1.PhasePending:
+		return r.bringUp(ctx, &s)
+	case sandboxv1.PhaseRunning:
+		return r.running(ctx, &s)
+	case sandboxv1.PhasePaused:
+		return r.paused(ctx, &s)
+	case sandboxv1.PhaseHibernated:
+		return r.hibernated(ctx, &s)
+	case sandboxv1.PhaseLost:
+		return r.found(ctx, &s)
+	case sandboxv1.PhaseExpired:
+		return r.expired(ctx, &s)
+	}
+	return ctrl.Result{}, nil
+}
+
+// mayUse asks the cluster whether the sandbox's maker may use the
+// HTTP credentials, and says which one it may not; the maker is what the
+// admission policy wrote on the sandbox when it was made.
+func (r *Reconciler) mayUse(ctx context.Context, s *sandboxv1.Sandbox, credentials []string) (string, error) {
+	user := s.Annotations["sandbox.feos.neonephos.org/made-by"]
+	if user == "" {
+		return "the sandbox does not say who made it", nil
+	}
+	var groups []string
+	if g := s.Annotations["sandbox.feos.neonephos.org/made-by-groups"]; g != "" {
+		groups = strings.Split(g, ",")
+	}
+	for _, b := range credentials {
+		sar := &authzv1.SubjectAccessReview{Spec: authzv1.SubjectAccessReviewSpec{
+			User: user, Groups: groups,
+			ResourceAttributes: &authzv1.ResourceAttributes{Namespace: s.Namespace, Verb: "use",
+				Group: "sandbox.feos.neonephos.org", Resource: "httpcredentials", Name: b},
+		}}
+		if err := r.C.Create(ctx, sar); err != nil {
+			return "", err
+		}
+		if !sar.Status.Allowed {
+			return fmt.Sprintf("%s, who made the sandbox, may not use credential %s of its template", user, b), nil
+		}
+	}
+	return "", nil
+}
+
+// idleDefaults fills the idle times a sandbox leaves out with the
+// installation's.
+func (r *Reconciler) idleDefaults(p *sandboxv1.SandboxParameters) {
+	d := r.DefaultIdle
+	if d.PauseAfter == nil && d.HibernateAfter == nil && d.ExpireAfter == nil {
+		return
+	}
+	if p.Idle == nil {
+		p.Idle = &sandboxv1.Idle{}
+	}
+	if p.Idle.PauseAfter == nil {
+		p.Idle.PauseAfter = d.PauseAfter
+	}
+	if p.Idle.HibernateAfter == nil {
+		p.Idle.HibernateAfter = d.HibernateAfter
+	}
+	if p.Idle.ExpireAfter == nil {
+		p.Idle.ExpireAfter = d.ExpireAfter
+	}
+}
+
+// changeInPlace takes what may change of a made sandbox from its spec
+// (ADR 0070): its HTTP credentials, idle times, ports and exposeByCall
+// (ADR 0070), over what it was resolved to. Its image, resources, workdir,
+// environment, command and identity stay as made. A running sandbox's pod
+// gets its credentials with the next pass. Egress stays as made: FeOS takes
+// a pod's names at its making.
+func (r *Reconciler) changeInPlace(ctx context.Context, s *sandboxv1.Sandbox) error {
+	res := s.Status.Resolved.DeepCopy()
+	if s.Spec.Credentials != nil {
+		res.Credentials = s.Spec.Credentials
+	}
+	if s.Spec.Idle != nil {
+		res.Idle = merge(&sandboxv1.SandboxParameters{Idle: s.Spec.Idle}, &sandboxv1.SandboxParameters{Idle: res.Idle}).Idle
+	}
+	if s.Spec.Ports != nil {
+		res.Ports = s.Spec.Ports
+	}
+	if s.Spec.ExposeByCall != "" {
+		res.ExposeByCall = s.Spec.ExposeByCall
+	}
+	r.idleDefaults(res)
+	probe := s.Status.DeepCopy()
+	r.setEndpoints(s, probe, res)
+	// A sandbox made before sandboxes had an identity shows the one it has.
+	id := r.idOf(s)
+	if equality.Semantic.DeepEqual(res, s.Status.Resolved) && equality.Semantic.DeepEqual(probe.Endpoints, s.Status.Endpoints) &&
+		equality.Semantic.DeepEqual(probe.ExposedPorts, s.Status.ExposedPorts) && id == s.Status.Identity {
+		return nil
+	}
+	r.Log.Info("sandbox changed in place", "namespace", s.Namespace, "name", s.Name)
+	return r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+		st.Resolved = res
+		st.Identity = id
+		r.setEndpoints(s, st, res)
+		if res.Idle != nil && res.Idle.ExpireAfter != nil && st.ExpiresAt != nil {
+			st.ExpiresAt = &metav1.Time{Time: r.lastActive(s).Add(res.Idle.ExpireAfter.Duration)}
+		}
+	})
+}
+
+// found takes back a lost sandbox whose node is back with its pod.
+func (r *Reconciler) found(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
+	if s.Status.Node == "" || !r.usable(s.Status.Node) {
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+	c, err := r.conn(ctx, s.Status.Node)
+	if err != nil {
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+	info, err := pods(c).GetPod(ctx, &podv1.GetPodRequest{PodId: s.Status.PodID})
+	if err != nil || info.GetSpec().GetLabels()["sandbox.uid"] != s.Status.Incarnation {
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+	phase := sandboxv1.PhaseRunning
+	switch info.GetState() {
+	case podv1.PodState_POD_STATE_RUNNING:
+	case podv1.PodState_POD_STATE_SUSPENDED:
+		phase = sandboxv1.PhasePaused
+	default:
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+	r.Log.Info("lost sandbox found on its node", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node)
+	return ctrl.Result{RequeueAfter: resync}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+		st.Phase = phase
+		setCondition(st, "Ready", phase == sandboxv1.PhaseRunning, "Found", "its node is back with its pod")
+	})
+}
+
+// setStatus writes the sandbox's status as f changes it, under its
+// resourceVersion; s holds the result.
+func (r *Reconciler) setStatus(ctx context.Context, s *sandboxv1.Sandbox, f func(st *sandboxv1.SandboxStatus)) error {
+	before := s.Status.Phase
+	f(&s.Status)
+	s.Status.ObservedGeneration = s.Generation
+	if err := r.C.Status().Update(ctx, s); err != nil {
+		return err
+	}
+	if after := s.Status.Phase; after != before {
+		metrics.Transitions.WithLabelValues(string(after)).Inc()
+		if before == sandboxv1.PhaseRunning {
+			r.flushDropped(s)
+		}
+		{
+			kind, msg := corev1.EventTypeNormal, string(after)
+			if c := meta.FindStatusCondition(s.Status.Conditions, "Ready"); c != nil && c.Message != "" {
+				msg += ": " + c.Message
+			}
+			if after == sandboxv1.PhaseFailed || after == sandboxv1.PhaseLost {
+				kind = corev1.EventTypeWarning
+			}
+			if s.Status.Node != "" {
+				msg += " (node " + s.Status.Node + ")"
+			}
+			r.note(s, kind, string(after), msg)
+		}
+	}
+	return nil
+}
+
+func setCondition(st *sandboxv1.SandboxStatus, typ string, ok bool, reason, msg string) {
+	c := metav1.Condition{Type: typ, Status: metav1.ConditionFalse, Reason: reason, Message: msg}
+	if ok {
+		c.Status = metav1.ConditionTrue
+	}
+	meta.SetStatusCondition(&st.Conditions, c)
+}
+
+func (r *Reconciler) fail(ctx context.Context, s *sandboxv1.Sandbox, reason, msg string) (ctrl.Result, error) {
+	r.Log.Warn("sandbox failed", "namespace", s.Namespace, "name", s.Name, "reason", reason, "msg", msg)
+	return ctrl.Result{}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+		st.Phase = sandboxv1.PhaseFailed
+		setCondition(st, "Ready", false, reason, msg)
+	})
+}
+
+func (r *Reconciler) waiting(ctx context.Context, s *sandboxv1.Sandbox, reason, msg string, after time.Duration) (ctrl.Result, error) {
+	c := meta.FindStatusCondition(s.Status.Conditions, "Ready")
+	if c == nil || c.Reason != reason || c.Message != msg {
+		// A status that changed meanwhile is written with the next pass.
+		_ = r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+			setCondition(st, "Ready", false, reason, msg)
+		})
+	}
+	return ctrl.Result{RequeueAfter: after}, nil
+}
+
+// lostAfter is how long a node may be silent before its sandboxes are
+// given up on it (ADR 0070).
+const lostAfter = 2 * time.Minute
+
+// lost reports whether a sandbox's node is gone: its object is, or it has
+// not reported for lostAfter.
+func (r *Reconciler) lost(ctx context.Context, node string) bool {
+	if node == "" {
+		return false
+	}
+	var n sandboxv1.SandboxNode
+	if err := r.C.Get(ctx, client.ObjectKey{Name: node}, &n); err != nil {
+		return apierrors.IsNotFound(err)
+	}
+	return r.Fleet.Silent(node, lostAfter)
+}
+
+// giveUp takes a sandbox off a node that is gone: from its last
+// checkpoint onto another node if it has one, which costs what it did
+// since; Lost if it has none.
+func (r *Reconciler) giveUp(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
+	if s.Status.Checkpoint == nil {
+		r.Log.Warn("sandbox lost with its node", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node)
+		return ctrl.Result{}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+			st.Phase = sandboxv1.PhaseLost
+			setCondition(st, "Ready", false, "NodeLost", "node "+st.Node+" is gone, and the sandbox has no checkpoint")
+		})
+	}
+	r.Log.Warn("sandbox restored from its checkpoint: its node is gone", "namespace", s.Namespace, "name", s.Name,
+		"node", s.Status.Node, "checkpoint", s.Status.Checkpoint.Time)
+	return ctrl.Result{Requeue: true}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+		lostNode := st.Node
+		st.Phase = sandboxv1.PhasePending
+		st.Node = ""
+		setCondition(st, "Ready", false, "NodeLost", "node "+lostNode+" is gone: restored from the checkpoint of "+
+			st.Checkpoint.Time.UTC().Format(time.RFC3339)+"; what ran since is gone")
+	})
+}
+
+// conn is the connection to a node, waited for a few seconds.
+func (r *Reconciler) conn(ctx context.Context, node string) (grpc.ClientConnInterface, error) {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return r.Conns.Conn(cctx, node)
+}
+
+func pods(c grpc.ClientConnInterface) podv1.PodServiceClient { return podv1.NewPodServiceClient(c) }
+
+func notFound(err error) bool { return status.Code(err) == codes.NotFound }
+
+// resolve fixes the sandbox's spec at its creation: the template's fields
+// under its own, the image by digest, a pod ID (ADR 0070).
+func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
+	p := s.Spec.SandboxParameters.DeepCopy()
+	if s.Spec.Template != "" {
+		var t sandboxv1.SandboxTemplate
+		if err := r.C.Get(ctx, client.ObjectKey{Namespace: s.Namespace, Name: s.Spec.Template}, &t); err != nil {
+			if apierrors.IsNotFound(err) {
+				return r.waiting(ctx, s, "TemplateNotFound", fmt.Sprintf("no template %q in the namespace", s.Spec.Template), resync)
+			}
+			return ctrl.Result{}, err
+		}
+		if len(p.Credentials) == 0 && len(t.Spec.Credentials) > 0 {
+			// The template's credentials are used by the sandbox's maker, who
+			// must be allowed to, as for those a sandbox names itself.
+			if denied, err := r.mayUse(ctx, s, t.Spec.Credentials); err != nil {
+				return r.waiting(ctx, s, "AccessReviewFailed", err.Error(), resync)
+			} else if denied != "" {
+				return r.fail(ctx, s, "CredentialForbidden", denied)
+			}
+		}
+		p = merge(p, &t.Spec)
+	}
+	defaults(p)
+	r.idleDefaults(p)
+	withIdentity(p, s.Name)
+	if p.Image == "" {
+		return r.fail(ctx, s, "NoImage", "neither the sandbox nor its template names an image")
+	}
+	auth, err := r.registryAuth(ctx, s.Namespace, p)
+	if err != nil {
+		return r.waiting(ctx, s, "PullSecretUnavailable", err.Error(), resync)
+	}
+	digest, err := resolveImage(ctx, p.Image, auth)
+	if err != nil {
+		if errors.Is(err, errImageRefused) {
+			return r.fail(ctx, s, "ImageRefused", err.Error())
+		}
+		return r.waiting(ctx, s, "RegistryUnavailable", err.Error(), resync)
+	}
+	return ctrl.Result{Requeue: true}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+		st.Resolved = p
+		st.Image = digest
+		st.PodID = podid.Mint().String()
+		st.Identity = spiffeID(r.Issuer.TrustDomain(), s.Namespace, p.Identity)
+		st.IdentityKeyType = r.newKeyType()
+		st.Incarnation = string(s.UID)
+		st.Phase = sandboxv1.PhasePending
+		st.LastActiveTime = &metav1.Time{Time: time.Now()}
+		r.setEndpoints(s, st, p)
+		setCondition(st, "Ready", false, "Placing", "the sandbox is placed and comes up")
+	})
+}
+
+func (r *Reconciler) endpoints(s *sandboxv1.Sandbox) *sandboxv1.Endpoints {
+	path := "/v1/namespaces/" + s.Namespace + "/sandboxes/" + s.Name
+	e := &sandboxv1.Endpoints{Cluster: r.DoorURL + path}
+	if r.ExternalURL != "" {
+		e.External = r.ExternalURL + path
+	}
+	return e
+}
+
+// bringUp places a pending sandbox and has its node make, or restore,
+// its pod.
+func (r *Reconciler) bringUp(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
+	key := client.ObjectKeyFromObject(s)
+	if s.Status.Node == "" {
+		node, err := r.place(ctx, s)
+		if err != nil {
+			return r.waiting(ctx, s, "NoCapacity", err.Error(), resync)
+		}
+		if err := r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { st.Node = node }); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.Log.Info("sandbox placed", "namespace", s.Namespace, "name", s.Name, "node", node, "pod", s.Status.PodID)
+	}
+	c, err := r.conn(ctx, s.Status.Node)
+	if err != nil {
+		if r.lost(ctx, s.Status.Node) {
+			r.Log.Warn("sandbox placed again: its node is gone", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node)
+			return ctrl.Result{Requeue: true}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { st.Node = "" })
+		}
+		return r.waiting(ctx, s, "NodeUnavailable", fmt.Sprintf("node %s: %v", s.Status.Node, err), 5*time.Second)
+	}
+	if err := putGroup(ctx, c, s); err != nil {
+		return r.waiting(ctx, s, "NetworkFailed", "put the sandbox's security group: "+err.Error(), 5*time.Second)
+	}
+	info, err := pods(c).GetPod(ctx, &podv1.GetPodRequest{PodId: s.Status.PodID})
+	switch {
+	case notFound(err) && s.Status.Checkpoint != nil:
+		begin := time.Now()
+		resp, err := pods(c).RestorePod(ctx, &podv1.RestorePodRequest{
+			PodId: s.Status.PodID, HeadKey: s.Status.Checkpoint.HeadKey, LogLabels: logLabels(s),
+			SecurityGroups: securityGroups(s),
+		})
+		if err != nil {
+			r.warn(s, ReasonRestoreFailed, err)
+			return r.waiting(ctx, s, "RestoreFailed", err.Error(), 5*time.Second)
+		}
+		r.noteAt(s, corev1.EventTypeNormal, ReasonRestoring, restoringMessage(s), begin)
+		r.comingUp(key, "restored")
+		a := r.act(key)
+		r.mu.Lock()
+		if resp.GetMemoryRestored() {
+			a.upNote = "with its memory"
+		} else {
+			a.upNote = "cold boot: " + resp.GetReason()
+		}
+		r.mu.Unlock()
+		if !resp.GetMemoryRestored() {
+			if err := r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+				setCondition(st, "MemoryRestored", false, "ColdBoot", resp.GetReason())
+			}); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		r.Log.Info("sandbox restoring", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node,
+			"memory", resp.GetMemoryRestored(), "reason", resp.GetReason())
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	case notFound(err):
+		b, version, berr := r.credentials(ctx, s)
+		if berr != nil {
+			return r.waiting(ctx, s, "CredentialsUnavailable", berr.Error(), resync)
+		}
+		auth, err := r.registryAuth(ctx, s.Namespace, s.Status.Resolved)
+		if err != nil {
+			return r.waiting(ctx, s, "PullSecretUnavailable", err.Error(), resync)
+		}
+		token, err := pullToken(ctx, s.Status.Image, auth)
+		if err != nil {
+			return r.waiting(ctx, s, "RegistryUnavailable", err.Error(), resync)
+		}
+		req := createRequest(s, clearPart(b, version), r.ClusterDomain, r.idOf(s))
+		req.PullToken = token
+		req.ImageLayers = r.imageLayers(ctx, s.Status.Image)
+		begin := time.Now()
+		if _, err := pods(c).CreatePod(ctx, req); err != nil {
+			if status.Code(err) == codes.InvalidArgument || status.Code(err) == codes.AlreadyExists {
+				return r.fail(ctx, s, "Refused", err.Error())
+			}
+			r.warn(s, ReasonCreateFailed, err)
+			return r.waiting(ctx, s, "CreateFailed", err.Error(), 5*time.Second)
+		}
+		r.noteAt(s, corev1.EventTypeNormal, ReasonStarting, fmt.Sprintf("its pod of %s (node %s)", s.Status.Image, s.Status.Node), begin)
+		r.comingUp(key, "started")
+		r.Log.Info("sandbox creating", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node, "pod", s.Status.PodID)
+		if version != s.Status.CredentialsVersion {
+			_ = r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { st.CredentialsVersion = version })
+		}
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	case err != nil:
+		return r.waiting(ctx, s, "NodeUnavailable", err.Error(), 5*time.Second)
+	}
+	r.recordBake(ctx, s.Status.Node, info)
+	switch info.GetState() {
+	case podv1.PodState_POD_STATE_RUNNING:
+		a := r.act(key)
+		r.mu.Lock()
+		from := a.restoreFrom
+		a.restoreFrom = ""
+		r.mu.Unlock()
+		if from != "" && from != s.Status.Node {
+			r.deleteOn(ctx, from, s.Status.PodID, s)
+		}
+		r.Log.Info("sandbox running", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node)
+		how := r.cameUp(key)
+		return ctrl.Result{RequeueAfter: resync}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+			st.Phase = sandboxv1.PhaseRunning
+			st.LastActiveTime = r.lastActive(s)
+			st.ExpiresAt = nil
+			setCondition(st, "Ready", true, "Running", how)
+		})
+	case podv1.PodState_POD_STATE_SUSPENDED:
+		begin := time.Now()
+		if _, err := pods(c).ResumePod(ctx, &podv1.ResumePodRequest{PodId: s.Status.PodID}); err != nil {
+			r.warn(s, ReasonResumeFailed, err)
+			return r.waiting(ctx, s, "ResumeFailed", err.Error(), 5*time.Second)
+		}
+		r.noteAt(s, corev1.EventTypeNormal, ReasonResuming, "node "+s.Status.Node, begin)
+		r.comingUp(key, "resumed")
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	case podv1.PodState_POD_STATE_HIBERNATED:
+		if s.Status.Checkpoint == nil {
+			return r.fail(ctx, s, "NoCheckpoint", "the pod is hibernated and the sandbox knows no checkpoint")
+		}
+		begin := time.Now()
+		if _, err := pods(c).RestorePod(ctx, &podv1.RestorePodRequest{
+			PodId: s.Status.PodID, HeadKey: s.Status.Checkpoint.HeadKey, LogLabels: logLabels(s),
+			SecurityGroups: securityGroups(s),
+		}); err != nil {
+			r.warn(s, ReasonRestoreFailed, err)
+			return r.waiting(ctx, s, "RestoreFailed", err.Error(), 5*time.Second)
+		}
+		r.noteAt(s, corev1.EventTypeNormal, ReasonRestoring, restoringMessage(s), begin)
+		r.comingUp(key, "restored")
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	case podv1.PodState_POD_STATE_FAILED, podv1.PodState_POD_STATE_STOPPED:
+		return r.fail(ctx, s, "PodFailed", info.GetReason())
+	}
+	return r.waiting(ctx, s, "Starting", info.GetReason(), time.Second)
+}
+
+func (r *Reconciler) running(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
+	c, err := r.conn(ctx, s.Status.Node)
+	if err != nil {
+		if r.lost(ctx, s.Status.Node) {
+			return r.giveUp(ctx, s)
+		}
+		return r.waiting(ctx, s, "NodeUnavailable", err.Error(), resync)
+	}
+	info, err := pods(c).GetPod(ctx, &podv1.GetPodRequest{PodId: s.Status.PodID})
+	if notFound(err) {
+		return ctrl.Result{}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+			st.Phase = sandboxv1.PhaseLost
+			setCondition(st, "Ready", false, "PodGone", "the node has no pod of the sandbox")
+		})
+	}
+	if err != nil {
+		return ctrl.Result{RequeueAfter: resync}, nil
+	}
+	r.recordBake(ctx, s.Status.Node, info)
+	switch info.GetState() {
+	case podv1.PodState_POD_STATE_FAILED, podv1.PodState_POD_STATE_STOPPED:
+		return r.fail(ctx, s, "PodFailed", info.GetReason())
+	case podv1.PodState_POD_STATE_SUSPENDED:
+		return ctrl.Result{RequeueAfter: resync}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+			st.Phase = sandboxv1.PhasePaused
+			st.LastActiveTime = r.lastActive(s)
+		})
+	}
+	if err := r.pushCredentials(ctx, pods(c), s); err != nil {
+		_ = r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+			setCondition(st, "CredentialsServed", false, "CredentialsUnavailable", err.Error())
+		})
+	} else if len(s.Status.Resolved.Credentials) > 0 {
+		if c := meta.FindStatusCondition(s.Status.Conditions, "CredentialsServed"); c == nil || c.Status != metav1.ConditionTrue {
+			_ = r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { setCondition(st, "CredentialsServed", true, "Served", "") })
+		}
+	}
+	if c := meta.FindStatusCondition(s.Status.Conditions, "Ready"); c == nil || c.Status != metav1.ConditionTrue {
+		if err := r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { setCondition(st, "Ready", true, "Running", "") }); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	idle := s.Status.Resolved.Idle
+	drain := r.draining(ctx, s.Status.Node)
+	// It pauses after pauseAfter, and on the way to the object store after
+	// hibernateAfter even when that comes first.
+	if drain || (idle != nil && idle.PauseAfter != nil && r.idle(s) >= idle.PauseAfter.Duration) ||
+		(idle != nil && idle.HibernateAfter != nil && r.idle(s) >= idle.HibernateAfter.Duration) {
+		begin, idleFor := time.Now(), r.idle(s)
+		if _, err := pods(c).SuspendPod(ctx, &podv1.SuspendPodRequest{PodId: s.Status.PodID}); err != nil {
+			if drain {
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+			}
+			r.Log.Warn("pause a sandbox", "namespace", s.Namespace, "name", s.Name, "err", err)
+			r.warn(s, ReasonPauseFailed, err)
+			return ctrl.Result{RequeueAfter: resync}, nil
+		}
+		r.Log.Info("sandbox paused", "namespace", s.Namespace, "name", s.Name, "idle", r.idle(s).Round(time.Second).String(), "drain", drain)
+		why := "idle for " + roundDuration(idleFor).String()
+		if drain {
+			why = "its node drains"
+		}
+		r.noteAt(s, corev1.EventTypeNormal, ReasonPausing, why+" (node "+s.Status.Node+")", begin)
+		after := resync
+		if drain {
+			after = time.Second
+		}
+		return ctrl.Result{RequeueAfter: after}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+			st.Phase = sandboxv1.PhasePaused
+			st.LastActiveTime = r.lastActive(s)
+			setCondition(st, "Ready", false, "Paused", "idle; the next call resumes it")
+		})
+	}
+	return ctrl.Result{RequeueAfter: nextLook(r.idle(s), idle)}, nil
+}
+
+// nextLook is when to look at a running sandbox again: after resync, or
+// when its pauseAfter or hibernateAfter is up if that comes first, so that
+// an idle time shorter than resync is kept to the second.
+func nextLook(idleFor time.Duration, idle *sandboxv1.Idle) time.Duration {
+	after := resync
+	if idle == nil {
+		return after
+	}
+	for _, d := range []*metav1.Duration{idle.PauseAfter, idle.HibernateAfter} {
+		if d == nil {
+			continue
+		}
+		if left := d.Duration - idleFor + 100*time.Millisecond; left < after {
+			after = max(left, 100*time.Millisecond)
+		}
+	}
+	return after
+}
+
+func (r *Reconciler) paused(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
+	if r.lost(ctx, s.Status.Node) {
+		return r.giveUp(ctx, s)
+	}
+	key := client.ObjectKeyFromObject(s)
+	idle := s.Status.Resolved.Idle
+	a := r.act(key)
+	r.mu.Lock()
+	hibernating := a.hibernating
+	r.mu.Unlock()
+	drain := r.draining(ctx, s.Status.Node)
+	if !hibernating && !drain && (idle == nil || idle.HibernateAfter == nil || r.idle(s) < idle.HibernateAfter.Duration) {
+		return ctrl.Result{RequeueAfter: resync}, nil
+	}
+	c, err := r.conn(ctx, s.Status.Node)
+	if err != nil {
+		if r.lost(ctx, s.Status.Node) {
+			return r.giveUp(ctx, s)
+		}
+		return r.waiting(ctx, s, "NodeUnavailable", err.Error(), resync)
+	}
+	info, err := pods(c).GetPod(ctx, &podv1.GetPodRequest{PodId: s.Status.PodID})
+	if err != nil {
+		return ctrl.Result{RequeueAfter: resync}, nil
+	}
+	switch info.GetState() {
+	case podv1.PodState_POD_STATE_HIBERNATED:
+		ck := info.GetCheckpoint()
+		if ck.GetHeadKey() == "" {
+			return r.fail(ctx, s, "NoCheckpoint", "the node hibernated the pod without a checkpoint")
+		}
+		store := ""
+		if rep, ok := r.Fleet.Fresh(s.Status.Node); ok {
+			store = rep.Telemetry.GetObjectStoreId()
+		}
+		r.mu.Lock()
+		a.hibernating = false
+		since, memBytes, diskBytes := a.hibernateSince, a.hibernateMemory, a.hibernateDisk
+		a.hibernateSince, a.hibernateMemory, a.hibernateDisk = time.Time{}, 0, 0
+		r.mu.Unlock()
+		r.Log.Info("sandbox hibernated", "namespace", s.Namespace, "name", s.Name, "head", ck.GetHeadKey(), "memory", ck.GetMemory())
+		msg := hibernatedMessage(ck.GetHeadKey(), ck.GetMemory(), store, memBytes, diskBytes, since)
+		return ctrl.Result{RequeueAfter: resync}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+			now := metav1.Now()
+			st.Phase = sandboxv1.PhaseHibernated
+			st.Checkpoint = &sandboxv1.Checkpoint{HeadKey: ck.GetHeadKey(), Epoch: ck.GetEpoch(), Memory: ck.GetMemory(), ObjectStore: store, Time: &now}
+			if idle != nil && idle.ExpireAfter != nil {
+				st.ExpiresAt = &metav1.Time{Time: r.lastActive(s).Add(idle.ExpireAfter.Duration)}
+			}
+			setCondition(st, "Ready", false, "Hibernated", msg)
+		})
+	case podv1.PodState_POD_STATE_SUSPENDED:
+		if hibernating {
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+		start := time.Now()
+		resp, err := pods(c).HibernatePod(ctx, &podv1.HibernatePodRequest{PodId: s.Status.PodID, NoAbandon: drain,
+			RequestId: string(s.UID) + "-" + fmt.Sprint(time.Now().Unix())})
+		if err != nil {
+			r.Log.Warn("hibernate a sandbox", "namespace", s.Namespace, "name", s.Name, "err", err)
+			r.warn(s, ReasonHibernateFailed, err)
+			return ctrl.Result{RequeueAfter: resync}, nil
+		}
+		r.mu.Lock()
+		a.hibernating = true
+		a.hibernateSince, a.hibernateMemory, a.hibernateDisk = start, resp.GetMemoryBytes(), resp.GetDiskBytes()
+		r.mu.Unlock()
+		r.noteAt(s, corev1.EventTypeNormal, ReasonHibernating, hibernatingMessage(resp.GetMemoryBytes(), resp.GetDiskBytes(), drain), start)
+		r.Log.Info("sandbox hibernating", "namespace", s.Namespace, "name", s.Name, "drain", drain)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	case podv1.PodState_POD_STATE_RUNNING:
+		return ctrl.Result{RequeueAfter: resync}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { st.Phase = sandboxv1.PhaseRunning })
+	}
+	return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+}
+
+// expired deletes an expired sandbox's object after the retention.
+func (r *Reconciler) expired(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
+	if r.Retention <= 0 {
+		return ctrl.Result{}, nil
+	}
+	since := s.CreationTimestamp.Time
+	if c := meta.FindStatusCondition(s.Status.Conditions, "Ready"); c != nil {
+		since = c.LastTransitionTime.Time
+	}
+	if left := r.Retention - time.Since(since); left > 0 {
+		return ctrl.Result{RequeueAfter: left}, nil
+	}
+	r.Log.Info("expired sandbox deleted after its retention", "namespace", s.Namespace, "name", s.Name)
+	return ctrl.Result{}, client.IgnoreNotFound(r.C.Delete(ctx, s))
+}
+
+func (r *Reconciler) hibernated(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
+	if s.Status.ExpiresAt == nil || time.Now().Before(s.Status.ExpiresAt.Time) {
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+	_ = r.deleteOn(ctx, s.Status.Node, s.Status.PodID, s)
+	r.Log.Info("sandbox expired", "namespace", s.Namespace, "name", s.Name)
+	return ctrl.Result{}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+		st.Phase = sandboxv1.PhaseExpired
+		setCondition(st, "Ready", false, "Expired", "idle for longer than its expiry")
+	})
+}
+
+// deleteOn deletes a pod from a node, if the node is there to ask.
+func (r *Reconciler) deleteOn(ctx context.Context, node, podID string, s *sandboxv1.Sandbox) error {
+	if node == "" || podID == "" {
+		return nil
+	}
+	c, err := r.conn(ctx, node)
+	if err != nil {
+		return err
+	}
+	if _, err := pods(c).DeletePod(ctx, &podv1.DeletePodRequest{PodId: podID}); err != nil && !notFound(err) {
+		return err
+	}
+	if s != nil {
+		deleteGroup(ctx, c, s)
+	}
+	return nil
+}
+
+func (r *Reconciler) finalize(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(s, Finalizer) {
+		return ctrl.Result{}, nil
+	}
+	if err := r.deleteOn(ctx, s.Status.Node, s.Status.PodID, s); err != nil {
+		// A node that is gone takes its pods with it; one that is there
+		// and does not answer is asked again.
+		var n sandboxv1.SandboxNode
+		if gerr := r.C.Get(ctx, client.ObjectKey{Name: s.Status.Node}, &n); gerr == nil && n.Status.Ready {
+			r.Log.Warn("delete a sandbox's pod", "namespace", s.Namespace, "name", s.Name, "err", err)
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+	}
+	r.deleteInterceptCA(ctx, s)
+	r.Log.Info("sandbox deleted", "namespace", s.Namespace, "name", s.Name)
+	controllerutil.RemoveFinalizer(s, Finalizer)
+	return ctrl.Result{}, r.C.Update(ctx, s)
+}
+
+// ErrGone is a sandbox that cannot be woken: expired, failed or lost.
+var ErrGone = errors.New("the sandbox cannot be called")
+
+// Wake brings a sandbox to running for a call and returns it then: a
+// paused one is resumed here, a hibernated one restored by its
+// reconciler, a pending one waited for (ADR 0070).
+func (r *Reconciler) Wake(ctx context.Context, key types.NamespacedName) (*sandboxv1.Sandbox, error) {
+	start := time.Now()
+	for {
+		s, done, err := r.wakeStep(ctx, key)
+		// A sandbox made a moment ago may not be in the cache yet: the API
+		// is asked before the call is refused.
+		if apierrors.IsNotFound(err) && time.Since(start) < 5*time.Second {
+			var o sandboxv1.Sandbox
+			if gerr := r.API.Get(ctx, key, &o); gerr == nil {
+				err = nil
+			}
+		}
+		if done || err != nil {
+			return s, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("the sandbox did not come up in time: %w", ctx.Err())
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+func (r *Reconciler) wakeStep(ctx context.Context, key types.NamespacedName) (*sandboxv1.Sandbox, bool, error) {
+	unlock := r.locks.lock(key)
+	defer unlock()
+	var s sandboxv1.Sandbox
+	if err := r.C.Get(ctx, key, &s); err != nil {
+		return nil, false, err
+	}
+	switch s.Status.Phase {
+	case sandboxv1.PhaseRunning:
+		return &s, true, nil
+	case sandboxv1.PhaseExpired, sandboxv1.PhaseFailed, sandboxv1.PhaseLost:
+		msg := string(s.Status.Phase)
+		if c := meta.FindStatusCondition(s.Status.Conditions, "Ready"); c != nil && c.Message != "" {
+			msg += ": " + c.Message
+		}
+		return &s, true, fmt.Errorf("%w: %s", ErrGone, msg)
+	case sandboxv1.PhasePaused:
+		a := r.act(key)
+		r.mu.Lock()
+		hibernating := a.hibernating
+		r.mu.Unlock()
+		if hibernating || r.draining(ctx, s.Status.Node) {
+			// It leaves its node: the call waits for its restore elsewhere.
+			r.trigger(&s)
+			return &s, false, nil
+		}
+		c, err := r.conn(ctx, s.Status.Node)
+		if err != nil {
+			return &s, false, nil
+		}
+		if err := putGroup(ctx, c, &s); err != nil {
+			return &s, false, nil
+		}
+		start := time.Now()
+		if _, err := pods(c).ResumePod(ctx, &podv1.ResumePodRequest{PodId: s.Status.PodID}); err != nil && status.Code(err) != codes.FailedPrecondition {
+			r.warn(&s, ReasonResumeFailed, err)
+			return &s, true, fmt.Errorf("resume: %w", err)
+		}
+		r.Log.Info("sandbox resumed", "namespace", s.Namespace, "name", s.Name)
+		r.noteAt(&s, corev1.EventTypeNormal, ReasonResuming, "for a call (node "+s.Status.Node+")", start)
+		err = r.setStatus(ctx, &s, func(st *sandboxv1.SandboxStatus) {
+			st.Phase = sandboxv1.PhaseRunning
+			st.LastActiveTime = &metav1.Time{Time: time.Now()}
+			setCondition(st, "Ready", true, "Running", "resumed for a call in "+roundDuration(time.Since(start)).String())
+		})
+		return &s, err == nil, err
+	case sandboxv1.PhaseHibernated:
+		a := r.act(key)
+		r.mu.Lock()
+		a.restoreFrom = s.Status.Node
+		if a.upHow == "" {
+			a.upHow, a.upSince = "restored", time.Now()
+		}
+		r.mu.Unlock()
+		node := s.Status.Node
+		if err := r.setStatus(ctx, &s, func(st *sandboxv1.SandboxStatus) {
+			st.Phase = sandboxv1.PhasePending
+			// The same node if it can, which keeps the record; another one
+			// otherwise (place).
+			if !r.usable(node) {
+				st.Node = ""
+			}
+			setCondition(st, "Ready", false, "Restoring", "restored from the object store for a call")
+		}); err != nil {
+			return &s, false, nil
+		}
+		r.trigger(&s)
+		return &s, false, nil
+	default:
+		r.trigger(&s)
+		return &s, false, nil
+	}
+}
+
+// Target returns the node's connection and the pod of a running sandbox.
+func (r *Reconciler) Target(ctx context.Context, s *sandboxv1.Sandbox) (grpc.ClientConnInterface, error) {
+	return r.conn(ctx, s.Status.Node)
+}
+
+func logLabels(s *sandboxv1.Sandbox) map[string]string {
+	return map[string]string{"namespace": s.Namespace, "sandbox": s.Name, "kind": "sandbox"}
+}

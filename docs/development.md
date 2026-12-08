@@ -8,8 +8,9 @@ FeOS images, and [/docs/adr](/docs/adr) for the decisions behind it.
 ## Repository layout
 
 FeOS is a monorepo. Rust crates live under `crates/` in one Cargo workspace;
-the control plane is Go, in `go/`, and its management UI JavaScript, in
-`web/`.
+FeRun, the control plane, is Go, in `go/`, and its management UI JavaScript,
+in `web/`. A second control plane, of Kubernetes controllers, is a Go
+module of its own in `kubernetes/` (ADR 0070).
 
 ```
 crates/
@@ -72,6 +73,12 @@ go/                     the Go module github.com/gardenlinux/feos/go: ferund,
 web/                    ferund's management UI (React, Vite), built into
                         go/internal/ui/dist
 fechat/                 FeChat, FeRun's reference client, at chat.fecode.dev
+kubernetes/             the Kubernetes control plane (ADR 0070), the Go module
+                        github.com/gardenlinux/feos/kubernetes, built against
+                        go/ of the same commit: its programs (cmd/), API types
+                        (api/v1alpha1/), packages (internal/), admin UI
+                        (admin/), CRDs and deployment base (deploy/); see
+                        kubernetes/README.md
 deploy/                 example deployments of FeOS, FeRun and FeChat on
                         k3s and on Gardener
 hack/                   kernel, initramfs, UKI, guest image and VM tooling
@@ -154,6 +161,15 @@ Each binary is named after where it runs ([ADR 0003](adr/0003-programs.md)):
   ([ADR 0020](adr/0020-feos-on-kubernetes.md),
   [architecture/kubernetes.md](architecture/kubernetes.md)). Static,
   `CGO_ENABLED=0`.
+- **`feos-controller-manager`** (`kubernetes/cmd/feos-controller-manager`):
+  the Kubernetes control plane, in replicas with a leader by a Lease: the
+  controllers of sandboxes over the cluster's objects, the door with FeOS's
+  tools as REST and MCP, and the port nodes join and connect to
+  ([ADR 0070](adr/0070-sandboxes-on-kubernetes-without-ferun.md),
+  [ADR 0071](adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md)).
+  Beside it in `kubernetes/cmd/`: `feos-admin`, the admin UI's backend,
+  `kubectl-sandbox`, a kubectl plugin, and `mesh-demo` and `mesh-probe`
+  for tests with a service mesh. Static, `CGO_ENABLED=0`.
 
 `feosd` and `feos-guest` run the container runtime in a process of their
 own, `--task-service`, and start it again when it exits. See
@@ -325,6 +341,50 @@ Go code follows the rules of the Rust code where they apply, and these:
   with `-race`.
 - **gofmt and `go vet`** are clean, and every Go file starts with the
   SPDX header.
+
+## The Kubernetes control plane
+
+You need the Go of `kubernetes/go.mod`'s `toolchain` line, and Node.js and
+npm for the admin UI; `make` installs controller-gen and ko into
+`kubernetes/bin/`.
+
+    make kubernetes-lint kubernetes-test  # from the top: lint and test kubernetes/
+    make -C kubernetes build        # go build of every package
+    make -C kubernetes lint         # gofmt check, go vet
+    make -C kubernetes test         # go test -race ./...
+    make -C kubernetes ui           # the admin UI into internal/admin/ui/dist
+                                    # (npm ci, build)
+    make -C kubernetes ui-test      # the admin UI's tests (vitest)
+    make -C kubernetes crds         # CRDs and deepcopy from api/v1alpha1,
+                                    # with controller-gen
+    make -C kubernetes images       # the UI, then the images with ko, not pushed
+    make -C kubernetes push-images  # pushed to ghcr.io/gardenlinux/feos,
+                                    # tagged with the commit's sha7; from a
+                                    # clean tree only
+
+CI runs `.github/workflows/kubernetes.yaml`. The module replaces
+`github.com/gardenlinux/feos/go` by `../go`, so a change of the node's
+protocol, of `go/gen` or of a published package (ADR 0069) is checked
+against both control planes: `make go-lint go-test kubernetes-lint
+kubernetes-test`. How to install it on a cluster is in
+[kubernetes/README.md](/kubernetes/README.md).
+
+Its Go code follows FeRun's rules where they apply, and these:
+
+- **Its own fixed dependencies:** the standard library, the Kubernetes
+  client libraries (`k8s.io/api`, `apimachinery`, `client-go`),
+  controller-runtime, the Prometheus client, go-containerregistry, the MCP
+  Go SDK, gRPC, protobuf, `golang.org/x/time` and logr; for the admin UI
+  React, Vite and Vitest. None of them enters `go/`'s module. `go mod
+  tidy` and `go get` are not run in passing.
+- **FeRun's published packages only:** `go/nodelink`, `go/pki`,
+  `go/podid`, `go/baseline` and `go/gen`; the compiler refuses
+  `go/internal`.
+- **Logging** is `log/slog`, passed in; controller-runtime gets it through
+  `logr.FromSlogHandler` in `main`. The records of ADR 0070 are JSON lines
+  on standard output.
+- **Tests** use the standard `testing` package with the fake clients of
+  client-go and controller-runtime; they need no cluster.
 
 ## Rules
 

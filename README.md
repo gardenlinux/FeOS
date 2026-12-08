@@ -16,7 +16,13 @@ back in under a second, on the same node or another one. On top of it,
   services, jobs and addons in environments, with deployments, routes and
   scale to zero, without operating a cluster.
 
-FeOS is written in Rust, statically linked against musl; FeRun in Go.
+A second control plane, in [`kubernetes/`](kubernetes/), offers the agent
+sandboxes on a Kubernetes cluster without FeRun: Kubernetes controllers
+that run FeOS's pods as objects of the cluster's API
+([ADR 0070](docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md)).
+
+FeOS is written in Rust, statically linked against musl; both control
+planes in Go.
 
 > **Status:** FeOS 0.6.1 is in development and changes quickly. The node
 > layer and the agent sandboxes run; CaaS is partly built. What is built and
@@ -59,8 +65,9 @@ FeOS is written in Rust, statically linked against musl; FeRun in Go.
 | `feos-host-init` | [`crates/feos-host-init`](crates/feos-host-init) | PID 1 of a node whose operating system is FeOS |
 | `feosctl` | [`crates/feosctl`](crates/feosctl) | the command-line client of a node |
 | `ferund` | [`go/`](go/) | FeRun, the control plane: REST, MCP, the nodes' connections, placement, environments and deployments |
-| `feos-k8s` | [`go/`](go/) | joins and drains FeOS nodes that run on Kubernetes |
+| `feos-k8s` | [`go/`](go/) | joins and drains FeOS nodes that run on Kubernetes, for FeRun |
 | management UI | [`web/`](web/) | FeRun's UI (React), served by `ferund` |
+| `feos-controller-manager` | [`kubernetes/`](kubernetes/) | the Kubernetes control plane: sandboxes as objects of a cluster, the door with REST and MCP, the nodes' port; beside it `feos-admin`, its admin UI, and `kubectl-sandbox` |
 | FeChat | [`fechat/`](fechat/) | a reference chat client of FeRun: an LLM with tools in a sandbox per conversation |
 | APIs | [`proto/`](proto/) | the gRPC APIs, `feos.<api>.v1`: the contract between node and control plane |
 | deployment | [`deploy/`](deploy/) | manifests for running FeOS and FeRun on k3s or a Gardener shoot |
@@ -73,8 +80,10 @@ virtualization.
 - **Build and test** the node layer: the pinned Rust toolchain
   (`rust-toolchain.toml`) and `protoc`, then
   `make fmt-check clippy test-unit`. FeRun needs Go and, for its tests,
-  Docker: `make go-lint go-test`. [docs/development.md](docs/development.md)
-  has the layout, all commands and the rules for code.
+  Docker: `make go-lint go-test`; the Kubernetes control plane
+  `make kubernetes-lint kubernetes-test`.
+  [docs/development.md](docs/development.md) has the layout, all commands
+  and the rules for code.
 - **Install a node** on Debian 13 or Garden Linux from the apt repository
   at https://apt.fecode.dev: see
   [docs/architecture/node.md](docs/architecture/node.md#packages).
@@ -82,6 +91,8 @@ virtualization.
   [docs/guides/test-environment.md](docs/guides/test-environment.md) and
   [docs/guides/boot-uki.md](docs/guides/boot-uki.md).
 - **Run the whole platform** on Kubernetes: [deploy/](deploy/).
+- **Run sandboxes on a Kubernetes cluster** without FeRun:
+  [kubernetes/README.md](kubernetes/README.md).
 
 ## Documentation
 

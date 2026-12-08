@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# The images of make images and make push-images: static programs on
+# distroless, as nonroot. ko refuses to build without VERSION, the
+# programs' version, which make sets to the commit's sha7, the images' tag;
+# feos-admin embeds the admin UI, which make ui builds first.
+defaultBaseImage: gcr.io/distroless/static-debian12:nonroot
+defaultPlatforms: [linux/amd64]
+builds:
+  - id: feos-controller-manager
+    main: ./cmd/feos-controller-manager
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-X=main.version={{.Env.VERSION}}"]
+  - id: feos-admin
+    main: ./cmd/feos-admin
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-X=main.version={{.Env.VERSION}}"]
+  - id: mesh-demo
+    main: ./cmd/mesh-demo
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-X=main.version={{.Env.VERSION}}"]

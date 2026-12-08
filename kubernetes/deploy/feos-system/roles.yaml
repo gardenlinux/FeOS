@@ -1,0 +1,130 @@
+# The roles of ADR 0070 for the cluster's owner to
+# bind: who makes sandboxes, and who works in them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sandbox-editor
+rules:
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxes, sandboxtemplates]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sandbox-user
+rules:
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxes]
+    verbs: [get, list, watch]
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxes/exec, sandboxes/portforward, sandboxes/expose]
+    verbs: [create]
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxes/files]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sandbox-reader
+rules:
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxes]
+    verbs: [get, list, watch]
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxes/files]
+    verbs: [get]
+---
+# Who makes HTTP credentials: whoever holds the Secrets of a namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sandbox-credential-admin
+rules:
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [httpcredentials]
+    verbs: [get, list, watch, create, update, patch, delete, use]
+---
+# Who may name an HTTP credential in a sandbox: checked when the sandbox is made
+# (admission.yaml), apart from who may make sandboxes (ADR 0070).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sandbox-credential-user
+rules:
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [httpcredentials]
+    verbs: [get, list, use]
+---
+# The control plane's right to read the Secrets of a namespace, which the
+# namespace's owner gives it with a RoleBinding there, and only there
+# (ADR 0070):
+#
+#   kubectl -n <namespace> create rolebinding feos-sandboxes-secrets \
+#     --clusterrole=feos-sandboxes-secret-reader \
+#     --serviceaccount=feos-system:feos-controller-manager
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: feos-sandboxes-secret-reader
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get]
+---
+# A person who runs the sandboxes of every namespace, with the admin panel
+# or kubectl: the sandboxes' kinds and calls into them, and what the panel
+# reads beside them; nothing of the cluster's workloads, no Secrets.
+# Tokens for the door only of service accounts named agent, the panel's
+# default caller: minting other service accounts' tokens would be every
+# right they have. Secrets for HTTP credentials are granted per
+# namespace (sandbox-secrets).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sandbox-operator
+rules:
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxes, sandboxtemplates, httpcredentials]
+    verbs: [get, list, watch, create, update, patch, delete, deletecollection]
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [httpcredentials]
+    verbs: [use]
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxes/status, httpcredentials/status]
+    verbs: [get]
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxes/exec, sandboxes/portforward, sandboxes/expose]
+    verbs: [create]
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxes/files]
+    verbs: [get, update]
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxnodes, imagebakes]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [namespaces, serviceaccounts]
+    verbs: [get, list, watch]
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [feos-sandboxes-ca]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    resourceNames: [agent]
+    verbs: [create]
+---
+# A namespace's Secrets, for its HTTP credentials and pull secrets; bound
+# per namespace, never cluster-wide.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sandbox-secrets
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch, create, update, patch, delete]

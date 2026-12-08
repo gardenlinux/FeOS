@@ -1,0 +1,147 @@
+# FeOS on the sandbox pool's workers (ADR 0020): diskd and feosd in a
+# pod per worker. feosd dials the control plane (ADR 0070) and joins as
+# its pod: with the pod's projected service account token for the
+# audience feos-join, which the control plane has the cluster review,
+# checking the control plane against the installation's root (ADR 0070).
+# The image is FeOS's own feos-node, unchanged, of the commit whose Go
+# packages the control plane imports (go.mod); feosd joins with a reviewed
+# token since ADR 0068. diskd reaches the cluster's bucket as
+# feos-node: by a workload identity the platform hands the pod, or by
+# keys an installation adds. Secrets that are not in git:
+# ghcr-pull.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: feos-node
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: feos-node
+data:
+  # What sandboxes never reach (ADR 0070): the private ranges, which
+  # hold the cluster's nodes, pods and services.
+  DENY_PREFIXES: "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10"
+  # The cluster's DNS, as the kubelet names it in this pod's resolv.conf
+  # (dnsPolicy ClusterFirstWithHostNet): a sandbox resolves the cluster's
+  # names, whose addresses stay denied (ADR 0070); others go on to the
+  # cluster DNS's own upstream.
+  DNS_UPSTREAMS: "resolv.conf"
+  # diskd's flags: an installation sizes the chunk cache to its workers'
+  # local disks (--budget-bytes; 8 GiB by default).
+  DISKD_ARGS: ""
+  CONTROL_PLANE: "feos-nodes.feos-system.svc.cluster.local:7443"
+  CONTROL_PLANE_NAME: "feos-nodes.feos-system.svc"
+  TRUST_DOMAIN: "sandboxes.feos.internal"
+  JOIN_TOKEN_FILE: "/join/token"
+  JOIN_ROOT_FILE: "/join/root.pem"
+  # The cluster's bucket (ADR 0070), with AWS_REGION and, for another
+  # S3-compatible store, AWS_ENDPOINT_URL. Empty: no tiering.
+  S3_BUCKET: ""
+  DISKD_S3_PREFIX: "feos/"
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: feos-node
+spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: feos-node
+  template:
+    metadata:
+      labels:
+        app: feos-node
+    spec:
+      nodeSelector:
+        sandbox.feos.neonephos.org/pool: default
+      serviceAccountName: feos-node
+      tolerations:
+        - operator: Exists
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      shareProcessNamespace: true
+      priorityClassName: system-node-critical
+      terminationGracePeriodSeconds: 300
+      imagePullSecrets:
+        - name: ghcr-pull
+      initContainers:
+        - name: prepare
+          image: ghcr.io/gardenlinux/feos/feos-node
+          args: [prepare]
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - { name: feos, mountPath: /var/lib/feos }
+            - { name: modules, mountPath: /lib/modules, readOnly: true }
+        - name: diskd
+          image: ghcr.io/gardenlinux/feos/feos-node
+          restartPolicy: Always
+          args: [diskd]
+          envFrom:
+            - configMapRef:
+                name: feos-node
+          securityContext:
+            privileged: true
+          startupProbe:
+            exec:
+              command: [test, -S, /var/lib/feos/disk/diskd.sock]
+            periodSeconds: 1
+            failureThreshold: 120
+          resources:
+            requests: { cpu: 250m, memory: 2Gi }
+          volumeMounts:
+            - { name: feos, mountPath: /var/lib/feos }
+            - { name: dist, mountPath: /usr/lib/feos, readOnly: true }
+            - { name: dev, mountPath: /dev }
+      containers:
+        - name: feosd
+          image: ghcr.io/gardenlinux/feos/feos-node
+          # FeOS's run script, with the join of ADR 0070.
+          args: [feosd]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          envFrom:
+            - configMapRef:
+                name: feos-node
+          securityContext:
+            privileged: true
+          resources:
+            # The microVMs live in this container: 20 GiB of the
+            # worker's 32. No limit, which would kill them.
+            requests: { cpu: "4", memory: 20Gi }
+          volumeMounts:
+            - { name: feos, mountPath: /var/lib/feos }
+            - { name: dist, mountPath: /usr/lib/feos }
+            - { name: dev, mountPath: /dev }
+            - { name: run, mountPath: /run/feos }
+            - { name: join, mountPath: /join, readOnly: true }
+      volumes:
+        - name: feos
+          hostPath: { path: /var/lib/feos, type: DirectoryOrCreate }
+        - name: dist
+          hostPath: { path: /var/lib/feos/dist, type: DirectoryOrCreate }
+        - name: dev
+          hostPath: { path: /dev, type: Directory }
+        - name: modules
+          hostPath: { path: /lib/modules, type: Directory }
+        - name: run
+          emptyDir: {}
+        - name: join
+          projected:
+            defaultMode: 0400
+            sources:
+              - serviceAccountToken:
+                  audience: feos-join
+                  expirationSeconds: 3600
+                  path: token
+              - configMap:
+                  name: feos-sandboxes-ca
+                  items: [{key: ca.crt, path: root.pem}]

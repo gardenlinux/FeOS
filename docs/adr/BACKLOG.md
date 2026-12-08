@@ -332,7 +332,7 @@ names; a line that is given up is deleted. Nothing here is a decision.
 ## ADR 0070
 
 - ADR 0070: FeChat for the Kubernetes control plane as a backend of `fechat/`: a chat's sandbox an object of a namespace, its calls through the control plane's door, in place of a fork of the client.
-- ADR 0070: a Gardener extension, in a repository of its own: one entry in a shoot names the pool and the object store, and its controller installs the control plane and `feos-node` and gives FeOS the shoot's networks as denied prefixes, so that no person copies a range.
+- ADR 0070: an installer that takes the cluster's pod, service and node ranges from the cluster's own description and gives them to FeOS as denied prefixes, so that no person copies a range.
 - ADR 0070: a warm pool: sandboxes of a template booted ahead of use, a claim that takes one, and the template's image baked when the template is written.
 - ADR 0070: a checkpoint on a schedule while a sandbox runs, per template, so that a lost node costs at most the interval.
 - ADR 0070: a snapshot that loads across a kernel update of the host, or a pool updated in place; until then an operating system update is announced to the sandboxes' owners as a restart.
@@ -350,6 +350,17 @@ names; a line that is given up is deleted. Nothing here is a decision.
 - ADR 0070: a quota in memory and vCPUs per namespace, beside the count of objects, and usage per namespace as metrics to charge by.
 - ADR 0070: checkpoints encrypted by a key per namespace, where the bucket's own encryption is not enough for teams that share a cluster.
 - ADR 0070: which machine types of which infrastructures give a worker KVM, and at what loss against bare metal.
+- ADR 0070: the door on every replica, so that calls go on through a leader's failover.
+- ADR 0070: a guard pod under a PodDisruptionBudget that holds a cordoned node's removal until its sandboxes are hibernated, with the running ones restored elsewhere at once.
+- ADR 0070: the leader hibernates the longest idle paused sandboxes before their time, to make room for a create or a restore.
+- ADR 0070: egress changed in place on a running sandbox.
+- ADR 0070: more than one pool in an installation, chosen by a field of the spec.
+- ADR 0070: the installation's bounds on a sandbox's disk and idle times, and on which blocks a namespace may name.
+- ADR 0070: OAuth 2.0 client credentials, client certificates and a rate limit in `HTTPCredential`, which the node's binding has (ADR 0028).
+- ADR 0070: an environment variable from a Secret, marked in the status as in the sandbox, apart from what is offloaded.
+- ADR 0070: records as lines of each node's own `feosd`, naming the sandbox in every line.
+- ADR 0070: a node's room booked against what `feos-node` requests, vCPUs too, and as a metric.
+- ADR 0070: FeOS's test node run against this control plane in its tests, as against FeRun.
 
 ## ADR 0071
 

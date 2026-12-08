@@ -1,0 +1,627 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: sandboxes.sandbox.feos.neonephos.org
+spec:
+  group: sandbox.feos.neonephos.org
+  names:
+    categories:
+    - feos
+    kind: Sandbox
+    listKind: SandboxList
+    plural: sandboxes
+    shortNames:
+    - sbx
+    singular: sandbox
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.node
+      name: Node
+      priority: 1
+      type: string
+    - jsonPath: .status.identity
+      name: Identity
+      priority: 1
+      type: string
+    - jsonPath: .status.resolved.image
+      name: Image
+      type: string
+    - jsonPath: .status.lastActiveTime
+      name: Last use
+      type: date
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Sandbox is one microVM of FeOS with one container, and its state.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              SandboxSpec is what a sandbox is made of and how long it may idle. A
+              field it states wins over its template's (ADR 0070).
+            properties:
+              command:
+                description: |-
+                  Command replaces the image's own; left out, the container sleeps and
+                  is used by calls.
+                items:
+                  type: string
+                type: array
+              credentials:
+                description: Credentials name HTTPCredentials of the namespace (ADR
+                  0070).
+                items:
+                  type: string
+                type: array
+              egress:
+                description: |-
+                  Egress says what the sandbox reaches (ADR 0070). Left out: the
+                  internet.
+                properties:
+                  blocks:
+                    description: Blocks are address ranges, each with exceptions.
+                    items:
+                      description: Block is an address range with exceptions.
+                      properties:
+                        cidr:
+                          type: string
+                        except:
+                          items:
+                            type: string
+                          type: array
+                      required:
+                      - cidr
+                      type: object
+                    type: array
+                  domains:
+                    description: Domains are exact names and names under a "*." suffix.
+                    items:
+                      type: string
+                    type: array
+                  none:
+                    description: 'None: the sandbox reaches nothing.'
+                    type: boolean
+                type: object
+              env:
+                description: Env is the container's environment.
+                items:
+                  description: EnvVar is one variable of the container's environment.
+                  properties:
+                    name:
+                      type: string
+                    value:
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+              exposeByCall:
+                description: |-
+                  ExposeByCall says whether a caller at the door may serve the
+                  sandbox's ports (expose_port); Denied serves the ports of the spec
+                  and no others (ADR 0070). Left out: Allowed. It changes in place.
+                enum:
+                - Allowed
+                - Denied
+                type: string
+              identity:
+                description: |-
+                  Identity names the sandbox in its certificate's SPIFFE ID,
+                  spiffe://<trust domain>/ns/<namespace>/sandbox/<identity>, a DNS
+                  label: sandboxes that state the same identity are one caller to
+                  whoever verifies them (ADR 0071). Left out, it is the sandbox's
+                  name. It is fixed when the sandbox is made.
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
+              idle:
+                description: |-
+                  Idle says after how long without a call the sandbox pauses,
+                  hibernates and expires (ADR 0070).
+                properties:
+                  expireAfter:
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
+                    type: string
+                  hibernateAfter:
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
+                    type: string
+                  pauseAfter:
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
+                    type: string
+                type: object
+              image:
+                description: |-
+                  Image is the container image, by tag or digest. A tag is resolved to
+                  its digest when the sandbox is made (ADR 0070).
+                type: string
+              imagePullSecrets:
+                description: |-
+                  ImagePullSecrets name Secrets of the namespace that admit to the
+                  image's registry.
+                items:
+                  description: |-
+                    LocalObjectReference contains enough information to let you locate the
+                    referenced object inside the same namespace.
+                  properties:
+                    name:
+                      default: ""
+                      description: |-
+                        Name of the referent.
+                        This field is effectively required, but due to backwards compatibility is
+                        allowed to be empty. Instances of this type with an empty value here are
+                        almost certainly wrong.
+                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      type: string
+                  type: object
+                  x-kubernetes-map-type: atomic
+                type: array
+              ports:
+                description: |-
+                  Ports are HTTP ports in the sandbox served on the internet at
+                  https://<port>--<sandbox>--<namespace>.<the installation's domain>,
+                  or to the clients they name at the entrance inside the cluster (ADR
+                  0071); they change in place.
+                items:
+                  description: PortSpec is an HTTP port of the sandbox to serve.
+                  properties:
+                    clients:
+                      description: |-
+                        Clients are the SPIFFE IDs admitted to the port, each an exact ID or
+                        one that ends in "*", which admits every ID it begins (ADR 0071).
+                        Stated, the port is served at the entrance inside the cluster to them
+                        alone, and not on the internet; left out, on the internet.
+                      items:
+                        maxLength: 2048
+                        pattern: ^spiffe://[^*]+\*?$
+                        type: string
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-type: set
+                    port:
+                      format: int32
+                      maximum: 65535
+                      minimum: 1
+                      type: integer
+                  required:
+                  - port
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - port
+                x-kubernetes-list-type: map
+              resources:
+                description: Resources are what the microVM has.
+                properties:
+                  cpu:
+                    format: int32
+                    type: integer
+                  disk:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  memory:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                type: object
+              template:
+                description: |-
+                  Template names a SandboxTemplate of the sandbox's namespace, whose
+                  fields fill those the sandbox leaves out, as the template is when
+                  the sandbox is made.
+                type: string
+              workdir:
+                description: Workdir is where commands run and relative paths start.
+                type: string
+            type: object
+          status:
+            description: SandboxStatus is what the control plane knows of a sandbox.
+            properties:
+              checkpoint:
+                description: Checkpoint is the sandbox's last checkpoint in the object
+                  store.
+                properties:
+                  epoch:
+                    format: int64
+                    type: integer
+                  headKey:
+                    type: string
+                  memory:
+                    description: 'Memory: the checkpoint holds the processes, not
+                      only the disk.'
+                    type: boolean
+                  objectStore:
+                    description: ObjectStore is the ID of the object store the checkpoint
+                      is in.
+                    type: string
+                  time:
+                    format: date-time
+                    type: string
+                required:
+                - headKey
+                type: object
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              credentialsVersion:
+                description: |-
+                  CredentialsVersion is the version of the HTTP credentials the
+                  sandbox's pod was last given (ADR 0070).
+                type: string
+              endpoints:
+                description: Endpoints are the sandbox's addresses at the door (ADR
+                  0070).
+                properties:
+                  cluster:
+                    type: string
+                  external:
+                    type: string
+                  ports:
+                    description: Ports are the sandbox's served HTTP ports.
+                    items:
+                      description: PortEndpoint is where a port of the sandbox is
+                        served.
+                      properties:
+                        from:
+                          description: 'From says what exposed it: the spec, or a
+                            call.'
+                          enum:
+                          - spec
+                          - call
+                          type: string
+                        host:
+                          description: Host is the DNS name.
+                          type: string
+                        port:
+                          format: int32
+                          type: integer
+                        scope:
+                          description: |-
+                            Scope says who reaches it: whoever has its name on the internet, or
+                            the clients the spec names, inside the cluster at the entrance (ADR
+                            0071). Left out: internet.
+                          enum:
+                          - internet
+                          - cluster
+                          type: string
+                        url:
+                          type: string
+                      required:
+                      - from
+                      - host
+                      - port
+                      - url
+                      type: object
+                    type: array
+                type: object
+              expiresAt:
+                description: ExpiresAt is when a sandbox that is not running expires.
+                format: date-time
+                type: string
+              exposedPorts:
+                description: |-
+                  ExposedPorts are the ports a call exposed (expose_port), beside
+                  those of the spec.
+                items:
+                  format: int32
+                  type: integer
+                type: array
+              identity:
+                description: Identity is the SPIFFE ID of the sandbox's certificate
+                  (ADR 0071).
+                type: string
+              identityKeyType:
+                description: |-
+                  IdentityKeyType is the type of the sandbox's identity key, the
+                  installation's setting when the sandbox was made, and kept: its pod
+                  is made with it (ADR 0071). Empty, for a sandbox made before, is
+                  Ed25519.
+                enum:
+                - Ed25519
+                - P256
+                type: string
+              image:
+                description: Image is the image by digest.
+                type: string
+              incarnation:
+                description: |-
+                  Incarnation tells this sandbox's pod from an earlier one of the same
+                  ID.
+                type: string
+              lastActiveTime:
+                description: LastActiveTime is the end of the last call, or the start.
+                format: date-time
+                type: string
+              node:
+                description: |-
+                  Node is the Kubernetes node the sandbox is on, or was hibernated
+                  from.
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                description: SandboxPhase is where a sandbox is in its life.
+                enum:
+                - Pending
+                - Running
+                - Paused
+                - Hibernated
+                - Expired
+                - Failed
+                - Lost
+                type: string
+              podID:
+                description: PodID is the FeOS pod's ID on its node.
+                type: string
+              resolved:
+                description: |-
+                  Resolved is the sandbox's spec merged with its template's, fixed
+                  when the sandbox is made.
+                properties:
+                  command:
+                    description: |-
+                      Command replaces the image's own; left out, the container sleeps and
+                      is used by calls.
+                    items:
+                      type: string
+                    type: array
+                  credentials:
+                    description: Credentials name HTTPCredentials of the namespace
+                      (ADR 0070).
+                    items:
+                      type: string
+                    type: array
+                  egress:
+                    description: |-
+                      Egress says what the sandbox reaches (ADR 0070). Left out: the
+                      internet.
+                    properties:
+                      blocks:
+                        description: Blocks are address ranges, each with exceptions.
+                        items:
+                          description: Block is an address range with exceptions.
+                          properties:
+                            cidr:
+                              type: string
+                            except:
+                              items:
+                                type: string
+                              type: array
+                          required:
+                          - cidr
+                          type: object
+                        type: array
+                      domains:
+                        description: Domains are exact names and names under a "*."
+                          suffix.
+                        items:
+                          type: string
+                        type: array
+                      none:
+                        description: 'None: the sandbox reaches nothing.'
+                        type: boolean
+                    type: object
+                  env:
+                    description: Env is the container's environment.
+                    items:
+                      description: EnvVar is one variable of the container's environment.
+                      properties:
+                        name:
+                          type: string
+                        value:
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                  exposeByCall:
+                    description: |-
+                      ExposeByCall says whether a caller at the door may serve the
+                      sandbox's ports (expose_port); Denied serves the ports of the spec
+                      and no others (ADR 0070). Left out: Allowed. It changes in place.
+                    enum:
+                    - Allowed
+                    - Denied
+                    type: string
+                  identity:
+                    description: |-
+                      Identity names the sandbox in its certificate's SPIFFE ID,
+                      spiffe://<trust domain>/ns/<namespace>/sandbox/<identity>, a DNS
+                      label: sandboxes that state the same identity are one caller to
+                      whoever verifies them (ADR 0071). Left out, it is the sandbox's
+                      name. It is fixed when the sandbox is made.
+                    maxLength: 63
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  idle:
+                    description: |-
+                      Idle says after how long without a call the sandbox pauses,
+                      hibernates and expires (ADR 0070).
+                    properties:
+                      expireAfter:
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
+                        type: string
+                      hibernateAfter:
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
+                        type: string
+                      pauseAfter:
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
+                        type: string
+                    type: object
+                  image:
+                    description: |-
+                      Image is the container image, by tag or digest. A tag is resolved to
+                      its digest when the sandbox is made (ADR 0070).
+                    type: string
+                  imagePullSecrets:
+                    description: |-
+                      ImagePullSecrets name Secrets of the namespace that admit to the
+                      image's registry.
+                    items:
+                      description: |-
+                        LocalObjectReference contains enough information to let you locate the
+                        referenced object inside the same namespace.
+                      properties:
+                        name:
+                          default: ""
+                          description: |-
+                            Name of the referent.
+                            This field is effectively required, but due to backwards compatibility is
+                            allowed to be empty. Instances of this type with an empty value here are
+                            almost certainly wrong.
+                            More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                          type: string
+                      type: object
+                      x-kubernetes-map-type: atomic
+                    type: array
+                  ports:
+                    description: |-
+                      Ports are HTTP ports in the sandbox served on the internet at
+                      https://<port>--<sandbox>--<namespace>.<the installation's domain>,
+                      or to the clients they name at the entrance inside the cluster (ADR
+                      0071); they change in place.
+                    items:
+                      description: PortSpec is an HTTP port of the sandbox to serve.
+                      properties:
+                        clients:
+                          description: |-
+                            Clients are the SPIFFE IDs admitted to the port, each an exact ID or
+                            one that ends in "*", which admits every ID it begins (ADR 0071).
+                            Stated, the port is served at the entrance inside the cluster to them
+                            alone, and not on the internet; left out, on the internet.
+                          items:
+                            maxLength: 2048
+                            pattern: ^spiffe://[^*]+\*?$
+                            type: string
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                        port:
+                          format: int32
+                          maximum: 65535
+                          minimum: 1
+                          type: integer
+                      required:
+                      - port
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - port
+                    x-kubernetes-list-type: map
+                  resources:
+                    description: Resources are what the microVM has.
+                    properties:
+                      cpu:
+                        format: int32
+                        type: integer
+                      disk:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      memory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    type: object
+                  workdir:
+                    description: Workdir is where commands run and relative paths
+                      start.
+                    type: string
+                type: object
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

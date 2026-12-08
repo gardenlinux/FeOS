@@ -96,6 +96,17 @@ public environments' hosts: a peer on the pods' mesh that serves from
 what `ferund` streams to it, so that no application byte crosses
 `ferund` (ADR 0021, [architecture/ingress.md](architecture/ingress.md)).
 
+A second control plane, `feos-controller-manager` in `kubernetes/`,
+offers the agent sandboxes on a Kubernetes cluster without FeRun:
+Kubernetes controllers whose state is the cluster's objects, with
+sandboxes as objects of its namespaces under its RBAC, and no database,
+projects or CaaS of their own. Its nodes run the same `feosd` and speak
+the same `feos.*` APIs to it
+([ADR 0070](adr/0070-sandboxes-on-kubernetes-without-ferun.md); a
+sandbox's identity in a service mesh is
+[ADR 0071](adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md)).
+[kubernetes/README.md](../kubernetes/README.md) describes it.
+
 ### Who reaches whom
 
 A project writes no firewall rule. What a deployment references (a

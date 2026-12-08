@@ -471,9 +471,9 @@ was merged here on 2026-11-08, the day the guest's bindings were built
 first held are ADR 0053 since the same day. That a pod's key is
 Ed25519 or P-256 by its control plane's choice was decided 2026-12-03,
 for sandboxes in a Kubernetes cluster that call services of the
-cluster's mesh with their own certificate (ADR 0069); until then every
+cluster's mesh with their own certificate (ADR 0071); until then every
 key was Ed25519, and P-256 stood among the alternatives. It stood for
-some hours as an ADR 0070 of its own (87ba08b2) and was built the same
+some hours as an ADR of its own (87ba08b2) and was built the same
 day: a pod's spec states the type (`identity_key_type`), `feos-authn`
 makes the key of it, FeID's Rust library signs with either, and the
 issuer of the published package checks a pod's signing request against

@@ -57,6 +57,24 @@ check-license: addlicense ## Check license headers in all Rust files.
 
 include hack/hack.mk
 
+##@ Kubernetes (kubernetes/: the control plane of sandboxes on Kubernetes, ADR 0070; make -C kubernetes help)
+
+.PHONY: kubernetes-lint kubernetes-test
+
+kubernetes-lint: ## gofmt and go vet of kubernetes/.
+	$(MAKE) -C kubernetes lint
+
+kubernetes-test: ## The Go tests of kubernetes/, with the race detector.
+	$(MAKE) -C kubernetes test
+
+##@ General
+
+# The targets of an included file without a section of its own (##@) are
+# listed under the file's name.
+.PHONY: help
+help: ## Show this help.
+	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n"} FNR == 1 { sec = 0 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5); sec = 1 } /^[a-zA-Z_0-9-]+:.*?##/ { if (!sec) { printf "\n\033[1m%s\033[0m\n", FILENAME; sec = 1 } printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+
 ##@ Tools
 
 LOCALBIN ?= $(shell pwd)/bin

@@ -1,6 +1,6 @@
 # ADR 0070: Sandboxes on Kubernetes without FeRun: a control plane of Kubernetes controllers, in this repository
 
-**Status:** Proposed · **Date:** 2026-12-08
+**Status:** Accepted · **Date:** 2026-12-08
 
 FeOS's pods run as agent sandboxes of a Kubernetes cluster under a
 second control plane beside FeRun: `feos-controller-manager`,
@@ -87,15 +87,16 @@ service mesh is ADR 0071.
 - **Its dependencies are its own fixed list**, the Kubernetes client
   libraries and controller-runtime among them. None of them enters
   FeRun's module.
-- **One version, one release.** The control plane's images are built
-  by this repository's release with the node's version. An
-  installation names one version for its nodes and its control plane;
-  the deployment base names no build of its own.
+- **One version.** The control plane's images are built from this
+  repository at the node's commit and published beside the node's
+  image, under the same tag. An installation names one version for its
+  nodes and its control plane; the deployment base names no build of
+  its own.
 - **Installations stay outside.** The base names no domain, bucket or
-  cluster. What a cluster sets lives with the cluster's owner.
-- **Not here**: the Gardener extension that brings the control plane
-  into a shoot, which lives in a repository of its own as Gardener's
-  extensions do; and a second FeChat (BACKLOG).
+  cluster, and its sizes are defaults. What a cluster sets lives with
+  the cluster's owner.
+- **Not here**: a second FeChat. The chat client for this control plane
+  becomes a backend of `fechat/`, not a copy of it (BACKLOG).
 
 ### The API: three kinds in a namespace
 
@@ -111,11 +112,10 @@ service mesh is ADR 0071.
   of the template changes no sandbox.
 - **The spec** says the image and its pull secrets, the microVM's
   vCPUs, memory and disk, the workdir, environment and command, egress,
-  HTTP credentials, idle times, ports, and the pool where there is more
-  than one. Image, size, pool, workdir, environment and command are
-  fixed at creation: another image is another sandbox. Egress,
-  credentials, idle times and ports change in place. Nothing else of a
-  pod's spec exists, so no field is half honoured.
+  HTTP credentials, idle times and ports. Image, size, workdir,
+  environment, command and egress are fixed at creation: another image
+  is another sandbox. Credentials, idle times and ports change in place.
+  Nothing else of a pod's spec exists, so no field is half honoured.
 - **The spec has no phase.** A sandbox runs because somebody calls it
   and sleeps because nobody does. **The status is the control plane's**:
   the phase (`Pending`, `Running`, `Paused`, `Hibernated`, `Expired`,
@@ -127,30 +127,30 @@ service mesh is ADR 0071.
   the caller's object goes with it.
 - **The cluster's RBAC** says who makes, reads and deletes sandboxes;
   a ResourceQuota how many a namespace holds. What one sandbox may
-  have at most, its size and its idle times, is the installation's
-  bound, checked at admission.
+  have at most, its vCPUs and memory, is bounded at admission.
 
 ### The control plane is controllers over the cluster's API
 
 - **One program in replicas**, a Deployment, with no state of its own:
-  caches of the objects, the nodes' connections and a Lease. It
-  registers no API server and has no database.
+  caches of the objects, the nodes' connections and a Lease. One replica
+  leads, and the others stand by for the Lease. It registers no API
+  server and has no database.
 - **The API takes transitions, not traffic.** A sandbox's status is
-  written when its phase or node changes, a node's when it joins,
-  drains or goes. No tool call writes an object; a sandbox's last use
-  is held in memory from the nodes' reports and written with the
-  transition it leads to. Calls are Events, limited in rate per
-  sandbox.
-- **One leader, by a Lease**, decides what must be decided once:
-  placement and the room booked on a node, the idle policies, the
-  expiry, a node's drain and loss, the sweep of the object store. Its
-  view of the nodes' room is the sum of the sandboxes' statuses, which
-  a new leader rebuilds before it places anything.
-- **A resume needs no decision**, since a paused sandbox kept its
-  room: the replica that received the call claims the transition by an
-  update of the status under its `resourceVersion` and makes the
-  node's call. A restore needs placement and is asked of the leader
-  through the status.
+  written when its phase, node, conditions or endpoints change, a
+  node's when it joins, renews, drains or goes and with its report
+  every few minutes. No tool call writes an object but the two that
+  serve ports; a sandbox's last use is held in memory from the door's
+  calls and written with the transition it leads to. Calls are Events,
+  limited in rate per sandbox.
+- **The leader, by a Lease**, does what must be done once and what
+  needs the nodes' reports: placement and the room booked on a node,
+  the idle policies, the expiry, a node's drain and loss, the sweep of
+  the object store, the nodes' uplinks, and the door. The room booked
+  is the sum of the sandboxes' statuses, counted at every placement.
+- **A resume needs no placement**, since a paused sandbox kept its
+  room: the leader resumes the pod on its node and writes the
+  transition under the sandbox's `resourceVersion`. A restore is placed
+  as a new sandbox is.
 
 ### The nodes speak FeOS's protocol
 
@@ -159,16 +159,18 @@ service mesh is ADR 0071.
   `feos.*` APIs on the connection it opened (ADR 0015). The control
   plane implements the fleet's calls whole and adds no message of its
   own; a change of the protocol is made with both control planes in
-  mind, and FeOS's test node runs against both.
+  mind.
 - **A node's uplink goes to the leader**: a replica that does not lead
   refuses it, and the node moves on. The reports the policies read
   arrive where the decisions are made.
 - **A node joins as its pod** (ADR 0068): it presents its pod's
   projected service account token, the control plane has the cluster
-  review it and takes the node's name from the review. A token of
-  another account, audience or a pod that is gone joins nothing, nor a
-  node outside the pools for sandboxes. The cluster's onboarding of the
-  worker is the node's; no join token is made, written or mounted.
+  review it and checks that the node the review names is the node that
+  asks. A token of another account, audience or a pod that is gone
+  joins nothing, nor a node outside the pool for sandboxes. The
+  cluster's onboarding of the worker is the node's, and the base makes
+  no join token; tokens the control plane issues remain for a cluster
+  whose pods have no bound ones.
 - **`feosd` learns nothing of Kubernetes.** It holds no credential for
   the cluster's API and knows no `Sandbox`; a sandbox reaches it as a
   pod's spec with the sandbox's namespace, name and UID as labels.
@@ -178,15 +180,15 @@ service mesh is ADR 0071.
   whose key is a Secret of its namespace.
 - **A node is given its address range and never a peer**: there is no
   network between nodes for sandboxes.
-- **Nodes come and go with the cluster.** A cordoned node's drain
-  waits on a guard pod under a PodDisruptionBudget until the leader
-  has moved its sandboxes away; a node that is gone is removed.
+- **Nodes come and go with the cluster.** A cordoned node is drained:
+  the leader hibernates its sandboxes, which come back elsewhere on
+  their next call. A node that is gone is removed.
 
 ### A sandbox is used at the door
 
 - **Two APIs and no third.** Sandboxes are made, read, changed and
   deleted in the cluster's API. They are used at the door, a listener
-  of every replica behind a Service of the cluster, with a certificate
+  of the leader behind a Service of the cluster, with a certificate
   under the installation's CA, whose roots the control plane publishes
   in a ConfigMap of every namespace. No call is an object, and none
   passes the cluster's API server.
@@ -222,7 +224,8 @@ service mesh is ADR 0071.
   has the name, when the spec names it or when a caller with
   `sandboxes/expose` exposes it. The door carries a request to the
   port on the sandbox's loopback through FeOS's port forward, as a
-  pipe, and the request wakes the sandbox and keeps it awake.
+  pipe, and the request wakes the sandbox and keeps it awake. A name
+  longer than a DNS label is not served, and the status says why.
 - **The spec decides whether calls may expose ports**: `exposeByCall`,
   `Allowed` by default or `Denied`. Where it is denied, the door offers
   no tool to expose, refuses the route, and serves no port a call
@@ -245,15 +248,14 @@ service mesh is ADR 0071.
   never waits for placement. What frees a node is the hibernation.
 - **A sandbox comes back** with its memory where the node fits the
   snapshot's pins, and on its disk alone where it does not, which its
-  status says. A restore that finds no room waits, with the reason; the
-  leader hibernates the longest idle paused sandboxes to make room.
+  status says. A restore that finds no room waits, with the reason.
 - **The leader sweeps the object store**: live is what an object's
   status names, a sandbox's checkpoint or an image's layer. Storage
   leaves the store by the sweep, never by a delete of files.
-- **A drained node** has its sandboxes hibernated and the running ones
-  restored elsewhere; a rollout of `feos-node` suspends and resumes
-  them in place (ADR 0020); a lost node's sandboxes come back from
-  their last checkpoint, and one that never had one is `Lost`.
+- **A drained node** has its sandboxes hibernated, and they come back
+  elsewhere on their next call; a rollout of `feos-node` suspends and
+  resumes them in place (ADR 0020); a lost node's sandboxes come back
+  from their last checkpoint, and one that never had one is `Lost`.
 
 ### Outside the cluster's network
 
@@ -262,16 +264,15 @@ service mesh is ADR 0071.
   cluster's CNI does not see a sandbox, and its NetworkPolicies neither
   apply nor are needed.
 - **The cluster's pod, service and node ranges are denied prefixes**,
-  which the installation gives FeOS and no declaration opens; a block
-  inside them is refused at admission. The link-local range is denied
-  by FeOS already.
+  which the installation gives FeOS (the base denies every private
+  range) and no declaration opens; a block inside them is refused at
+  admission. The link-local range is denied by FeOS already.
 - **The cluster's names resolve, its addresses stay denied.** The
   node's resolver asks the cluster's DNS, as the node's pod does, and
   the cluster's domain is among every sandbox's names. A name answered
   opens no address.
 - **`egress` is FeOS's**: the internet when it is left out, `none`, or
-  domains and blocks. Which blocks a namespace may name at all is the
-  installation's bound. A service of the cluster that sandboxes are to
+  domains and blocks. A service of the cluster that sandboxes are to
   call is published as for a client outside, or reached through an HTTP
   credential with the sandbox's identity (ADR 0071).
 - **Nothing reaches a sandbox from the network**, and no sandbox
@@ -280,16 +281,16 @@ service mesh is ADR 0071.
 ### Credentials stay on the node
 
 - **An `HTTPCredential` pairs an upstream with a Secret's keys**: the
-  upstream, an auth (fixed headers, a bearer token, a user and password,
-  OAuth 2.0 client credentials, a client certificate, or the sandbox's
-  own identity), a mode, path prefixes and a rate limit, as ADR 0028
-  has them. No value stands in it. The sandbox calls it by its `host`,
-  or by its name where it has none; two credentials of one sandbox with
-  one host give it neither.
+  upstream, an auth (fixed headers, a bearer token, a user and
+  password, or the sandbox's own identity), a mode and path prefixes,
+  as ADR 0028 has them. No value stands in it. The sandbox calls it by
+  its `host`, or by its name where it has none; two credentials of one
+  sandbox with one host keep it from starting, and its status says
+  why.
 - **Using a credential is a right**: a sandbox or a template that names
   one is admitted only if its writer may `use` that `HTTPCredential`.
-  Who writes credentials decides where a Secret's value is sent, and
-  the shipped roles give that with the right to read the Secret.
+  Who writes credentials decides where a Secret's value is sent; the
+  shipped roles give writing credentials and reading Secrets apart.
 - **The control plane reads Secrets by the namespace's leave**, a
   RoleBinding its owner makes, and seals a sandbox's set to the key of
   that run's `feos-authn` (ADR 0014). The values are in the control
@@ -299,24 +300,23 @@ service mesh is ADR 0071.
 - **The node dials the upstream** under its own check of the address,
   which refuses the cluster's ranges as for the sandbox, but for the
   one address a mesh credential states (ADR 0071).
-- **A value a sandbox must hold** comes as an environment variable from
-  a Secret, as a pod's does, and the status marks it as in the sandbox,
-  apart from what is offloaded.
 
 ### Records go to the cluster's logging
 
 - **Lines on standard output**, one JSON object each, naming the
-  sandbox by namespace, name, UID and pod ID: `feosd` writes its
-  sandboxes' flows, drops, names and HTTP credentials' requests (ADR
-  0013, ADR 0028); the door one line per call with its caller; the
-  controllers one per transition. The cluster's log agent collects them
-  as any pod's output; retention, access and search are the logging
-  stack's.
+  sandbox, or its pod where that is all a record knows: the leader
+  writes its nodes' flows, drops, names and HTTP credentials' requests
+  as it receives them (ADR 0013, ADR 0028); the door one line per call
+  with its caller; the controllers one per transition. The cluster's
+  log agent collects them as any pod's output; retention, access and
+  search are the logging stack's.
 - **Not a record**: a call's output, which goes to its caller; a
   sandbox's own output; content of any kind; traces.
 - **A sandbox's life and its calls are Events** on its object, few
-  enough for the API server and without content, and counts are
-  metrics for the cluster's monitoring. The lines stay the full record.
+  enough for the API server: a call's Event names a command's first
+  characters, a path or a pattern, never a file's content or a body.
+  Counts are metrics for the cluster's monitoring. The lines stay the
+  full record.
 
 ### Images
 
@@ -338,13 +338,12 @@ service mesh is ADR 0071.
   KVM, bare metal or nested virtualization, of one machine type and one
   image, with a local disk, labelled and tainted for `feos-node` alone,
   at least two of them. One type and one image let a sandbox come back
-  with its memory on any node of the pool; a cluster with two types has
-  two pools.
-- **A node's capacity is what `feos-node` requests**, and the control
-  plane books sandboxes against it and never more.
+  with its memory on any node of the pool.
+- **A node's room is a share of the memory it reports**, and the
+  control plane books sandboxes' memory against it and never more.
 - **The pool's size is the owner's.** A sandbox that finds no room is
-  `Pending` with the reason; the control plane reports room booked
-  against room there and does not scale the pool.
+  `Pending` with the reason; the admin UI shows room booked against
+  room there, and the control plane does not scale the pool.
 
 ## Alternatives considered
 
@@ -362,8 +361,8 @@ service mesh is ADR 0071.
   (ADR 0001), and hibernation is no state a Kubernetes pod has.
 - **An aggregated API server**, with calls as subresources: `kubectl`
   would reach a sandbox at one address. A store to operate again, and
-  every call through the cluster's API server, which in a Gardener
-  cluster runs outside it.
+  every call through the cluster's API server, which in a managed
+  cluster often runs outside the cluster's network.
 - **`feosd` as a client of the Kubernetes API**, or an adapter beside
   it on the node: no connection to a control plane for placement. Every
   node, where untrusted code runs, would hold a credential RBAC cannot
@@ -408,10 +407,8 @@ service mesh is ADR 0071.
 - **A series of ADRs of its own** beside this one: the control plane
   read without FeRun beside it. Two of every number, citations spelled
   out in full, and FeOS's own decisions told again as its context.
-- **The API group `sandbox.gardener.cloud`**, the prototype's: it is
-  Gardener's domain, and the control plane runs on any cluster. **A
-  group under Garden Linux's domain**: FeOS's organisation. The work is
-  NeoNephos's, and there will be no other FeOS under NeoNephos.
+- **A group under Garden Linux's domain**: FeOS's organisation. The
+  work is NeoNephos's, and there will be no other FeOS under NeoNephos.
 
 ## Consequences
 
@@ -428,12 +425,12 @@ service mesh is ADR 0071.
   commit, built and tested together. The repository has two control
   planes, and a change of a published package is checked against both.
 - `kubernetes/` does not need FeRun to be read: it names FeRun where it
-  builds on ADR 0069 and nowhere else. `deploy/gardener/feos-k8s` is
-  FeRun's joiner of a cluster's workers, not this control plane.
-- A leader's failover pauses placement, restores and the idle policies
-  for the time a Lease takes to move; calls to running and paused
-  sandboxes go on. The door is in the path of every call, and whoever
-  takes over a replica holds every node's connection.
+  builds on ADR 0069 and nowhere else. FeRun's joiner of a cluster's
+  workers, `feos-k8s` (ADR 0020), is not this control plane.
+- A leader's failover pauses placement, restores, the idle policies
+  and the door's calls for the time a Lease takes to move. The door is
+  in the path of every call, and whoever takes over the leader holds
+  every node's connection.
 - Whoever may read the installation's Secrets holds its CA's key. The
   boundary kept is the one around a sandbox, not one against the
   cluster's owner.
@@ -452,9 +449,11 @@ service mesh is ADR 0071.
 
 ## History
 
-- 2026-12-08: proposed. It gathers the decisions of a prototype that
+- 2026-12-08: accepted with the code, which moved into `kubernetes/`.
+  It gathers the decisions of a prototype that
   ran by a series of its own since 2026-12-02, on a cluster where the
   control plane was built in a repository of its own against ADR 0069's
   packages and ADR 0068's join. A sandbox's identity towards a service
-  mesh, built there on 2026-12-03, is ADR 0071; the Gardener extension
-  and the prototype's open questions are in BACKLOG.
+  mesh, built there on 2026-12-03, is ADR 0071. Where the prototype
+  built less than its own ADRs said, this ADR says what is built, and
+  the rest is in BACKLOG with the prototype's open questions.

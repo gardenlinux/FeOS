@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: feos-system
+resources:
+  - namespace.yaml
+  - controller.yaml
+  - roles.yaml
+  - admission.yaml
+  - feos-node.yaml
+# The images carry no tag here: an installation names one version for its
+# nodes and its control plane, the FeOS commit both are built from
+# (ADR 0070), with this kustomization's images field.

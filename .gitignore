@@ -7,4 +7,8 @@
 /web/node_modules
 /go/internal/ui/dist/*
 !/go/internal/ui/dist/.keep
+/kubernetes/bin
+/kubernetes/admin/node_modules
+/kubernetes/internal/admin/ui/dist/*
+!/kubernetes/internal/admin/ui/dist/.keep
 /deploy/*/config.env

@@ -1,6 +1,6 @@
 # ADR 0071: A sandbox has an identity of its namespace, and a service mesh admits it by an exchange of roots
 
-**Status:** Proposed · **Date:** 2026-12-08
+**Status:** Accepted · **Date:** 2026-12-08
 
 Every sandbox of the Kubernetes control plane (ADR 0070) has one SPIFFE
 ID, `spiffe://<trust domain>/ns/<namespace>/sandbox/<identity>`, in a
@@ -111,7 +111,7 @@ spec:
   with `auth.identity` alone. **`serverIDs`** are the IDs the server
   must present, verified by the mesh's roots and by nothing else.
 - **The sandbox calls the credential by its name** over plain HTTP, as
-  any HTTP credential, with its paths, rate limit and records. Naming
+  any HTTP credential, with its paths and records. Naming
   it is the right it always was: who writes credentials decides which
   services a namespace's sandboxes can be given.
 - **The node dials the Service's cluster address and no other**, which
@@ -250,7 +250,7 @@ spec:
 
 ## History
 
-- 2026-12-08: proposed. Built in the prototype of ADR 0070 on
+- 2026-12-08: accepted with the code of ADR 0070. Built in its prototype on
   2026-12-03 with Istio 1.32.1 in sidecar mode, with the pod's key type
   and the HTTP binding that presents a pod's identity in this
   repository (6f3903ea). There a service under strict peer

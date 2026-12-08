@@ -1,0 +1,74 @@
+name: Kubernetes
+
+# kubernetes/, the control plane of sandboxes on Kubernetes (ADR 0070): its
+# Go module, which builds on go/ (replace ../go) and with it on proto/, and
+# the admin UI that feos-admin embeds. No image is pushed here.
+on:
+  push:
+    paths:
+      - 'kubernetes/**'
+      - 'go/**'
+      - 'proto/**'
+      - '.github/workflows/kubernetes.yaml'
+  pull_request:
+    paths:
+      - 'kubernetes/**'
+      - 'go/**'
+      - 'proto/**'
+      - '.github/workflows/kubernetes.yaml'
+
+# A pull request from a branch of this repository is tested by the push
+# of that branch already; pull requests run the jobs for forks only.
+
+jobs:
+  go:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Go
+        # The toolchain kubernetes/go.mod names.
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: kubernetes/go.mod
+          cache-dependency-path: kubernetes/go.sum
+
+      - name: Lint and Test
+        # The module builds without the admin UI: only the placeholder
+        # internal/admin/ui/dist/.keep is embedded then.
+        run: make -C kubernetes lint test
+
+  admin:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: kubernetes/admin
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        # As the FeRun console's (ferun.yaml).
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: kubernetes/admin/package-lock.json
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        # Into kubernetes/internal/admin/ui/dist, which feos-admin embeds,
+        # with the architecture pages (kubernetes/docs/architecture) at /docs/.
+        run: npm run build

@@ -30,7 +30,13 @@ path = [
     "fechat/backend/go.mod",
     "fechat/backend/go.sum",
     "web/public/demo/shots/*.webp",
-    "go/internal/mail/*.png"
+    "go/internal/mail/*.png",
+    "kubernetes/go.mod",
+    "kubernetes/go.sum",
+    "kubernetes/internal/admin/ui/dist/.keep",
+    # controller-gen's output (make -C kubernetes crds).
+    "kubernetes/api/v1alpha1/zz_generated.deepcopy.go",
+    "kubernetes/deploy/**",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "SAP SE or an SAP affiliate company and IronCore contributors"
@@ -41,6 +47,8 @@ path = [
     "hack/**",
     "docs/**",
     "feid/docs/**",
+    "kubernetes/hack/**",
+    "kubernetes/docs/**",
     "**/README.md",
 ]
 precedence = "aggregate"
@@ -58,7 +66,7 @@ SPDX-License-Identifier = "Apache-2.0"
 # JetBrains Mono v2.304, the UI's monospace face, as released (its
 # webfonts, three weights).
 [[annotations]]
-path = ["web/src/fonts/JetBrainsMono-*.woff2"]
+path = ["web/src/fonts/JetBrainsMono-*.woff2", "kubernetes/admin/src/fonts/JetBrainsMono-*.woff2"]
 precedence = "override"
 SPDX-FileCopyrightText = "2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)"
 SPDX-License-Identifier = "OFL-1.1"
@@ -66,7 +74,7 @@ SPDX-License-Identifier = "OFL-1.1"
 # Share Tech Mono, the face of FeRun's name as of FeCode's, Google Fonts'
 # latin webfont (v16).
 [[annotations]]
-path = ["web/src/fonts/ShareTechMono-Regular.woff2"]
+path = ["web/src/fonts/ShareTechMono-Regular.woff2", "kubernetes/admin/src/fonts/ShareTechMono-Regular.woff2"]
 precedence = "override"
 SPDX-FileCopyrightText = "2012 Carrois Type Design, Ralph du Carrois, with Reserved Font Name 'Share'"
 SPDX-License-Identifier = "OFL-1.1"
@@ -74,7 +82,7 @@ SPDX-License-Identifier = "OFL-1.1"
 # IBM Plex Sans, the UI's face as FeCode's, Google Fonts' latin webfont
 # (v23, one variable file for every weight).
 [[annotations]]
-path = ["web/src/fonts/IBMPlexSans-Latin.woff2"]
+path = ["web/src/fonts/IBMPlexSans-Latin.woff2", "kubernetes/admin/src/fonts/IBMPlexSans-Latin.woff2"]
 precedence = "override"
 SPDX-FileCopyrightText = "2017 IBM Corp. with Reserved Font Name 'Plex'"
 SPDX-License-Identifier = "OFL-1.1"

@@ -64,3 +64,34 @@ docker; it covers the published module `go/ferun` too), or, for one package,
 set, and `go vet ./... && go test -race ./...` in `go/ferun` when you change
 it. When you change `web/`: `cd web && npm test`, and `make web` to build
 it into `go/internal/ui/dist`.
+
+The Kubernetes control plane (ADR 0070, ADR 0071) is Go in `kubernetes/`,
+a module of its own (`github.com/gardenlinux/feos/kubernetes`, with `../go`
+replaced in): `feos-controller-manager`, `feos-admin`, `kubectl-sandbox`,
+`mesh-demo` and `mesh-probe` in `kubernetes/cmd/`, its admin UI in
+`kubernetes/admin/`. Read `kubernetes/README.md` and ADR 0070 before larger
+changes there. Its rules:
+
+- **Fixed dependencies.** The standard library, k8s.io/api, apimachinery
+  and client-go, controller-runtime, prometheus/client_golang,
+  go-containerregistry, the MCP go-sdk, grpc, protobuf, x/time and logr; for
+  the UI React, Vite and Vitest. Never `go get`, `go mod tidy`, or edit
+  `kubernetes/go.mod` or `kubernetes/go.sum`, and add no npm package,
+  without asking.
+- **FeRun's published packages only:** `go/nodelink`, `go/pki`,
+  `go/podid`, `go/baseline` and `go/gen`; the compiler refuses
+  `go/internal`. What it needs of `go/` beyond them is a change of FeRun's
+  module, made with both control planes in mind.
+- **Static.** Every program builds with `CGO_ENABLED=0`.
+- **No panics** outside `main` and tests: wrap errors with `%w` and return
+  them. `log/slog`, passed in; controller-runtime's logr is bridged from it
+  in `main` (`logr.FromSlogHandler`) and used nowhere else.
+- **Tests** use the standard `testing` package only, with the fake clients
+  of client-go and controller-runtime: no envtest, no assertion library.
+- Every Go file starts with the SPDX header; gofmt and `go vet` are clean.
+
+When you change `kubernetes/`: `make -C kubernetes lint test`, and
+`make -C kubernetes ui-test` when `kubernetes/admin/` changes; after a
+change of `kubernetes/api/`, `make -C kubernetes crds`. When you change
+`go/gen`, `go/nodelink`, `go/pki`, `go/podid` or `go/baseline`, also
+`make kubernetes-lint kubernetes-test`.

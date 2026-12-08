@@ -1,0 +1,237 @@
+# feos-controller-manager (ADR 0070): the nodes' port, the controllers and
+# the door. Secrets it needs that are not in git: ghcr-pull.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: feos-controller-manager
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: feos-controller-manager
+rules:
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [sandboxes, sandboxes/status, sandboxes/finalizers, sandboxtemplates, sandboxnodes, sandboxnodes/status]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [httpcredentials]
+    verbs: [get, list, watch]
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [httpcredentials/status]
+    verbs: [get, update, patch]
+  - apiGroups: [sandbox.feos.neonephos.org]
+    resources: [imagebakes, imagebakes/status]
+    verbs: [get, list, watch, create, update]
+  - apiGroups: [""]
+    resources: [nodes, namespaces]
+    verbs: [get, list, watch]
+  # The Services that HTTP credentials name, resolved to their cluster
+  # address when a sandbox's credentials are sealed (ADR 0071).
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch, create, update]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+  - apiGroups: [authorization.k8s.io]
+    resources: [subjectaccessreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: feos-controller-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: feos-controller-manager
+subjects:
+  - kind: ServiceAccount
+    name: feos-controller-manager
+    namespace: feos-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: feos-controller-manager
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, update, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: feos-controller-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: feos-controller-manager
+subjects:
+  - kind: ServiceAccount
+    name: feos-controller-manager
+    namespace: feos-system
+---
+# The nodes' port. It reaches the leader: a node whose list of replicas
+# is out of date (after the replicas were replaced) finds the uplink
+# here, and learns the replicas again from its answer. feosd runs on the
+# host's network and resolves the name by the cluster's DNS
+# (feos-node.yaml, dnsPolicy ClusterFirstWithHostNet).
+apiVersion: v1
+kind: Service
+metadata:
+  name: feos-nodes
+spec:
+  selector:
+    app: feos-controller-manager
+    sandbox.feos.neonephos.org/leader: "true"
+  ports:
+    - name: nodes
+      port: 7443
+      targetPort: nodes
+---
+# The door (ADR 0070), at the replica that leads: it holds the sandboxes'
+# last use in memory (ADR 0070).
+apiVersion: v1
+kind: Service
+metadata:
+  name: feos-door
+spec:
+  selector:
+    app: feos-controller-manager
+    sandbox.feos.neonephos.org/leader: "true"
+  ports:
+    - name: https
+      port: 443
+      targetPort: door
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: feos-controller-manager
+spec:
+  # Two replicas: the nodes connect to both, their uplinks and the door's
+  # calls go to the one that leads (ADR 0070).
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: feos-controller-manager
+  template:
+    metadata:
+      labels:
+        app: feos-controller-manager
+    spec:
+      serviceAccountName: feos-controller-manager
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: feos-controller-manager
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: manager
+          image: ghcr.io/gardenlinux/feos/feos-controller-manager
+          imagePullPolicy: Always
+          args:
+            - --trust-domain=sandboxes.feos.internal
+            - --pool-selector=sandbox.feos.neonephos.org/pool=default
+            - --join=pod
+            # Every node names its live objects (ADR 0065);
+            # diskd deletes nothing younger than its grace of a day.
+            - --sweep=on
+            # An installation adds what it has: --port-domain for the
+            # sandboxes' served ports behind its Gateway (ADR 0070), with
+            # --port-scheme=http where they are served inside the cluster
+            # as plain HTTP, and
+            # with a mesh --peer-roots, --entrance-domain and, for Istio,
+            # --identity-key-type=p256 (ADR 0071).
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          ports:
+            - {name: nodes, containerPort: 7443}
+            - {name: door, containerPort: 8443}
+            - {name: served, containerPort: 8090}
+            - {name: entrance, containerPort: 8444}
+            - {name: metrics, containerPort: 8080}
+            - {name: health, containerPort: 8081}
+          readinessProbe:
+            httpGet: {path: /readyz, port: health}
+          livenessProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+# The sandboxes' served ports (ADR 0070), at the replica that leads.
+apiVersion: v1
+kind: Service
+metadata:
+  name: feos-served
+spec:
+  selector:
+    app: feos-controller-manager
+    sandbox.feos.neonephos.org/leader: "true"
+  ports:
+    - name: http
+      port: 80
+      targetPort: served
+---
+# The entrance (ADR 0071): the ports that name their clients, over mutual
+# TLS, at the replica that leads. Nothing listens until the entrance is
+# given its flags.
+apiVersion: v1
+kind: Service
+metadata:
+  name: feos-entrance
+spec:
+  selector:
+    app: feos-controller-manager
+    sandbox.feos.neonephos.org/leader: "true"
+  ports:
+    - name: https
+      port: 8444
+      targetPort: entrance

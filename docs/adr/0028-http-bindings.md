@@ -427,6 +427,6 @@ pins) and those its sandbox names (at the latest); bindings stated in a
 spec, credentials and a sandbox's own set give way.
 
 Amended on 2026-12-03 for sandboxes that call a service of a
-Kubernetes cluster's mesh with their own certificate (gardener-feos ADR
-0015): the pod's own identity as a credential, and an address stated
+Kubernetes cluster's mesh with their own certificate (ADR
+0071): the pod's own identity as a credential, and an address stated
 for such a binding that is dialed inside the denied prefixes.

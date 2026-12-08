@@ -1,0 +1,131 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: sandboxnodes.sandbox.feos.neonephos.org
+spec:
+  group: sandbox.feos.neonephos.org
+  names:
+    categories:
+    - feos
+    kind: SandboxNode
+    listKind: SandboxNodeList
+    plural: sandboxnodes
+    shortNames:
+    - sbxnode
+    singular: sandboxnode
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.ready
+      name: Ready
+      type: boolean
+    - jsonPath: .status.cpuCores
+      name: CPUs
+      type: integer
+    - jsonPath: .status.feosVersion
+      name: FeOS
+      type: string
+    - jsonPath: .status.joined
+      name: Joined
+      type: date
+    - jsonPath: .status.lastReport
+      name: Last report
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SandboxNode is the control plane's record of a Kubernetes node that runs
+          FeOS, named after the node.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          status:
+            description: |-
+              SandboxNodeStatus is what the control plane must remember of a node
+              (ADR 0070): its identity's certificate, how it joined, and what it
+              reported last.
+            properties:
+              certificateNotAfter:
+                description: CertificateNotAfter is when the current certificate ends.
+                format: date-time
+                type: string
+              cpuCores:
+                format: int32
+                type: integer
+              diskBytes:
+                format: int64
+                type: integer
+              draining:
+                description: 'Draining: the node is cordoned, and its sandboxes move
+                  away.'
+                type: boolean
+              feosVersion:
+                type: string
+              joinKeyHash:
+                description: |-
+                  JoinKeyHash is the hash of the key the node joined with, so that a
+                  lost answer can be given again.
+                type: string
+              joinTokenHash:
+                description: |-
+                  JoinTokenHash is the hash of the join token the node joins with,
+                  while it has not joined.
+                type: string
+              joined:
+                description: Joined is when the node joined.
+                format: date-time
+                type: string
+              kernel:
+                type: string
+              lastReport:
+                description: |-
+                  LastReport is when the node last reported, written at most every
+                  few minutes.
+                format: date-time
+                type: string
+              memoryBytes:
+                format: int64
+                type: integer
+              objectStore:
+                description: ObjectStore is the ID of the node's object store.
+                type: string
+              podPrefix:
+                description: |-
+                  PodPrefix is the node's /96 of the installation's pod network, from
+                  which its sandboxes take their IPv6 addresses (ADR 0070).
+                type: string
+              ready:
+                description: 'Ready: the node reports and has a connection.'
+                type: boolean
+              serials:
+                description: |-
+                  Serials are the serials of the node's certificates that are in
+                  force: the current one and the one it renewed from.
+                items:
+                  type: string
+                type: array
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
