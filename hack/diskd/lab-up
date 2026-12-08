@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Starts diskd under sudo for the labs, with its state in target/diskd/state.
-# S3 is used if S3_BUCKET and the AWS_* variables are in the environment;
+# S3 is used if S3_BUCKET and the AWS_* variables are in the environment
+# (and SSL_CERT_FILE, for a store whose certificate a private CA issued);
 # nothing is read from files. Usage: hack/diskd/lab-up [diskd args]
 set -euo pipefail
 
@@ -27,6 +28,7 @@ sudo AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}" \
      AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-}" \
      AWS_REGION="${AWS_REGION:-}" \
      AWS_ENDPOINT_URL="${AWS_ENDPOINT_URL:-}" \
+     ${SSL_CERT_FILE:+SSL_CERT_FILE="${SSL_CERT_FILE}"} \
      S3_BUCKET="${S3_BUCKET:-}" \
      RUST_LOG="${RUST_LOG:-info}" \
      "${BIN}" --state-dir "${STATE}" "$@" >"${LOG}" 2>&1 &

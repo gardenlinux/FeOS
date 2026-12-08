@@ -350,6 +350,37 @@ impl DiskSvc {
 /// sweep's grace (DEFAULT_SWEEP_GRACE_SECONDS) by more than a push takes.
 const MARKER_TRUST: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
 
+/// The file in the state directory that names the object store the
+/// markers in `uploaded/` speak of.
+const MARKERS_STORE: &str = "uploaded.store";
+
+/// Binds the upload markers to the object store diskd pushes to, `store`
+/// (its id and key prefix). A marker says that the store has a chunk or a
+/// layer; once the store is another one (bucket, endpoint or prefix), it
+/// says so of the old one, and a push skips what the new one lacks: the
+/// layers a node baked after its move to another bucket lacked the chunks
+/// it had put into the one before. So the markers of another store go:
+/// the next push puts again, and the node's layers stay pinned until it
+/// has. Markers that name no store are the ones of a diskd that knew only
+/// this one, and are kept. Returns whether markers were dropped.
+pub(crate) fn bind_markers(state_dir: &Path, store: &str) -> std::io::Result<bool> {
+    let named = state_dir.join(MARKERS_STORE);
+    let dropped = match std::fs::read_to_string(&named) {
+        Ok(was) if was == store => return Ok(false),
+        Ok(_) => match std::fs::remove_dir_all(state_dir.join("uploaded")) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    let tmp = state_dir.join(format!("{MARKERS_STORE}.tmp"));
+    std::fs::write(&tmp, store)?;
+    std::fs::rename(&tmp, &named)?;
+    Ok(dropped)
+}
+
 impl DiskSvc {
     fn chunk_marker_dir(&self) -> PathBuf {
         self.state_dir.join("uploaded").join("chunks")
@@ -2951,6 +2982,39 @@ mod tests {
             svc.chunk_uploaded(&h(1)),
             "a probe made a PUT's marker untrusted"
         );
+    }
+
+    // The markers speak of one object store: those that name none are
+    // taken for the store's, those of another store are dropped.
+    #[test]
+    fn markers_of_another_store_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = svc(dir.path());
+        svc.mark_chunk_uploaded(&h(1));
+        svc.mark_uploaded("aa").unwrap();
+        assert!(!bind_markers(dir.path(), "a\n").unwrap());
+        assert!(
+            svc.chunk_uploaded(&h(1)),
+            "a marker naming no store was dropped"
+        );
+        assert!(!bind_markers(dir.path(), "a\n").unwrap());
+        assert!(svc.chunk_uploaded(&h(1)), "the same store dropped a marker");
+        assert!(bind_markers(dir.path(), "b\n").unwrap());
+        assert!(
+            !svc.chunk_uploaded(&h(1)),
+            "another store's chunk marker is trusted"
+        );
+        assert!(
+            !dir.path().join("uploaded").join("aa").exists(),
+            "another store's layer marker stayed"
+        );
+        svc.mark_chunk_uploaded(&h(2));
+        assert!(
+            bind_markers(dir.path(), "a\nprefix/").unwrap(),
+            "another prefix kept the markers"
+        );
+        assert!(!svc.chunk_uploaded(&h(2)));
+        assert!(!bind_markers(dir.path(), "a\nprefix/").unwrap());
     }
 
     // The live layers are the open disks' chains and the layers not

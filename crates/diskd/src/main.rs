@@ -105,11 +105,21 @@ async fn main() -> Result<(), String> {
         "diskd starting"
     );
 
-    let s3 = disk_store::s3::S3::from_env(s3_prefix)
+    let s3 = disk_store::s3::S3::from_env(s3_prefix.clone())
         .map_err(|e| e.to_string())?
         .map(Arc::new);
-    if s3.is_none() {
-        warn!("S3 env incomplete: tiering disabled, cache misses will EIO");
+    match &s3 {
+        Some(s3) => {
+            let store = format!("{}\n{s3_prefix}", s3.id());
+            let dropped = svc::bind_markers(&args.state_dir, &store)
+                .map_err(|e| format!("bind the upload markers to the object store: {e}"))?;
+            if dropped {
+                warn!(
+                    "the object store is another one: dropped the upload markers of the one before"
+                );
+            }
+        }
+        None => warn!("S3 env incomplete: tiering disabled, cache misses will EIO"),
     }
     let cache = disk_store::cache::Cache::open(&args.state_dir, args.budget_bytes)
         .map_err(|e| e.to_string())?;

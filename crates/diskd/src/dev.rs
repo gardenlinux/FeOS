@@ -709,18 +709,17 @@ async fn read_chunk(
 /// Concurrent tags coalesce on one fetch (`pending` map); wakeups arrive
 /// as eventfd readiness polled inside the ring.
 async fn fetch_chunk(io: &Rc<IoCtx>, hash: &Hash, raw_len: u32) -> Result<(), ()> {
-    {
-        let mut pending = io.pending.borrow_mut();
-        match pending.get(hash) {
-            None => {
-                pending.insert(*hash, FetchState::InFlight);
-                io.fetch.request(*hash, raw_len).map_err(|_| ())?;
-            }
-            Some(FetchState::InFlight) => {}
-            Some(FetchState::Failed) => {
-                pending.remove(hash);
-                return Err(());
-            }
+    let failed = io
+        .pending
+        .borrow()
+        .get(hash)
+        .map(|s| matches!(s, FetchState::Failed));
+    match failed {
+        None => request_chunk(io, hash, raw_len)?,
+        Some(false) => {}
+        Some(true) => {
+            io.pending.borrow_mut().remove(hash);
+            return Err(());
         }
     }
     loop {
@@ -741,11 +740,33 @@ async fn fetch_chunk(io: &Rc<IoCtx>, hash: &Hash, raw_len: u32) -> Result<(), ()
             io.pending.borrow_mut().remove(hash);
             return Ok(());
         }
-        if matches!(io.pending.borrow().get(hash), Some(FetchState::Failed)) {
-            io.pending.borrow_mut().remove(hash);
-            return Err(());
+        let failed = io
+            .pending
+            .borrow()
+            .get(hash)
+            .map(|s| matches!(s, FetchState::Failed));
+        match failed {
+            Some(true) => {
+                io.pending.borrow_mut().remove(hash);
+                return Err(());
+            }
+            Some(false) => {}
+            // The fetch this tag waited on is over and no entry is left:
+            // another tag took its failure (or its chunk was evicted at
+            // once). Waiting on would wait for nothing (a guest's reads
+            // hung for good on a chunk the bucket lacked, and with them
+            // the device's stop): ask again, and learn that fetch's end.
+            None => request_chunk(io, hash, raw_len)?,
         }
     }
+}
+
+/// Asks the fetch worker for `hash`, which no fetch is in flight for.
+fn request_chunk(io: &Rc<IoCtx>, hash: &Hash, raw_len: u32) -> Result<(), ()> {
+    io.pending.borrow_mut().insert(*hash, FetchState::InFlight);
+    io.fetch.request(*hash, raw_len).map_err(|_| {
+        io.pending.borrow_mut().remove(hash);
+    })
 }
 
 /// Discard/write-zeroes: zero-write the range into `top.img` —

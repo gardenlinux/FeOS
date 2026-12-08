@@ -62,6 +62,8 @@ top      a sparse file: what the pod wrote since
   1 MiB requests, a volatile cache (flushes reach diskd) and discard.
 - Reads go top first, then down the chain: a chunk is read from the
   cache, fetched from the object store into it when missing, or zero.
+  The reads of a chunk share its fetch; a fetch that fails fails each of
+  them with `EIO`, so that none waits on and the device can stop.
   Writes go to the top. Discards and write-zeroes write zeroes into the
   top.
 - Layers are cut into 64 KiB chunks (memory layers into 256 KiB ones),
@@ -119,7 +121,12 @@ failed leaves the disk so until its next head: the node has the only copy
 of what the pod wrote.
 
 A marker (`uploaded/chunks/<hh>/<chunk>`, `uploaded/<layer>`) says a chunk
-or a layer is in the bucket, and a push skips what has one.
+or a layer is in the bucket, and a push skips what has one. The markers
+speak of one bucket, which `uploaded.store` names (the store's id and the
+key prefix): when diskd starts on another, it drops them, so that its
+pushes put what the new bucket lacks and its layers stay pinned until
+they have. A node that kept its markers through a move to another bucket
+had baked layers whose chunks the new one never got.
 `unheaded/<disk>` is the journal of what was pushed for the disk while it
 is unheaded, and `unheaded-memory/<layer>` that of a memory layer no head
 names yet: the time it started at, then a chunk per line, or for a disk a
