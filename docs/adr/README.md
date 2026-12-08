@@ -75,6 +75,7 @@ want is in [BACKLOG.md](BACKLOG.md).
 | [0067](0067-people-join-ferun-by-invitation.md) | People join FeRun by invitation, and an invitation is sent to an address | Accepted |
 | [0068](0068-a-node-joins-with-a-token-its-control-plane-reviews.md) | A node joins with a token its control plane issued, or with one the control plane reviews | Accepted |
 | [0069](0069-another-control-plane-builds-on-published-packages.md) | A control plane other than FeRun builds on packages this repository publishes | Accepted |
+| [0070](0070-a-control-plane-on-kubernetes-lives-in-this-repository.md) | A control plane of Kubernetes controllers lives in this repository, in a module of its own | Proposed |
 
 ## Rules
 

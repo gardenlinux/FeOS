@@ -328,3 +328,7 @@ names; a line that is given up is deleted. Nothing here is a decision.
 ## ADR 0068
 
 - ADR 0068: FeRun on Kubernetes joins its nodes by their pods' reviewed tokens, and `feos-k8s` makes no join tokens.
+
+## ADR 0070
+
+- ADR 0070: FeChat for the Kubernetes control plane as a backend of `fechat/`: a chat's sandbox an object of a namespace, its calls through the control plane's door, in place of a fork of the client.
