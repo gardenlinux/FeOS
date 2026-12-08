@@ -75,8 +75,13 @@ use tokio::task::JoinHandle;
 
 /// `reboot=k`: a guest that reboots ends Firecracker, which cannot reboot
 /// it. The i8042 options let Ctrl-Alt-Del through without probing for a
-/// mouse or a multiplexer that Firecracker does not emulate.
-const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd";
+/// mouse or a multiplexer that Firecracker does not emulate. `quiet`: the
+/// kernel writes only its errors to the serial console, each byte of which
+/// is an exit to Firecracker that the boot waits for (without it, the
+/// kernel's messages were most of its boot); the guest keeps them all in
+/// its log, which `StreamKernelLogs` reads.
+const BOOT_ARGS: &str =
+    "console=ttyS0 reboot=k panic=1 i8042.noaux i8042.nomux i8042.dumbkbd quiet";
 /// The guest's vsock CID. The host end is a Unix socket per VM, so all
 /// guests can have the same.
 const GUEST_CID: u32 = 3;

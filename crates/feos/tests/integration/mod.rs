@@ -164,7 +164,7 @@ pub struct Installed {
 pub fn installed_guest() -> Result<Option<Installed>> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let kernel = repo.join("target/guest/vmlinuz");
-    let initramfs = repo.join("target/guest/initramfs.cpio.zst");
+    let initramfs = repo.join("target/guest/initramfs.cpio");
     let data = repo.join("target/guest/data.img.zst");
     let firecracker = env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .map(|dir| dir.join("firecracker"))

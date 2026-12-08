@@ -12,7 +12,7 @@ guest-kernel: ## Build the guest kernel: target/guest/vmlinuz.
 guest-kernel-config: ## Regenerate the guest kernel config from Firecracker's (after make guest-kernel).
 	hack/guest/kernel/mk-config target/guest/kernel-cache/linux-$(GUEST_KERNEL_VERSION)
 
-guest-rootfs: ## Build the guest initramfs: target/guest/initramfs.cpio.zst.
+guest-rootfs: ## Build the guest initramfs: target/guest/initramfs.cpio.
 	hack/guest/rootfs/mk-rootfs
 
 # The size of the pods' disks: every pod's starts from this volume.

@@ -21,7 +21,7 @@ contents:
     expand: true
     file_info:
       mode: 0644
-  - src: target/guest/initramfs.cpio.zst
+  - src: target/guest/initramfs.cpio
     dst: /usr/lib/feos/guest/${GUEST_VERSION}/initramfs
     expand: true
     file_info:

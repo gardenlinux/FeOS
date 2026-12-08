@@ -4,14 +4,14 @@
 #
 #   hack/guest/rootfs/mk-rootfs
 #
-# Output: target/guest/initramfs.cpio.zst. Firecracker boots it as the
+# Output: target/guest/initramfs.cpio. Firecracker boots it as the
 # initrd next to target/guest/vmlinuz; the VM needs no root disk.
 set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/target/guest}"
 ROOTFS_DIR="${OUT_DIR}/rootfs"
-OUT_INITRD="${OUT_DIR}/initramfs.cpio.zst"
+OUT_INITRD="${OUT_DIR}/initramfs.cpio"
 MUSL_TARGET=x86_64-unknown-linux-musl
 FEOS_GUEST="${REPO_ROOT}/target/${MUSL_TARGET}/release/feos-guest"
 
@@ -131,6 +131,8 @@ printf '127.0.0.1\tlocalhost\n::1\tlocalhost\n127.0.1.1\tfeos\n' > "${ROOTFS_DIR
 
 # --- pack ------------------------------------------------------------------
 log "packing ${OUT_INITRD}"
+# Uncompressed: the kernel unpacks it at every boot, and a compressed one
+# cost each boot tens of milliseconds more than reading the larger file.
 (cd "${ROOTFS_DIR}" && find . -print0 | cpio --null -o --format=newc --quiet) \
-    | zstd -19 -q -f -o "${OUT_INITRD}"
+    > "${OUT_INITRD}"
 log "done: ${OUT_INITRD} ($(du -h "${OUT_INITRD}" | cut -f1))"

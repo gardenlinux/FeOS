@@ -39,7 +39,7 @@ S3_ENV="${FEOS_S3_ENV:-${HOME}/.config/feos/diskd/s3.env}"
 
 log() { printf '[test-pods] %s\n' "$*"; }
 
-for f in target/firecracker/firecracker target/guest/vmlinuz target/guest/initramfs.cpio.zst \
+for f in target/firecracker/firecracker target/guest/vmlinuz target/guest/initramfs.cpio \
   target/guest/data.img.zst; do
   [ -e "${REPO_ROOT}/${f}" ] || { log "missing ${f}"; exit 1; }
 done

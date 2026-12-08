@@ -4,7 +4,7 @@
 #
 #   hack/guest/push-image 127.0.0.1:5000/feos/guest:test
 #
-# Needs target/guest/{vmlinuz,initramfs.cpio.zst} (make guest).
+# Needs target/guest/{vmlinuz,initramfs.cpio} (make guest).
 set -euo pipefail
 
 REF="${1:?usage: push-image <host:port/repository:tag>}"
@@ -48,7 +48,7 @@ push_blob() {
 
 config=$(push_blob "${TMP}/config" "application/vnd.oci.empty.v1+json")
 kernel=$(push_blob "${GUEST_DIR}/vmlinuz" "${KERNEL_TYPE}")
-initramfs=$(push_blob "${GUEST_DIR}/initramfs.cpio.zst" "${INITRAMFS_TYPE}")
+initramfs=$(push_blob "${GUEST_DIR}/initramfs.cpio" "${INITRAMFS_TYPE}")
 
 cat >"${TMP}/manifest" <<JSON
 {"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":${config},"layers":[${kernel},${initramfs}]}

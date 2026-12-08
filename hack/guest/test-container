@@ -30,7 +30,7 @@ GUEST_DIR="${REPO_ROOT}/target/guest"
 RUN_DIR="${GUEST_DIR}/run-container"
 FC="${FC:-${REPO_ROOT}/target/firecracker/firecracker}"
 KERNEL="${KERNEL:-${GUEST_DIR}/vmlinuz}"
-INITRD="${INITRD:-${GUEST_DIR}/initramfs.cpio.zst}"
+INITRD="${INITRD:-${GUEST_DIR}/initramfs.cpio}"
 VSOCK="${RUN_DIR}/v.sock"
 DATA_IMG="${RUN_DIR}/data.img"
 # Two volumes of the pod, drives 1 and 2, which the guest formats.

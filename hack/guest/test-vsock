@@ -4,7 +4,7 @@
 #
 #   hack/guest/test-vsock [timeout_seconds]
 #
-# Needs target/guest/{vmlinuz,initramfs.cpio.zst} (make guest), Firecracker
+# Needs target/guest/{vmlinuz,initramfs.cpio} (make guest), Firecracker
 # (make firecracker) and /dev/kvm; runs Firecracker with sudo when /dev/kvm
 # is not writable.
 set -euo pipefail
@@ -14,7 +14,7 @@ GUEST_DIR="${REPO_ROOT}/target/guest"
 RUN_DIR="${GUEST_DIR}/run"
 FC="${FC:-${REPO_ROOT}/target/firecracker/firecracker}"
 KERNEL="${KERNEL:-${GUEST_DIR}/vmlinuz}"
-INITRD="${INITRD:-${GUEST_DIR}/initramfs.cpio.zst}"
+INITRD="${INITRD:-${GUEST_DIR}/initramfs.cpio}"
 SERIAL_LOG="${RUN_DIR}/serial.log"
 VSOCK="${RUN_DIR}/v.sock"
 DATA_IMG="${RUN_DIR}/data.img"

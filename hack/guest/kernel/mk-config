@@ -31,12 +31,12 @@ apply --enable  VIRTIO_BALLOON            # required: memory hand-back for snaps
 apply --enable  BALLOON_COMPACTION
 apply --enable  VSOCKETS --enable VSOCKETS_LOOPBACK --enable VIRTIO_VSOCKETS
 
-# The guest OS ships as an initramfs (cpio.zst). There is no root disk; the
+# The guest OS ships as an initramfs (an uncompressed cpio). There is no root disk; the
 # only block device is the data volume.
 apply --enable  DEVTMPFS --enable DEVTMPFS_MOUNT
 apply --enable  EXT4_FS
 apply --enable  BLK_DEV_INITRD
-apply --enable  RD_ZSTD                   # initramfs is zstd-compressed
+apply --enable  RD_ZSTD                   # a zstd-compressed initramfs boots too
 
 # IPv6 and IPv4. The pod's link is point to point and the host pushes its
 # address and route: no router advertisements' extras, no optimistic DAD, no
