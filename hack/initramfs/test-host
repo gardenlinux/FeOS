@@ -254,7 +254,7 @@ node_stage() {
   pod="$(cat /proc/sys/kernel/random/uuid)"
   log "a pod on the node: ${pod}"
   timeout 600 "${feosctl}" pod create --pod-id "${pod}" \
-    --image docker.io/library/busybox:1.36 --wait -- sleep 3600 ||
+    --image ghcr.io/gardenlinux/feos/test/busybox:1.36 --wait -- sleep 3600 ||
     fail "the pod does not run"
   info="$("${feosctl}" pod get "${pod}")"
   echo "${info}"

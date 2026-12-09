@@ -37,10 +37,12 @@ DATA_IMG="${RUN_DIR}/data.img"
 PG_IMG="${RUN_DIR}/pgdata.img"
 KV_IMG="${RUN_DIR}/kvdata.img"
 VOLUME_SIZE=$((512 << 20))
-PG_IMAGE=docker.io/library/postgres:17-alpine
-KV_IMAGE=docker.io/valkey/valkey:8-alpine
+# Docker Hub's images, copied as hack/test-images names them.
+TEST_IMAGES=ghcr.io/gardenlinux/feos/test
+PG_IMAGE=${TEST_IMAGES}/postgres:17-alpine
+KV_IMAGE=${TEST_IMAGES}/valkey/valkey:8-alpine
 FEOSCTL="${REPO_ROOT}/target/debug/feosctl"
-IMAGE="${1:-docker.io/library/busybox:1.36}"
+IMAGE="${1:-${TEST_IMAGES}/busybox:1.36}"
 TIMEOUT=60
 # A call to the guest that has not returned after this long fails the test
 # and names the call, instead of holding the job until its limit. A create
@@ -352,7 +354,7 @@ CA1="${RUN_DIR}/ca1.pem"
 CA2="${RUN_DIR}/ca2.pem"
 printf -- '-----BEGIN CERTIFICATE-----\nZmVvcy1jYS0x\n-----END CERTIFICATE-----\n' >"${CA1}"
 printf -- '-----BEGIN CERTIFICATE-----\nZmVvcy1jYS0y\n-----END CERTIFICATE-----\n' >"${CA2}"
-CA_IMAGE=docker.io/library/alpine:3.20
+CA_IMAGE=${TEST_IMAGES}/alpine:3.20
 ctl container create --image-ref "${CA_IMAGE}" --id early -- sleep 3600 >/dev/null
 ctl container start early >/dev/null
 ctl guest set-intercept-cas --ca-file "${CA1}" >/dev/null

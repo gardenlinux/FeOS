@@ -210,9 +210,9 @@ in_pod() { in_node feosctl container --pod "${pod}" exec main -- "$@"; }
 in_client() { in_node feosctl container --pod "${client}" exec main -- "$@"; }
 # The records of everything below.
 in_node sh -c 'timeout 900 feosctl traffic watch >/tmp/traffic.log 2>&1 &'
-in_node feosctl pod create --pod-id "${pod}" --image docker.io/library/busybox:1.36 --wait \
+in_node feosctl pod create --pod-id "${pod}" --image ghcr.io/gardenlinux/feos/test/busybox:1.36 --wait \
   -- sleep 3600 >/dev/null || fail "pod ${pod} did not come up: $(in_node feosctl pod get "${pod}")"
-in_node feosctl pod get "${pod}" | contains "main (docker.io/library/busybox:1.36): running" ||
+in_node feosctl pod get "${pod}" | contains "main (ghcr.io/gardenlinux/feos/test/busybox:1.36): running" ||
   fail "the pod's container does not run"
 [ "$(in_pod echo forwarded)" = forwarded ] || fail "no exec in the pod through feosd"
 in_node feosctl image --pod "${pod}" list | contains busybox || fail "the pod's images are not listed"
@@ -272,7 +272,7 @@ log "the node's ARP for the pod asks from 169.254.0.53, not a metadata service's
 
 # A pod whose security groups the node does not have does not start.
 in_node feosctl pod create --pod-id "${server}" --memory 256 --security-group server \
-  --image docker.io/library/busybox:1.36 -- sh -c \
+  --image ghcr.io/gardenlinux/feos/test/busybox:1.36 -- sh -c \
   'mkdir -p /www && echo hello >/www/index.html && httpd -p 8080 -h /www && httpd -p 9090 -h /www && exec sleep 3600' \
   >/dev/null
 await "a pod without its group did not fail" bash -c "[ \"\$(in_node feosctl pod get ${server} | sed -n 's/^  State: //p')\" = FAILED ]"
@@ -285,7 +285,7 @@ in_node feosctl security-group put client --allow 'egress any to ::/0' \
   --allow 'egress any to 0.0.0.0/0' >/dev/null
 in_node feosctl pod start --wait "${server}" >/dev/null || fail "pod ${server} did not start with its group"
 in_node feosctl pod create --pod-id "${client}" --memory 256 --security-group client \
-  --metadata role=client --image docker.io/curlimages/curl:8.11.1 --wait -- sleep 3600 >/dev/null ||
+  --metadata role=client --image ghcr.io/gardenlinux/feos/test/curlimages/curl:8.11.1 --wait -- sleep 3600 >/dev/null ||
   fail "pod ${client} did not come up: $(in_node feosctl pod get "${client}")"
 if in_node feosctl security-group delete server 2>/dev/null; then
   fail "a group a pod names was deleted"
@@ -444,10 +444,10 @@ done
 in_node feosctl pod delete "${next}" >/dev/null
 log "a deleted pod takes its TAP device and its connections; the next pod got ${next_ipv4}, never used"
 
-in_node feosctl pod create --pod-id "${pod}" --image docker.io/library/busybox:1.36 \
+in_node feosctl pod create --pod-id "${pod}" --image ghcr.io/gardenlinux/feos/test/busybox:1.36 \
   -- sleep 3600 >/dev/null ||
   fail "a create of the same pod again failed"
-if in_node feosctl pod create --pod-id "${pod}" --image docker.io/library/alpine:3 >/dev/null 2>&1; then
+if in_node feosctl pod create --pod-id "${pod}" --image ghcr.io/gardenlinux/feos/test/alpine:3 >/dev/null 2>&1; then
   fail "a create of the pod with another spec went through"
 fi
 

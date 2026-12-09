@@ -36,7 +36,8 @@ pub mod pod_volume_tests;
 pub const PUBLIC_SERVER_ADDRESS: &str = "http://[::1]:1337";
 /// The pods' prefix: a ULA, as in labs.
 pub const POD_PREFIX: &str = "fd00:fe05:1::/64";
-pub const DEFAULT_TEST_CONTAINER_IMAGE_REF: &str = "docker.io/library/busybox:1.36";
+/// Docker Hub's busybox, copied as hack/test-images names it.
+pub const DEFAULT_TEST_CONTAINER_IMAGE_REF: &str = "ghcr.io/gardenlinux/feos/test/busybox:1.36";
 
 /// An image in a local registry, which the image test pulls: `make
 /// test-pods` pushes the guest there.
