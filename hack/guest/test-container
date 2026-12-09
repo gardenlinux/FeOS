@@ -318,11 +318,28 @@ wait_exit() {
   done
   fail "container $1 did not exit with $2: $(ctl container info "$1")"
 }
-# stdout and stderr go through pipes of their own (ADR 0026): the pauses
-# order their lines in the log.
-ctl container create --image-ref "${IMAGE}" --id exits \
-  -- sh -c 'echo one; sleep 0.2; echo two >&2; sleep 0.2; printf "three\nfour"; exit 7' >/dev/null
+wait_log() {
+  local _
+  for _ in $(seq 100); do
+    [ "$(ctl container logs "$1")" = "$(printf "$2")" ] && return 0
+    sleep 0.1
+  done
+  fail "the log of $1 is not $2: $(ctl container logs "$1")"
+}
+# stdout and stderr go through pipes of their own (ADR 0026), and the log
+# has their lines in the order they are read: each line is written once
+# the one before is in the log. A pause between them did not order them:
+# a reader that came to the pipes only after it, as under load, found
+# both lines there and took either first.
+ctl container create --image-ref "${IMAGE}" --id exits -- sh -c '
+  echo one; until [ -e /two ]; do sleep 0.05; done
+  echo two >&2; until [ -e /three ]; do sleep 0.05; done
+  printf "three\nfour"; exit 7' >/dev/null
 ctl container start exits >/dev/null
+wait_log exits 'one'
+ctl container exec exits -- touch /two
+wait_log exits 'one\ntwo'
+ctl container exec exits -- touch /three
 wait_exit exits 7
 grep -q "State: Stopped" <<<"$(ctl container info exits)" || fail "exited, not stopped"
 grep -q "Exit Code" <<<"$(ctl container info main)" && fail "a running container has an exit code"
