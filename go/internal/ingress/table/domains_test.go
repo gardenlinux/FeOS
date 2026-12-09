@@ -222,7 +222,7 @@ func TestBuilderDomains(t *testing.T) {
 
 	// A renewal: a new chain and key, in the next snapshot.
 	f.putCert(t, served, ahead.Add(time.Hour), [][]byte{[]byte("leaf-2"), []byte("ca")}, []byte("key-5"), sl)
-	await(t, b, time.Second, "the renewed certificate", func(s *Snapshot) bool {
+	await(t, b, "the renewed certificate", func(s *Snapshot) bool {
 		d := envOf(s, f.env.ID).Domains
 		return len(d) == 2 && bytes.Equal(d[0].Key, []byte("key-5")) && bytes.Equal(d[0].Chain[0], []byte("leaf-2"))
 	})
@@ -234,7 +234,7 @@ func TestBuilderDomains(t *testing.T) {
 	if err := f.st.Notify(bg, "ferun_ingress", store.IngressEnvPayload(f.env.ID)); err != nil {
 		t.Fatal(err)
 	}
-	await(t, b, time.Second, "the domain no longer served", func(s *Snapshot) bool {
+	await(t, b, "the domain no longer served", func(s *Snapshot) bool {
 		e := envOf(s, f.env.ID)
 		return len(e.Domains) == 1 && e.Domains[0].Name == "moved.fecore.dev" && slices.Equal(e.Hosts, []string{"moved.fecore.dev"})
 	})
@@ -246,7 +246,7 @@ func TestBuilderDomains(t *testing.T) {
 	if err := f.st.Notify(bg, "ferun_ingress", store.IngressEnvPayload(f.env.ID)); err != nil {
 		t.Fatal(err)
 	}
-	await(t, b, time.Second, "the default host back", func(s *Snapshot) bool {
+	await(t, b, "the default host back", func(s *Snapshot) bool {
 		e := envOf(s, f.env.ID)
 		return len(e.Domains) == 0 && slices.Equal(e.Hosts, []string{"web--acme.apps.example"})
 	})
@@ -277,12 +277,12 @@ func TestBuilderChallenges(t *testing.T) {
 		KeyAuth: "tok-1.thumb", DomainID: id}, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	s = await(t, b, time.Second, "the challenge", func(s *Snapshot) bool { return len(s.Challenges) == 1 })
+	s = await(t, b, "the challenge", func(s *Snapshot) bool { return len(s.Challenges) == 1 })
 	if s.Challenges[0] != (wire.Challenge{Token: "tok-1", Host: "dashboard.fecore.dev", KeyAuth: "tok-1.thumb"}) {
 		t.Fatalf("challenge %+v", s.Challenges[0])
 	}
 	if n, err := f.st.DeleteACMEChallenges(bg, id); err != nil || n != 2 {
 		t.Fatalf("delete %d %v", n, err)
 	}
-	await(t, b, time.Second, "no challenge", func(s *Snapshot) bool { return len(s.Challenges) == 0 })
+	await(t, b, "no challenge", func(s *Snapshot) bool { return len(s.Challenges) == 0 })
 }

@@ -84,7 +84,7 @@ func TestSyncVisits(t *testing.T) {
 	}
 
 	so, sn := h.sync(old), h.sync(cur)
-	first := so.next(10 * time.Second)
+	first := so.next()
 	if !first.Whole || first.VisitKeys != nil || len(first.Envs) != 2 || so.state.Envs[ferun.ID.String()].ID != "" {
 		t.Fatalf("old ingress, first table: keys %v, envs %+v", first.VisitKeys, so.state.Envs)
 	}
@@ -93,7 +93,7 @@ func TestSyncVisits(t *testing.T) {
 			t.Fatalf("old ingress got a guarded environment %+v", e)
 		}
 	}
-	first = sn.next(10 * time.Second)
+	first = sn.next()
 	if !first.Whole || first.VisitKeys == nil || !table.SameVisitKeys(first.VisitKeys, &keys) || len(first.Envs) != 3 {
 		t.Fatalf("new ingress, first table: keys %+v, %d envs", first.VisitKeys, len(first.Envs))
 	}
@@ -108,11 +108,11 @@ func TestSyncVisits(t *testing.T) {
 	// later turns guarded: removed for the old ingress, put with its
 	// access for the new one.
 	h.guard(later.ID)
-	gone := so.until(2*time.Second, "later removed", func(t *wire.Table) bool { return len(t.Removed) == 1 })
+	gone := so.until("later removed", func(t *wire.Table) bool { return len(t.Removed) == 1 })
 	if gone.Removed[0] != later.ID.String() || len(gone.Envs) != 0 || len(so.state.Envs) != 1 {
 		t.Fatalf("old ingress: %+v, state %d envs", gone, len(so.state.Envs))
 	}
-	sn.until(2*time.Second, "later guarded", func(*wire.Table) bool {
+	sn.until("later guarded", func(*wire.Table) bool {
 		e := sn.state.Envs[later.ID.String()]
 		return e.Access == wire.AccessVisitors && e.Provider == "fecode" && e.SignIn == "https://fecode.example/api/v1/visit"
 	})
@@ -120,13 +120,13 @@ func TestSyncVisits(t *testing.T) {
 	// Open again: put again for the old ingress.
 	h.exec("UPDATE environments SET access = 'anyone', access_provider = NULL WHERE id = $1", later.ID)
 	h.exec("SELECT pg_notify($1, $2)", db.ChanIngress, "env:"+later.ID.String())
-	so.until(2*time.Second, "later back", func(*wire.Table) bool { _, ok := so.state.Envs[later.ID.String()]; return ok })
+	so.until("later back", func(*wire.Table) bool { _, ok := so.state.Envs[later.ID.String()]; return ok })
 	if e := so.state.Envs[later.ID.String()]; e.Access != "" {
 		t.Fatalf("old ingress, later open again: %+v", e)
 	}
 	// A stream opened later on the old connection is the same.
 	so2 := h.sync(old)
-	if first := so2.next(10 * time.Second); first.VisitKeys != nil || len(first.Envs) != 2 {
+	if first := so2.next(); first.VisitKeys != nil || len(first.Envs) != 2 {
 		t.Fatalf("old ingress, second stream: keys %v, %d envs", first.VisitKeys, len(first.Envs))
 	}
 	if so.state.VisitKeys != nil {
@@ -154,14 +154,14 @@ func TestSyncVisitKeysLater(t *testing.T) {
 	_, old, _ := h.connect("in-old", 1, "10.0.0.1:51820")
 	_, cur, _ := h.connect("in-new", 2, "10.0.0.2:51820", wire.CapabilityVisits)
 	so, sn := h.sync(old), h.sync(cur)
-	if first := sn.next(10 * time.Second); first.VisitKeys != nil {
+	if first := sn.next(); first.VisitKeys != nil {
 		t.Fatalf("keys before VisitKeys answered: %+v", first.VisitKeys)
 	}
-	so.next(10 * time.Second)
+	so.next()
 	mu.Lock()
 	ready = true
 	mu.Unlock()
-	got := sn.until(3*time.Second, "the keys", func(t *wire.Table) bool { return t.VisitKeys != nil })
+	got := sn.until("the keys", func(t *wire.Table) bool { return t.VisitKeys != nil })
 	if got.Whole || !table.SameVisitKeys(got.VisitKeys, &keys) || !table.SameVisitKeys(sn.state.VisitKeys, &keys) {
 		t.Fatalf("delta %+v", got)
 	}

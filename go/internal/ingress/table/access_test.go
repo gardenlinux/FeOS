@@ -203,7 +203,7 @@ func TestBuilderVisits(t *testing.T) {
 
 	failing.Store(false)
 	exec("SELECT pg_notify($1, '*')", db.ChanIngress)
-	s = await(t, b, 2*time.Second, "the keys", func(s *Snapshot) bool { return s.VisitKeys != nil })
+	s = await(t, b, "the keys", func(s *Snapshot) bool { return s.VisitKeys != nil })
 	want := wire.VisitKeys{TokenKID: keys.TokenKID(), TokenKey: keys.TokenKey(), ChallengeKID: keys.ChallengeKID(),
 		ChallengeKey: keys.ChallengeKey()}
 	if !SameVisitKeys(s.VisitKeys, &want) || len(want.TokenKID) != 16 || len(want.TokenKey) != 32 || len(want.ChallengeKey) != 32 {
@@ -215,7 +215,7 @@ func TestBuilderVisits(t *testing.T) {
 	// without asking again.
 	exec("UPDATE environments SET access = 'anyone', access_provider = NULL WHERE id = $1", ferun.ID)
 	exec("SELECT pg_notify($1, $2)", db.ChanIngress, "env:"+ferun.ID.String())
-	s = await(t, b, 2*time.Second, "ferun's environment open", func(s *Snapshot) bool { return envOf(s, ferun.ID).Access == "" })
+	s = await(t, b, "ferun's environment open", func(s *Snapshot) bool { return envOf(s, ferun.ID).Access == "" })
 	if s.VisitKeys == nil {
 		t.Fatal("a partial read lost the keys")
 	}

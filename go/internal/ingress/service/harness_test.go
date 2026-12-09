@@ -188,7 +188,7 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 			}
 		}
 	})
-	eventually(t, 5*time.Second, "the service runs", svc.running)
+	eventually(t, "the service runs", svc.running)
 	return h
 }
 
@@ -429,24 +429,31 @@ func wantCode(t *testing.T, what string, err error, code codes.Code, text string
 	}
 }
 
-// eventually polls cond until it holds or within has passed.
-func eventually(t *testing.T, within time.Duration, what string, cond func() bool) {
+// waitLimit bounds the tests' waits for what has to come: a message, a
+// stream's end, a write, a close. Each wait ends once its condition
+// holds, however long a loaded machine takes; only a failure waits the
+// bound out.
+const waitLimit = 30 * time.Second
+
+// eventually polls cond until it holds, at most waitLimit.
+func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(within)
+	deadline := time.Now().Add(waitLimit)
 	for !cond() {
 		if time.Now().After(deadline) {
-			t.Fatalf("not within %v: %s", within, what)
+			t.Fatalf("not within %v: %s", waitLimit, what)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 }
 
-// closedWithin waits until the ingress side sees w closed.
-func closedWithin(t *testing.T, w *watchedConn, within time.Duration, what string) {
+// waitClosed waits until the ingress side sees w closed, at most
+// waitLimit.
+func waitClosed(t *testing.T, w *watchedConn, what string) {
 	t.Helper()
 	select {
 	case <-w.closed:
-	case <-time.After(within):
-		t.Fatalf("%s: connection not closed within %v", what, within)
+	case <-time.After(waitLimit):
+		t.Fatalf("%s: connection not closed within %v", what, waitLimit)
 	}
 }

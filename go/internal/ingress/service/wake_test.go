@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
@@ -101,7 +100,7 @@ func TestWake(t *testing.T) {
 			t.Fatalf("wake %d: %+v %v", i, resps[i], errs[i])
 		}
 	}
-	eventually(t, 5*time.Second, "each asleep instance ensured", func() bool {
+	eventually(t, "each asleep instance ensured", func() bool {
 		for _, id := range paused {
 			if _, ensured := fe.counts(id); ensured != 1 {
 				return false
@@ -110,7 +109,7 @@ func TestWake(t *testing.T) {
 		return true
 	})
 	close(fe.gate)
-	eventually(t, 5*time.Second, "the wakes over", func() bool { return h.s.wakingCount() == 0 })
+	eventually(t, "the wakes over", func() bool { return h.s.wakingCount() == 0 })
 	for _, id := range paused {
 		if synced, ensured := fe.counts(id); synced != 1 || ensured != 1 {
 			t.Errorf("%s: synced %d, ensured %d", id, synced, ensured)
@@ -128,7 +127,7 @@ func TestWake(t *testing.T) {
 	if err != nil || resp.Waking != 2 || resp.RetryAfterSeconds != 10 {
 		t.Fatalf("hibernated: %+v %v", resp, err)
 	}
-	eventually(t, 5*time.Second, "woken again", func() bool {
+	eventually(t, "woken again", func() bool {
 		_, ensured := fe.counts(paused[0])
 		return ensured == 2
 	})

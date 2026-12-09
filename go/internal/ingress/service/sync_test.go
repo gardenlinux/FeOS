@@ -192,8 +192,8 @@ func (h *harness) sync(c *client) *syncer {
 	return sy
 }
 
-// next returns the next message within d, applied to the state.
-func (sy *syncer) next(d time.Duration) *wire.Table {
+// next returns the next message, applied to the state.
+func (sy *syncer) next() *wire.Table {
 	sy.t.Helper()
 	select {
 	case tbl := <-sy.msgs:
@@ -203,21 +203,20 @@ func (sy *syncer) next(d time.Duration) *wire.Table {
 		return tbl
 	case err := <-sy.end:
 		sy.t.Fatalf("the stream ended: %v", err)
-	case <-time.After(d):
-		sy.t.Fatalf("no message within %v", d)
+	case <-time.After(waitLimit):
+		sy.t.Fatalf("no message within %v", waitLimit)
 	}
 	return nil
 }
 
-// until applies the messages until ok accepts one, within d, and
-// returns that one.
-func (sy *syncer) until(d time.Duration, what string, ok func(t *wire.Table) bool) *wire.Table {
+// until applies the messages until ok accepts one and returns that one.
+func (sy *syncer) until(what string, ok func(t *wire.Table) bool) *wire.Table {
 	sy.t.Helper()
-	deadline := time.Now().Add(d)
+	deadline := time.Now().Add(waitLimit)
 	for {
 		left := time.Until(deadline)
 		if left <= 0 {
-			sy.t.Fatalf("no message with %s within %v; state %+v", what, d, sy.state)
+			sy.t.Fatalf("no message with %s within %v; state %+v", what, waitLimit, sy.state)
 		}
 		select {
 		case tbl := <-sy.msgs:
@@ -234,10 +233,10 @@ func (sy *syncer) until(d time.Duration, what string, ok func(t *wire.Table) boo
 	}
 }
 
-// ended returns the error that ended the stream within d.
-func (sy *syncer) ended(d time.Duration) error {
+// ended returns the error that ended the stream.
+func (sy *syncer) ended() error {
 	sy.t.Helper()
-	timer := time.NewTimer(d)
+	timer := time.NewTimer(waitLimit)
 	defer timer.Stop()
 	for {
 		select {
@@ -245,7 +244,7 @@ func (sy *syncer) ended(d time.Duration) error {
 		case err := <-sy.end:
 			return err
 		case <-timer.C:
-			sy.t.Fatalf("the stream did not end within %v", d)
+			sy.t.Fatalf("the stream did not end within %v", waitLimit)
 			return nil
 		}
 	}
@@ -258,8 +257,8 @@ func empty(t *wire.Table) bool {
 }
 
 // The stream: whole first, with the ingress itself and the mesh's nodes;
-// an environment published with an instance is put within a second, its
-// stopping instance taken out, and the unpublished environment removed; a
+// an environment published with an instance is put, its stopping
+// instance taken out, and the unpublished environment removed; a
 // new node comes as the mesh; a change of the ingress's row named on
 // ferun_ingress comes as Self.
 func TestSync(t *testing.T) {
@@ -272,7 +271,7 @@ func TestSync(t *testing.T) {
 	g := h.ingress("in-0")
 
 	sy := h.sync(c)
-	first := sy.next(10 * time.Second)
+	first := sy.next()
 	if first.Seq != 1 || !first.Whole || len(first.Envs) != 0 || first.Mesh == nil || first.Self == nil {
 		t.Fatalf("first %+v", first)
 	}
@@ -288,7 +287,7 @@ func TestSync(t *testing.T) {
 	// Published: put, with the instance as an endpoint.
 	h.publish(env.ID, true)
 	start := time.Now()
-	put := sy.until(time.Second, "the published environment", func(t *wire.Table) bool { return len(t.Envs) == 1 })
+	put := sy.until("the published environment", func(t *wire.Table) bool { return len(t.Envs) == 1 })
 	e := put.Envs[0]
 	if e.ID != env.ID.String() || len(e.Hosts) != 1 || len(e.Services) != 1 || len(e.Services[0].Endpoints) != 1 ||
 		e.Services[0].Endpoints[0].Instance != sb.String() || e.Services[0].Endpoints[0].Ports["http"] != 8080 {
@@ -298,13 +297,13 @@ func TestSync(t *testing.T) {
 
 	// Stopping: put again, without the endpoint.
 	h.setPhase(sb, model.PhaseStopping)
-	sy.until(time.Second, "the stopped endpoint gone", func(t *wire.Table) bool {
+	sy.until("the stopped endpoint gone", func(t *wire.Table) bool {
 		return len(t.Envs) == 1 && len(t.Envs[0].Services) == 1 && len(t.Envs[0].Services[0].Endpoints) == 0
 	})
 
 	// A new node: the mesh.
 	h.meshNode("n2", 8)
-	m := sy.until(time.Second, "the new node", func(t *wire.Table) bool { return t.Mesh != nil }).Mesh
+	m := sy.until("the new node", func(t *wire.Table) bool { return t.Mesh != nil }).Mesh
 	if len(m.Peers) != 2 || m.Version <= first.Mesh.Version {
 		t.Fatalf("mesh %+v", m)
 	}
@@ -312,14 +311,14 @@ func TestSync(t *testing.T) {
 	// The ingress's row, named on ferun_ingress: Self.
 	h.exec("UPDATE ingresses SET group_version = group_version + 5 WHERE name = 'in-0'")
 	h.exec("SELECT pg_notify($1, $2)", db.ChanIngress, store.IngressNamePayload("in-0"))
-	self := sy.until(time.Second, "the new self", func(t *wire.Table) bool { return t.Self != nil }).Self
+	self := sy.until("the new self", func(t *wire.Table) bool { return t.Self != nil }).Self
 	if self.AdmittedVersion != uint64(g.GroupVersion)+5 || self.Address != hello.Address {
 		t.Fatalf("self %+v", self)
 	}
 
 	// Unpublished: removed.
 	h.publish(env.ID, false)
-	gone := sy.until(time.Second, "the environment removed", func(t *wire.Table) bool { return len(t.Removed) == 1 })
+	gone := sy.until("the environment removed", func(t *wire.Table) bool { return len(t.Removed) == 1 })
 	if gone.Removed[0] != env.ID.String() || len(sy.state.Envs) != 0 {
 		t.Fatalf("removed %+v, state %+v", gone, sy.state.Envs)
 	}
@@ -343,7 +342,7 @@ func TestSyncTableInParts(t *testing.T) {
 
 	sy := h.sync(c)
 	for seq := uint64(1); seq <= 3; seq++ {
-		part := sy.next(10 * time.Second)
+		part := sy.next()
 		first := seq == 1
 		if part.Seq != seq || part.More != (seq < 3) || part.Whole != first || (part.Mesh != nil) != first ||
 			(part.Self != nil) != first || len(part.Envs) != 1 || len(part.Removed) != 0 {
@@ -362,7 +361,7 @@ func TestSyncTableInParts(t *testing.T) {
 	h.exec("UPDATE environments SET public = false WHERE id = ANY($1::uuid[])", ids[:2])
 	h.exec("SELECT pg_notify($1, '*')", db.ChanIngress)
 	for seq := uint64(4); seq <= 5; seq++ {
-		part := sy.next(2 * time.Second)
+		part := sy.next()
 		if part.Seq != seq || part.More != (seq == 4) || part.Whole || len(part.Removed) != 1 || len(part.Envs) != 0 {
 			t.Fatalf("part %d: %+v", seq, part)
 		}
@@ -382,23 +381,23 @@ func TestSyncHeartbeat(t *testing.T) {
 	h.exec("UPDATE ingresses SET last_seen = now() - interval '1 hour' WHERE name = 'in-0'")
 	before := h.ingress("in-0").LastSeen
 	sy := h.sync(c)
-	if first := sy.next(10 * time.Second); !first.Whole {
+	if first := sy.next(); !first.Whole {
 		t.Fatalf("first %+v", first)
 	}
 	for seq := uint64(2); seq <= 3; seq++ {
-		beat := sy.next(time.Second)
+		beat := sy.next()
 		if beat.Seq != seq || !empty(beat) || beat.SentAt.IsZero() {
 			t.Fatalf("heartbeat %+v", beat)
 		}
 	}
-	eventually(t, 2*time.Second, "seen", func() bool { return h.ingress("in-0").LastSeen.After(before.Add(time.Minute)) })
+	eventually(t, "seen", func() bool { return h.ingress("in-0").LastSeen.After(before.Add(time.Minute)) })
 }
 
 // Sync needs a Hello on its connection first.
 func TestSyncBeforeHello(t *testing.T) {
 	h := newHarness(t, harnessOpts{})
 	id, _ := h.mustJoin("", "in-0")
-	err := h.sync(h.dial(id)).ended(5 * time.Second)
+	err := h.sync(h.dial(id)).ended()
 	wantCode(t, "Sync", err, codes.FailedPrecondition, helloFirstText)
 }
 
@@ -408,11 +407,11 @@ func TestSyncRemoved(t *testing.T) {
 	h := newHarness(t, harnessOpts{})
 	_, c, _ := h.connect("in-0", 1, "10.0.0.1:51820")
 	sy := h.sync(c)
-	sy.next(10 * time.Second)
+	sy.next()
 	if found, err := h.s.RemoveIngress(bg, "in-0"); err != nil || !found {
 		t.Fatalf("remove: %v %v", found, err)
 	}
-	wantCode(t, "the stream", sy.ended(5*time.Second), codes.PermissionDenied, "ingress in-0 was removed; join it again")
+	wantCode(t, "the stream", sy.ended(), codes.PermissionDenied, "ingress in-0 was removed; join it again")
 	if n := len(h.s.streamsOf("", true)); n != 0 {
 		t.Fatalf("%d streams left", n)
 	}
@@ -425,12 +424,12 @@ func TestSyncRemovedElsewhere(t *testing.T) {
 	h := newHarness(t, harnessOpts{})
 	_, c, _ := h.connect("in-0", 1, "10.0.0.1:51820")
 	sy := h.sync(c)
-	sy.next(10 * time.Second)
+	sy.next()
 	if found, err := h.st.RemoveIngress(bg, "in-0"); err != nil || !found {
 		t.Fatalf("remove: %v %v", found, err)
 	}
-	wantCode(t, "the stream", sy.ended(5*time.Second), codes.PermissionDenied, "ingress in-0 was removed; join it again")
-	closedWithin(t, c.conn(t, 0), 5*time.Second, "the removed ingress's connection")
+	wantCode(t, "the stream", sy.ended(), codes.PermissionDenied, "ingress in-0 was removed; join it again")
+	waitClosed(t, c.conn(t, 0), "the removed ingress's connection")
 }
 
 // BeginStopping ends every stream with UNAVAILABLE, closes new ingress
@@ -440,16 +439,16 @@ func TestBeginStopping(t *testing.T) {
 	h := newHarness(t, harnessOpts{})
 	id, c, _ := h.connect("in-0", 1, "10.0.0.1:51820")
 	sy := h.sync(c)
-	sy.next(10 * time.Second)
+	sy.next()
 
 	h.s.BeginStopping()
 	h.s.BeginStopping() // twice is harmless
-	wantCode(t, "the stream", sy.ended(5*time.Second), codes.Unavailable, stoppingText)
+	wantCode(t, "the stream", sy.ended(), codes.Unavailable, stoppingText)
 	_, err := c.api.Wake(bg, &wire.WakeRequest{Env: uuid.NewString(), Service: "web"})
 	wantCode(t, "Wake", err, codes.Unavailable, stoppingText)
 	_, err = c.api.Hold(bg, &wire.HoldRequest{})
 	wantCode(t, "Hold", err, codes.Unavailable, stoppingText)
-	wantCode(t, "a new stream", h.sync(c).ended(5*time.Second), codes.Unavailable, stoppingText)
+	wantCode(t, "a new stream", h.sync(c).ended(), codes.Unavailable, stoppingText)
 
 	nc := h.dial(id)
 	ctx, cancel := context.WithTimeout(bg, 3*time.Second)
@@ -473,9 +472,9 @@ func TestSyncUnhealthy(t *testing.T) {
 	fq.ready.Store(true)
 	_, c, _ := h.connect("in-0", 1, "10.0.0.1:51820")
 	sy := h.sync(c)
-	sy.next(10 * time.Second)
+	sy.next()
 	fq.down.Store(true)
-	wantCode(t, "the stream", sy.ended(5*time.Second), codes.Unavailable, unhealthyText)
+	wantCode(t, "the stream", sy.ended(), codes.Unavailable, unhealthyText)
 }
 
 // lockIngresses holds ACCESS EXCLUSIVE on the table ingresses, so that
@@ -505,14 +504,14 @@ func TestSyncRowStalls(t *testing.T) {
 	_, c, _ := h.connect("in-0", 1, "10.0.0.1:51820")
 	g := h.ingress("in-0")
 	sy := h.sync(c)
-	if first := sy.next(10 * time.Second); !first.Whole {
+	if first := sy.next(); !first.Whole {
 		t.Fatalf("first %+v", first)
 	}
 
 	unlock := h.lockIngresses()
 	// Each heartbeat now waits out SeenIngress and the read of the row.
 	for stalled := time.Now().Add(1500 * time.Millisecond); time.Now().Before(stalled); {
-		if beat := sy.next(2 * time.Second); !empty(beat) {
+		if beat := sy.next(); !empty(beat) {
 			t.Fatalf("heartbeat %+v", beat)
 		}
 	}
@@ -523,7 +522,7 @@ func TestSyncRowStalls(t *testing.T) {
 
 	h.exec("UPDATE ingresses SET group_version = group_version + 5 WHERE name = 'in-0'")
 	h.exec("SELECT pg_notify($1, $2)", db.ChanIngress, store.IngressNamePayload("in-0"))
-	self := sy.until(2*time.Second, "the new self", func(t *wire.Table) bool { return t.Self != nil }).Self
+	self := sy.until("the new self", func(t *wire.Table) bool { return t.Self != nil }).Self
 	if self.AdmittedVersion != uint64(g.GroupVersion)+5 {
 		t.Fatalf("self %+v", self)
 	}

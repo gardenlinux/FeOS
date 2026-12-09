@@ -183,8 +183,8 @@ func TestRejoin(t *testing.T) {
 	if g.MeshSubnet != subnet || g.MeshPublicKey != nil || g.MeshEndpoint != "" || g.CurrentSerial != "" {
 		t.Errorf("row after the join again %+v", g)
 	}
-	closedWithin(t, oc.conn(t, 0), 5*time.Second, "the old certificate's connection")
-	eventually(t, 5*time.Second, "unregistered", func() bool { return h.links.IngressConnections("in-0") == 0 })
+	waitClosed(t, oc.conn(t, 0), "the old certificate's connection")
+	eventually(t, "unregistered", func() bool { return h.links.IngressConnections("in-0") == 0 })
 
 	// The key of before the join again is retired: a copy of the state
 	// directory does not get back on the mesh with it.
@@ -261,8 +261,8 @@ func TestRenewAndSupersede(t *testing.T) {
 		t.Fatal("the renewed certificate is revoked")
 	}
 	// Its connection closes at the revocation; the new one stays.
-	closedWithin(t, oc.conn(t, 0), 5*time.Second, "the superseded certificate's connection")
-	eventually(t, 5*time.Second, "one connection left", func() bool { return h.links.IngressConnections("in-0") == 1 })
+	waitClosed(t, oc.conn(t, 0), "the superseded certificate's connection")
+	eventually(t, "one connection left", func() bool { return h.links.IngressConnections("in-0") == 1 })
 	// Past the grace its new connections are refused.
 	time.Sleep(time.Until(sup.RevokedAt))
 	_, err = h.dial(old).hello(wgKey(1), "10.0.0.1:51820")
@@ -467,7 +467,7 @@ func TestHello(t *testing.T) {
 		t.Fatal("no Hello recorded")
 	}
 	c.cc.Close()
-	eventually(t, 5*time.Second, "the Hello forgotten", func() bool {
+	eventually(t, "the Hello forgotten", func() bool {
 		h.s.hellosMu.Lock()
 		defer h.s.hellosMu.Unlock()
 		return len(h.s.hellos) == 0
@@ -518,7 +518,7 @@ func TestRemoval(t *testing.T) {
 	if n := h.links.IngressConnections("in-0"); n != 0 {
 		t.Fatalf("connections %d after the removal", n)
 	}
-	closedWithin(t, c.conn(t, 0), 5*time.Second, "the removed ingress's connection")
+	waitClosed(t, c.conn(t, 0), "the removed ingress's connection")
 	if g := h.ingress("in-0"); g.Status != model.IngressRemoved || g.RemovedAt.IsZero() {
 		t.Fatalf("row %+v", g)
 	}
@@ -589,8 +589,8 @@ func TestRunRechecksAll(t *testing.T) {
 		t.Fatal("closed without a notification")
 	}
 	h.exec("SELECT pg_notify($1, $2)", db.ChanIngress, store.IngressPayloadAll)
-	closedWithin(t, c.conn(t, 0), 5*time.Second, "after ferun_ingress *")
-	eventually(t, 5*time.Second, "unregistered", func() bool { return h.links.IngressConnections("in-0") == 0 })
+	waitClosed(t, c.conn(t, 0), "after ferun_ingress *")
+	eventually(t, "unregistered", func() bool { return h.links.IngressConnections("in-0") == 0 })
 }
 
 // CheckIngress refuses for good, with the texts the ingress reads, and

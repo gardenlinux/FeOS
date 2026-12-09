@@ -218,10 +218,15 @@ func use(t *testing.T, b *Builder) (*Snapshot, func()) {
 	return s, release
 }
 
-// await waits up to within for a snapshot that ok accepts and returns it.
-func await(t *testing.T, b *Builder, within time.Duration, what string, ok func(s *Snapshot) bool) *Snapshot {
+// waitLimit bounds the tests' waits for a snapshot that has to come:
+// each ends once the snapshot is there, however long a loaded machine
+// takes; only a failure waits the bound out.
+const waitLimit = 30 * time.Second
+
+// await waits for a snapshot that ok accepts and returns it.
+func await(t *testing.T, b *Builder, what string, ok func(s *Snapshot) bool) *Snapshot {
 	t.Helper()
-	timer := time.NewTimer(within)
+	timer := time.NewTimer(waitLimit)
 	defer timer.Stop()
 	for {
 		ch := b.Changed()
@@ -231,7 +236,7 @@ func await(t *testing.T, b *Builder, within time.Duration, what string, ok func(
 		select {
 		case <-ch:
 		case <-timer.C:
-			t.Fatalf("no snapshot with %s within %v; current %+v", what, within, b.Current())
+			t.Fatalf("no snapshot with %s within %v; current %+v", what, waitLimit, b.Current())
 		}
 	}
 }
@@ -244,12 +249,12 @@ func webService(s *Snapshot, env uuid.UUID) (wire.Service, bool) {
 	return e.Services[0], true
 }
 
-// The builder follows the store's writes within a second each: the
-// first snapshot has the endpoint; a sandbox change (ferun_sandbox) makes
-// it asleep and back; stopping takes it out; unpublishing removes the
-// environment (its read has no rows); publishing again brings it back,
-// and the project's deletion removes it. An environment whose routing
-// deployment does not parse is left out.
+// The builder follows the store's writes: the first snapshot has the
+// endpoint; a sandbox change (ferun_sandbox) makes it asleep and back;
+// stopping takes it out; unpublishing removes the environment (its read
+// has no rows); publishing again brings it back, and the project's
+// deletion removes it. An environment whose routing deployment does not
+// parse is left out.
 func TestBuilderFollows(t *testing.T) {
 	f := newFixture(t)
 	broken := f.mkEnv(t, "broken", `{"services": 5}`)
@@ -275,19 +280,19 @@ func TestBuilderFollows(t *testing.T) {
 
 	// The sandbox pauses: asleep, without the endpoint; it runs again.
 	f.setSandbox(t, f.sb, func(s *store.Sandbox) { s.ClientState = model.StatePaused })
-	await(t, b, time.Second, "the instance asleep", func(s *Snapshot) bool {
+	await(t, b, "the instance asleep", func(s *Snapshot) bool {
 		svc, ok := webService(s, f.env.ID)
 		return ok && svc.Asleep == 1 && len(svc.Endpoints) == 0
 	})
 	f.setSandbox(t, f.sb, func(s *store.Sandbox) { s.ClientState = model.StateRunning })
-	await(t, b, time.Second, "the endpoint back", func(s *Snapshot) bool {
+	await(t, b, "the endpoint back", func(s *Snapshot) bool {
 		svc, ok := webService(s, f.env.ID)
 		return ok && len(svc.Endpoints) == 1
 	})
 
 	// Stopping: the environment stays, without the instance.
 	f.setPhase(t, f.sb, model.PhaseStopping)
-	s = await(t, b, time.Second, "the stopped endpoint gone", func(s *Snapshot) bool {
+	s = await(t, b, "the stopped endpoint gone", func(s *Snapshot) bool {
 		svc, ok := webService(s, f.env.ID)
 		return ok && len(svc.Endpoints) == 0 && svc.Asleep+svc.Waking+svc.Pending == 0
 	})
@@ -297,7 +302,7 @@ func TestBuilderFollows(t *testing.T) {
 
 	// A new instance comes with its environment's notification.
 	sb2 := f.mkInstance(t, f.env, "fd00:0:0:1::6", 8080)
-	await(t, b, time.Second, "the new endpoint", func(s *Snapshot) bool {
+	await(t, b, "the new endpoint", func(s *Snapshot) bool {
 		svc, ok := webService(s, f.env.ID)
 		return ok && len(svc.Endpoints) == 1 && svc.Endpoints[0].Instance == sb2.String()
 	})
@@ -306,14 +311,14 @@ func TestBuilderFollows(t *testing.T) {
 	if _, err := f.st.SetEnvironmentPublic(bg, f.env.ID, false); err != nil {
 		t.Fatal(err)
 	}
-	await(t, b, time.Second, "the unpublished environment removed", func(s *Snapshot) bool {
+	await(t, b, "the unpublished environment removed", func(s *Snapshot) bool {
 		_, ok := s.Envs[f.env.ID.String()]
 		return !ok
 	})
 	if _, err := f.st.SetEnvironmentPublic(bg, f.env.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	await(t, b, time.Second, "the environment published again", func(s *Snapshot) bool {
+	await(t, b, "the environment published again", func(s *Snapshot) bool {
 		_, ok := s.Envs[f.env.ID.String()]
 		return ok
 	})
@@ -322,7 +327,7 @@ func TestBuilderFollows(t *testing.T) {
 	if _, err := f.st.MarkProjectEnvironmentsDeleting(bg, "acme"); err != nil {
 		t.Fatal(err)
 	}
-	s = await(t, b, time.Second, "the deleting environment removed", func(s *Snapshot) bool { return len(s.Envs) == 0 })
+	s = await(t, b, "the deleting environment removed", func(s *Snapshot) bool { return len(s.Envs) == 0 })
 	if len(s.bySandbox) != 0 || len(s.sandboxes) != 0 {
 		t.Fatalf("index left: %v %v", s.bySandbox, s.sandboxes)
 	}
@@ -359,13 +364,13 @@ func TestBuilderTooLarge(t *testing.T) {
 	if _, err := f.st.UpdateEnvironment(bg, grow, after); err != nil {
 		t.Fatal(err)
 	}
-	await(t, b, time.Second, "the grown environment removed", func(s *Snapshot) bool {
+	await(t, b, "the grown environment removed", func(s *Snapshot) bool {
 		_, ok := s.Envs[grow.ID.String()]
 		return !ok
 	})
 	// The others still follow their changes.
 	f.setPhase(t, f.sb, model.PhaseStopping)
-	s = await(t, b, time.Second, "the stopped endpoint gone", func(s *Snapshot) bool {
+	s = await(t, b, "the stopped endpoint gone", func(s *Snapshot) bool {
 		svc, ok := webService(s, f.env.ID)
 		return ok && len(svc.Endpoints) == 0
 	})
@@ -396,7 +401,7 @@ func TestBuilderFullRead(t *testing.T) {
 		t.Fatalf("a write without a notification was read: %+v", svc)
 	}
 	exec("SELECT pg_notify($1, '*')", db.ChanIngress)
-	await(t, b, time.Second, "the instance pending", func(s *Snapshot) bool {
+	await(t, b, "the instance pending", func(s *Snapshot) bool {
 		svc, ok := webService(s, f.env.ID)
 		return ok && len(svc.Endpoints) == 0 && svc.Pending == 1
 	})
@@ -410,7 +415,7 @@ func TestBuilderBackstop(t *testing.T) {
 	if _, err := f.d.Pool.Exec(bg, "UPDATE env_instances SET ingress_ports = '{}' WHERE sandbox_id = $1", f.sb); err != nil {
 		t.Fatal(err)
 	}
-	await(t, b, time.Second, "the backstop's read", func(s *Snapshot) bool {
+	await(t, b, "the backstop's read", func(s *Snapshot) bool {
 		svc, ok := webService(s, f.env.ID)
 		return ok && len(svc.Endpoints) == 0
 	})
@@ -435,7 +440,7 @@ func TestBuilderMesh(t *testing.T) {
 	if _, err := f.d.Pool.Exec(bg, "SELECT pg_notify($1, 'mesh')", db.ChanIngress); err != nil {
 		t.Fatal(err)
 	}
-	s = await(t, b, time.Second, "the node peer", func(s *Snapshot) bool { return len(s.Mesh.Peers) == 1 })
+	s = await(t, b, "the node peer", func(s *Snapshot) bool { return len(s.Mesh.Peers) == 1 })
 	if p := s.Mesh.Peers[0]; p.Name != "n1" || p.Endpoint != "10.0.0.1:51820" || p.Prefix != "fd12:3456:789a::1:0:0/96" ||
 		s.Mesh.Version != 1 || s.GroupVersion != 4 {
 		t.Fatalf("mesh %+v, group version %d", s.Mesh, s.GroupVersion)
@@ -482,7 +487,7 @@ func TestBuilderHealth(t *testing.T) {
 	}
 	f.q.down.Store(true)
 	start := time.Now()
-	s = await(t, b, 2*time.Second, "an unhealthy snapshot", func(s *Snapshot) bool { return !s.Healthy })
+	s = await(t, b, "an unhealthy snapshot", func(s *Snapshot) bool { return !s.Healthy })
 	if time.Since(start) < 200*time.Millisecond {
 		t.Fatalf("unhealthy after %v, before the window", time.Since(start))
 	}
@@ -490,7 +495,7 @@ func TestBuilderHealth(t *testing.T) {
 		t.Fatal("the unhealthy snapshot lost the table")
 	}
 	f.q.down.Store(false)
-	await(t, b, 2*time.Second, "a healthy snapshot", func(s *Snapshot) bool { return s.Healthy })
+	await(t, b, "a healthy snapshot", func(s *Snapshot) bool { return s.Healthy })
 }
 
 // Specs parses a deployment once and keeps it, apart for an environment

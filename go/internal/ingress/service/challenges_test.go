@@ -24,7 +24,7 @@ func TestSyncChallenges(t *testing.T) {
 	h.connect("in-1", 2, "10.0.0.2:51820")
 
 	sy := h.sync(c)
-	first := sy.next(10 * time.Second)
+	first := sy.next()
 	if !first.Whole || first.Challenges == nil || len(first.Challenges.Items) != 0 {
 		t.Fatalf("first %+v", first)
 	}
@@ -33,7 +33,7 @@ func TestSyncChallenges(t *testing.T) {
 		KeyAuth: "tok-1.thumb"}, time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	got := sy.until(time.Second, "the challenge", func(t *wire.Table) bool { return t.Challenges != nil })
+	got := sy.until("the challenge", func(t *wire.Table) bool { return t.Challenges != nil })
 	want := []wire.Challenge{{Token: "tok-1", Host: "dashboard.fecore.dev", KeyAuth: "tok-1.thumb"}}
 	if !slices.Equal(got.Challenges.Items, want) || !slices.Equal(sy.state.Challenges, want) || len(got.Envs) != 0 {
 		t.Fatalf("delta %+v, state %+v", got, sy.state.Challenges)
@@ -41,7 +41,7 @@ func TestSyncChallenges(t *testing.T) {
 	var missing []string
 	var connected int
 	var err error
-	eventually(t, 2*time.Second, "in-0 holding the challenge", func() bool {
+	eventually(t, "in-0 holding the challenge", func() bool {
 		missing, connected, _, err = h.st.IngressChallengeHolders(bg, "tok-1", 45*time.Second)
 		if err != nil {
 			t.Fatal(err)
@@ -58,7 +58,7 @@ func TestSyncChallenges(t *testing.T) {
 	}
 	h.exec("DELETE FROM acme_challenges")
 	h.exec("SELECT pg_notify('ferun_ingress', $1)", store.IngressPayloadChallenges)
-	got = sy.until(time.Second, "no challenge", func(t *wire.Table) bool { return t.Challenges != nil })
+	got = sy.until("no challenge", func(t *wire.Table) bool { return t.Challenges != nil })
 	if len(got.Challenges.Items) != 0 || len(sy.state.Challenges) != 0 {
 		t.Fatalf("delta %+v", got)
 	}

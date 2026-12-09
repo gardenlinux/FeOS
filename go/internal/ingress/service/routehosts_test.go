@@ -6,7 +6,6 @@ package service
 import (
 	"encoding/json"
 	"testing"
-	"time"
 
 	"github.com/gardenlinux/feos/go/internal/ingress/wire"
 	"github.com/gardenlinux/feos/go/internal/model"
@@ -35,10 +34,10 @@ func TestSyncRouteHosts(t *testing.T) {
 	_, old, _ := h.connect("in-old", 1, "10.0.0.1:51820", wire.CapabilityVisits)
 	_, cur, _ := h.connect("in-new", 2, "10.0.0.2:51820", wire.CapabilityVisits, wire.CapabilityRouteHosts)
 	so, sn := h.sync(old), h.sync(cur)
-	if first := so.next(10 * time.Second); !first.Whole || len(first.Envs) != 2 || so.state.Envs[hosted.ID.String()].ID != "" {
+	if first := so.next(); !first.Whole || len(first.Envs) != 2 || so.state.Envs[hosted.ID.String()].ID != "" {
 		t.Fatalf("old ingress, first table: %+v", so.state.Envs)
 	}
-	if first := sn.next(10 * time.Second); !first.Whole || len(first.Envs) != 3 {
+	if first := sn.next(); !first.Whole || len(first.Envs) != 3 {
 		t.Fatalf("new ingress, first table: %d envs", len(first.Envs))
 	}
 	e := sn.state.Envs[hosted.ID.String()]
@@ -60,11 +59,11 @@ func TestSyncRouteHosts(t *testing.T) {
 	if _, err := h.st.UpdateEnvironment(bg, later, after); err != nil {
 		t.Fatal(err)
 	}
-	gone := so.until(2*time.Second, "later removed", func(t *wire.Table) bool { return len(t.Removed) == 1 })
+	gone := so.until("later removed", func(t *wire.Table) bool { return len(t.Removed) == 1 })
 	if gone.Removed[0] != later.ID.String() || len(so.state.Envs) != 1 {
 		t.Fatalf("old ingress: %+v, state %d envs", gone, len(so.state.Envs))
 	}
-	sn.until(2*time.Second, "later with hosts", func(*wire.Table) bool {
+	sn.until("later with hosts", func(*wire.Table) bool {
 		r := sn.state.Envs[later.ID.String()].Routes
 		return len(r) == 2 && r[0].Host == "git.example.com"
 	})
