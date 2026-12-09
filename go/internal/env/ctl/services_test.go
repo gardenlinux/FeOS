@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -806,6 +807,38 @@ func (p *busyPorts) DialPod(ctx context.Context, l model.Lease, port int) (net.C
 		return nil, ports.ErrProbeBusy
 	}
 	return p.Ports.DialPod(ctx, l, port)
+}
+
+// Without a readiness check, an instance and an attached service are ready
+// once they have run the steady time, and stay ready while they run: the
+// looks after that count no failure. The first ones did, with the detail
+// "starting", as the steady time began anew with the phase class up.
+func TestReadyWithoutCheck(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not installed; the process scripts need it")
+	}
+	h := newHarness(t, options{})
+	n1 := h.addNode("n1")
+	hostProcessesPerPod(n1, t.TempDir())
+	sb := h.sandbox()
+	env := h.newEnv("dev")
+	r1 := h.apply(env.ID, fmt.Sprintf(`{"services":{"api":{"image":%q,"ports":[{"name":"http","port":8080}]},
+		"web":{"runtime":"attached","sandbox":%q,"command":["sleep","120"]}}}`, testImage, sb.ID))
+	h.waitDeployment(env.ID, r1, model.DeploymentDeployed, 60*time.Second)
+	never(t, 3*time.Second, "a failure of a ready service without a check", func() bool {
+		a, err := h.st.GetAttached(bg, env.ID, "web")
+		if err != nil || a.Phase != model.PhaseReady || a.ProbeFailures != 0 || a.Detail != "" {
+			t.Logf("attached %+v %v", a, err)
+			return true
+		}
+		for _, r := range h.rows(env.ID) {
+			if i := r.Instance; i.Phase != model.PhaseReady || i.ProbeFailures != 0 || i.Detail != "" {
+				t.Logf("instance %+v", i)
+				return true
+			}
+		}
+		return false
+	})
 }
 
 // A check that finds every probe slot of its sandbox taken has no verdict

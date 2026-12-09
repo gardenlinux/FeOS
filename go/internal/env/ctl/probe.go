@@ -103,12 +103,16 @@ var errNoVerdict = errors.New("no verdict")
 // runCheck runs a readiness check against the lease's pod: http (a GET
 // over a port-forward, 200..399), tcp (a port-forward answered), exec
 // (exit 0 in the main container); none: ready once it has run steadyAfter
-// since it was first seen. A check without a verdict answers why
+// since it was first seen starting, and from then on while it runs (up:
+// its phase is ready or unready). A check without a verdict answers why
 // errNoVerdict.Error().
-func (c *Controller) runCheck(ctx context.Context, l model.Lease, chk check, seen seenState) (bool, string) {
+func (c *Controller) runCheck(ctx context.Context, l model.Lease, chk check, seen seenState, up bool) (bool, string) {
 	switch chk.kind {
 	case "":
-		if time.Since(seen.since) >= c.t.steadyAfter {
+		// An instance that is up passed its steady time while it started:
+		// the seen state of its phase class, new since it became ready, is
+		// no new start.
+		if up || time.Since(seen.since) >= c.t.steadyAfter {
 			return true, ""
 		}
 		return false, "starting"
@@ -329,7 +333,7 @@ func (c *Controller) probeInstance(ctx context.Context, v *view, r store.EnvInst
 	chk := c.instanceCheck(v, inst)
 	seen, due := c.seenDue(sb.ID.String(), fmt.Sprintf("%s/%d/%s", sb.Incarnation, inst.Restarts, class), chk)
 	if due {
-		ok, why := c.runCheck(ctx, lease(sb), chk, seen)
+		ok, why := c.runCheck(ctx, lease(sb), chk, seen, class == "up")
 		if !ok && inst.Kind == spec.KindAddon {
 			why = redact(why, c.addonSecrets(ctx, v, inst.Object))
 		}

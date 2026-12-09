@@ -804,7 +804,7 @@ func (c *Controller) attachedReadiness(ctx context.Context, p *attachedPlan, l m
 	if !due {
 		return
 	}
-	ok, why := c.runCheck(ctx, l, p.check, seen)
+	ok, why := c.runCheck(ctx, l, p.check, seen, class == "up")
 	if ok || why != errNoVerdict.Error() {
 		applyCheck(ok, why, p.check, now, &after.Phase, &after.ReadySince, &after.ProbeFailures, &after.Detail)
 	}
