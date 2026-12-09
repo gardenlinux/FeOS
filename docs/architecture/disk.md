@@ -63,7 +63,9 @@ top      a sparse file: what the pod wrote since
 - Reads go top first, then down the chain: a chunk is read from the
   cache, fetched from the object store into it when missing, or zero.
   The reads of a chunk share its fetch; a fetch that fails fails each of
-  them with `EIO`, so that none waits on and the device can stop.
+  them with `EIO`, so that none waits on and the device can stop. A fetch
+  is answered within 4 minutes, as a failure if the object store did not
+  answer by then, and also when its task fails without an answer.
   Writes go to the top. Discards and write-zeroes write zeroes into the
   top.
 - Layers are cut into 64 KiB chunks (memory layers into 256 KiB ones),
@@ -74,7 +76,13 @@ top      a sparse file: what the pod wrote since
   which is why a discard writes zeroes and never punches a hole.
 - `ImportBase(path)` seals a raw image into an L0; an image whose name
   ends in `.zst` is unpacked first, sparse, into `staging/`.
-- `StopDisk` stops the device and keeps the top. `OpenDisk(pod)` starts it
+- `StopDisk` stops the device and keeps the top. The driver's stop waits,
+  uninterruptibly, until diskd answered every request it took, and a
+  request diskd held for good would wedge it, diskd and the microVM that
+  waits for the same read: so the reads that wait for a fetch end first,
+  in `EIO`, and a device that still holds a request after 10 seconds is
+  not stopped but stays up, and `StopDisk` fails (`UNAVAILABLE`), to be
+  asked again. `OpenDisk(pod)` starts it
   again over the same chain and top, or returns it if it runs;
   `OpenDisk(pod, head_key)` starts it on a node that has no disk of the
   pod, from a head in the object store, with a fresh top.

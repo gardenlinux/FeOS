@@ -12,12 +12,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use disk_store::chunk::Hash;
 use disk_store::manifest::{Entry, EntryKind, Manifest};
@@ -26,13 +26,24 @@ use libublk::ctrl_async::UblkCtrlAsync;
 use libublk::io::{UblkDev, UblkQueue};
 use libublk::ops::{self, TgtFd};
 use libublk::{BufDesc, UblkError, UblkFlags, UblkRuntime};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::stats::DevStats;
 
 /// Queue shape (ADR 0011).
 pub const QUEUE_DEPTH: u16 = 128;
 pub const MAX_IO_BYTES: u32 = 1 << 20;
+
+/// The longest the fetch of a chunk takes, its answer included: the
+/// object store's client gives up on a request after 30 s and on its
+/// retries after 3 min. A read that waits for it ends then at the latest,
+/// in EIO.
+pub const FETCH_DEADLINE: Duration = Duration::from_secs(240);
+
+/// How long a stop waits for the device to answer the requests it holds,
+/// once the reads that wait for a fetch were ended.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Spare SQ slots beyond the armed FETCHes (see `tgt_init`).
 const SQ_HEADROOM: u16 = 16;
 
@@ -42,6 +53,14 @@ pub struct DevShared {
     /// Set by the control plane to mark a planned stop (device deleted
     /// instead of disowned on queue teardown).
     pub stop: AtomicBool,
+    /// Set by the control plane once the device is to stop: a read that
+    /// waits for a fetch ends at once, in EIO.
+    pub ending: AtomicBool,
+    /// The requests the device took from the driver and has not answered.
+    pub held: AtomicU32,
+    /// Wakes the reads that wait for a fetch (the fetch worker's eventfd),
+    /// once the device is up.
+    pub wake: OnceLock<Arc<OwnedFd>>,
 }
 
 impl Default for DevShared {
@@ -49,6 +68,9 @@ impl Default for DevShared {
         DevShared {
             stats: DevStats::default(),
             stop: AtomicBool::new(false),
+            ending: AtomicBool::new(false),
+            held: AtomicU32::new(0),
+            wake: OnceLock::new(),
         }
     }
 }
@@ -82,6 +104,15 @@ enum Ready {
     Failed(String),
 }
 
+/// Why a device did not stop.
+pub enum StopError {
+    /// It holds requests that it did not answer within DRAIN_TIMEOUT: it
+    /// is up still, and handed back, to be stopped again.
+    Held { device: StartedDevice, held: u32 },
+    /// Its thread panicked; the device is gone.
+    Panicked,
+}
+
 /// Spawn the device thread; block until the device is up (or failed).
 pub fn spawn(ctx: DeviceCtx, recover: bool) -> Result<StartedDevice, String> {
     let (tx, rx) = mpsc::channel::<Ready>();
@@ -107,7 +138,27 @@ pub fn spawn(ctx: DeviceCtx, recover: bool) -> Result<StartedDevice, String> {
 }
 
 /// Stop a device and delete it (StopDisk semantics: the top stays).
-pub fn stop(started: StartedDevice) -> Result<(), String> {
+///
+/// The driver's stop waits, in the kernel and uninterruptibly, until the
+/// server answered every request it took. A device that held one for
+/// good (a guest's read of a chunk whose fetch never ended) wedged the
+/// stop, diskd with it, the end of its microVM, which waited in the
+/// kernel for the same read, and the end of the node's feos-node pod. So
+/// the reads that wait for a fetch end first, in EIO, and a device that
+/// still holds a request after DRAIN_TIMEOUT is not stopped: the driver
+/// is not asked, and the device is handed back.
+pub fn stop(started: StartedDevice) -> Result<(), StopError> {
+    started.shared.ending.store(true, Ordering::SeqCst);
+    if let Some(wake) = started.shared.wake.get() {
+        notify(wake);
+    }
+    if !drained(&started.shared.held, DRAIN_TIMEOUT) {
+        let held = started.shared.held.load(Ordering::SeqCst);
+        return Err(StopError::Held {
+            device: started,
+            held,
+        });
+    }
     started.shared.stop.store(true, Ordering::SeqCst);
     if let Ok(ctrl) = UblkCtrl::new_simple(started.dev_id) {
         // Quiesce first where the driver can (UBLK_F_QUIESCE, Linux
@@ -140,10 +191,38 @@ pub fn stop(started: StartedDevice) -> Result<(), String> {
         }
         let _ = ctrl.kill_dev();
     }
-    started
-        .join
-        .join()
-        .map_err(|_| "device thread panicked".to_string())
+    started.join.join().map_err(|_| StopError::Panicked)
+}
+
+/// Whether `held` came to nought within `timeout`.
+fn drained(held: &AtomicU32, timeout: Duration) -> bool {
+    let until = Instant::now() + timeout;
+    loop {
+        if held.load(Ordering::SeqCst) == 0 {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A request the device took from the driver and has not answered yet
+/// (`DevShared::held`).
+struct Held<'a>(&'a AtomicU32);
+
+impl<'a> Held<'a> {
+    fn take(held: &'a AtomicU32) -> Self {
+        held.fetch_add(1, Ordering::SeqCst);
+        Held(held)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Whether the ublk driver can quiesce a device (UBLK_F_QUIESCE, Linux
@@ -317,7 +396,8 @@ async fn serve(
     let q = Rc::new(UblkQueue::new(0, &dev).map_err(|e| format!("queue init: {e}"))?);
 
     let t_bring = Instant::now();
-    let fetch = FetchBridge::spawn(&ctx);
+    let fetch = FetchBridge::spawn(&ctx, FETCH_DEADLINE);
+    let _ = ctx.shared.wake.set(fetch.eventfd.clone());
     let io = Rc::new(IoCtx {
         zero_fd: open_zero(&ctx.state_dir)?,
         pending: RefCell::new(HashMap::new()),
@@ -430,6 +510,8 @@ async fn io_task(q: &UblkQueue, tag: u16, io: Rc<IoCtx>) -> Result<(), UblkError
         .await?;
 
     loop {
+        // Taken from the driver; answered by the commit.
+        let held = Held::take(&io.ctx.shared.held);
         let iod = q.get_iod(tag);
         let op = iod.op_flags & 0xff;
         let off = iod.start_sector << 9;
@@ -457,6 +539,7 @@ async fn io_task(q: &UblkQueue, tag: u16, io: Rc<IoCtx>) -> Result<(), UblkError
             DevStats::bump(&st.errors);
         }
 
+        drop(held);
         q.submit_io_commit_cmd(tag, BufDesc::Slice(buf.as_slice()), res)
             .await?;
     }
@@ -709,6 +792,10 @@ async fn read_chunk(
 /// Concurrent tags coalesce on one fetch (`pending` map); wakeups arrive
 /// as eventfd readiness polled inside the ring.
 async fn fetch_chunk(io: &Rc<IoCtx>, hash: &Hash, raw_len: u32) -> Result<(), ()> {
+    // A device that is to stop waits for no fetch (`stop`).
+    if io.ctx.shared.ending.load(Ordering::SeqCst) {
+        return Err(());
+    }
     let failed = io
         .pending
         .borrow()
@@ -729,6 +816,9 @@ async fn fetch_chunk(io: &Rc<IoCtx>, hash: &Hash, raw_len: u32) -> Result<(), ()
                 let _ = fut.await;
             }
             Err(_) => return Err(()),
+        }
+        if io.ctx.shared.ending.load(Ordering::SeqCst) {
+            return Err(());
         }
         // Drain worker responses; mark failures so waiters can EIO.
         while let Ok((h, ok)) = io.resp.borrow_mut().try_recv() {
@@ -836,8 +926,40 @@ fn eventfd_new() -> Arc<std::os::unix::io::OwnedFd> {
     Arc::new(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) })
 }
 
+/// The answer to one fetch request. It is sent once, and also when the
+/// fetch's task ends without one (a panic): a read waits for its answer,
+/// and for nothing else.
+struct Answer {
+    hash: Hash,
+    tx: mpsc::Sender<(Hash, bool)>,
+    efd: Arc<OwnedFd>,
+    sent: bool,
+}
+
+impl Answer {
+    fn send(mut self, ok: bool) {
+        self.answer(ok);
+    }
+
+    fn answer(&mut self, ok: bool) {
+        if !self.sent {
+            self.sent = true;
+            let _ = self.tx.send((self.hash, ok));
+            notify(&self.efd);
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        self.answer(false);
+    }
+}
+
 impl FetchBridge {
-    fn spawn(ctx: &DeviceCtx) -> FetchBridge {
+    /// The device's fetch worker: every request is answered, within
+    /// `deadline`.
+    fn spawn(ctx: &DeviceCtx, deadline: Duration) -> FetchBridge {
         let (req, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<(Hash, u32)>();
         let (resp_tx, resp_rx) = mpsc::channel::<(Hash, bool)>();
         let eventfd = eventfd_new();
@@ -846,6 +968,7 @@ impl FetchBridge {
         let stats = ctx.shared.clone();
         let efd = eventfd.clone();
         let concurrency = ctx.fetch_concurrency.max(1);
+        let pod = ctx.pod_id.clone();
 
         let name = format!("diskd-fetch-{}", ctx.pod_id);
         if let Err(e) = std::thread::Builder::new().name(name).spawn(move || {
@@ -864,8 +987,13 @@ impl FetchBridge {
                         let cache = cache.clone();
                         let s3 = s3.clone();
                         let stats = stats.clone();
-                        let resp_tx = resp_tx.clone();
-                        let efd = efd.clone();
+                        let answer = Answer {
+                            hash,
+                            tx: resp_tx.clone(),
+                            efd: efd.clone(),
+                            sent: false,
+                        };
+                        let pod = pod.clone();
                         // Bounded parallelism: when the pool is full the
                         // loop awaits a permit; requests queue.
                         let Ok(permit) = sem.clone().acquire_owned().await else {
@@ -876,8 +1004,23 @@ impl FetchBridge {
                                 true
                             } else {
                                 match &s3 {
-                                    Some(s3) => match s3.get_chunk(&hash, raw_len).await {
-                                        Ok(raw) => cache
+                                    Some(s3) => match tokio::time::timeout(
+                                        deadline,
+                                        s3.get_chunk(&hash, raw_len),
+                                    )
+                                    .await
+                                    {
+                                        Err(_) => {
+                                            error!(
+                                                pod = %pod,
+                                                chunk = %hash.to_hex(),
+                                                secs = deadline.as_secs(),
+                                                "chunk fetch ran out of time; its reads end in EIO"
+                                            );
+                                            false
+                                        }
+                                        Ok(Err(_)) => false,
+                                        Ok(Ok(raw)) => cache
                                             .admit(&hash, &raw)
                                             .map(|_| {
                                                 DevStats::bump(&stats.stats.s3_fetches);
@@ -888,14 +1031,12 @@ impl FetchBridge {
                                                 true
                                             })
                                             .unwrap_or(false),
-                                        Err(_) => false,
                                     },
                                     None => false,
                                 }
                             };
                             drop(permit);
-                            let _ = resp_tx.send((hash, outcome));
-                            notify(&efd);
+                            answer.send(outcome);
                         });
                     }
                 });
@@ -921,7 +1062,7 @@ impl FetchBridge {
     }
 }
 
-fn notify(efd: &std::os::unix::io::OwnedFd) {
+fn notify(efd: &OwnedFd) {
     let buf = 1u64.to_ne_bytes();
     // SAFETY: valid fd, valid buffer of 8 bytes.
     unsafe {
@@ -952,5 +1093,116 @@ mod tests {
         assert!(!quiesces(None), "a driver that did not tell");
         assert!(quiesces(Some(recovery | quiesce)));
         assert!(!quiesces(Some(recovery)), "a driver before 6.15");
+    }
+
+    #[test]
+    fn a_device_is_drained_once_it_holds_no_request() {
+        let held = AtomicU32::new(0);
+        assert!(drained(&held, Duration::ZERO));
+
+        let one = Held::take(&held);
+        let begin = Instant::now();
+        assert!(!drained(&held, Duration::from_millis(100)));
+        assert!(begin.elapsed() >= Duration::from_millis(100));
+
+        // Answered meanwhile: drained before the timeout.
+        let held = Arc::new(AtomicU32::new(0));
+        let answered = {
+            let held = held.clone();
+            std::thread::spawn(move || {
+                let _one = Held::take(&held);
+                std::thread::sleep(Duration::from_millis(100));
+            })
+        };
+        while held.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        assert!(drained(&held, Duration::from_secs(10)));
+        answered.join().unwrap();
+        drop(one);
+    }
+
+    fn answer(tx: &mpsc::Sender<(Hash, bool)>, efd: &Arc<OwnedFd>, hash: Hash) -> Answer {
+        Answer {
+            hash,
+            tx: tx.clone(),
+            efd: efd.clone(),
+            sent: false,
+        }
+    }
+
+    #[test]
+    fn a_fetch_is_answered_once_and_also_when_its_task_panics() {
+        let (tx, rx) = mpsc::channel();
+        let efd = eventfd_new();
+        let (a, b) = (blake3::hash(b"a"), blake3::hash(b"b"));
+        answer(&tx, &efd, a).send(true);
+        assert_eq!(rx.try_recv().unwrap(), (a, true));
+        assert!(rx.try_recv().is_err(), "answered twice");
+
+        // A task that panics before it answers answers as a failure.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        let task = answer(&tx, &efd, b);
+        let ended = local.block_on(&rt, async move {
+            tokio::task::spawn_local(async move {
+                let _answer = task;
+                panic!("the fetch fell over");
+            })
+            .await
+        });
+        assert!(ended.unwrap_err().is_panic());
+        assert_eq!(rx.try_recv().unwrap(), (b, false));
+        // And the reads that wait are woken.
+        let mut pfd = libc::pollfd {
+            fd: efd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 1);
+    }
+
+    /// An object store that takes connections and never answers.
+    fn silent_store() -> (std::net::TcpListener, Arc<disk_store::s3::S3>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let store = object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name("lab")
+            .with_region("us-east-1")
+            .with_endpoint(format!("http://{}", listener.local_addr().unwrap()))
+            .with_allow_http(true)
+            .with_access_key_id("key")
+            .with_secret_access_key("secret")
+            .build()
+            .unwrap();
+        (listener, Arc::new(disk_store::s3::S3::new(store, "")))
+    }
+
+    #[test]
+    fn a_fetch_that_the_store_never_answers_fails_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_listener, s3) = silent_store();
+        let ctx = DeviceCtx {
+            pod_id: "pod".into(),
+            state_dir: dir.path().to_path_buf(),
+            chain: Arc::new(Vec::new()),
+            top: None,
+            logical_size: 0,
+            cache: Arc::new(disk_store::cache::Cache::open(dir.path(), 1 << 30).unwrap()),
+            s3: Some(s3),
+            shared: Arc::default(),
+            fetch_concurrency: 2,
+        };
+        let deadline = Duration::from_millis(300);
+        let bridge = FetchBridge::spawn(&ctx, deadline);
+        let answers = bridge.resp_rx.take().unwrap();
+        let hash = blake3::hash(b"a chunk the store sits on");
+        let begin = Instant::now();
+        bridge.request(hash, 4096).unwrap();
+        let answer = answers.recv_timeout(Duration::from_secs(20));
+        assert_eq!(answer, Ok((hash, false)));
+        assert!(begin.elapsed() >= deadline, "{:?}", begin.elapsed());
     }
 }

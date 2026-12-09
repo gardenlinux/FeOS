@@ -28,3 +28,4 @@ futures = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 blake3 = { workspace = true }
+object_store = { workspace = true }

@@ -39,7 +39,7 @@ use feos_proto::disk_service::disk_service_server::DiskService;
 use futures::StreamExt as _;
 use tokio::sync::OwnedMutexGuard;
 use tonic::{Request, Response, Status};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::dev::{self, DeviceCtx, StartedDevice};
 use crate::state::{DeviceRow, State};
@@ -1284,9 +1284,23 @@ impl DiskService for DiskSvc {
         let pod = req.pod_id.clone();
         // The stop and the row go together: a caller that goes away
         // meanwhile leaves no row that names a device that is gone.
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
+        tokio::task::spawn_blocking(move || -> Result<(), Status> {
             let _locked = locked;
-            dev::stop(started)?;
+            match dev::stop(started) {
+                Ok(()) => {}
+                Err(dev::StopError::Held { device, held }) => {
+                    // Up still: back in the table, to be stopped again.
+                    error!(pod = %pod, held, "stop_disk: the device holds requests it does not answer; not stopped");
+                    this.devices
+                        .lock()
+                        .map_err(|_| internal("poisoned"))?
+                        .insert(pod.clone(), device);
+                    return Err(Status::unavailable(format!(
+                        "the disk of pod {pod} holds {held} requests it does not answer; it is not stopped"
+                    )));
+                }
+                Err(dev::StopError::Panicked) => return Err(internal("device thread panicked")),
+            }
             let _ = std::fs::remove_file(this.link_path(&pod));
             // Row stays (top kept); clear the dev id.
             this.update_state(|st| {
@@ -1295,10 +1309,10 @@ impl DiskService for DiskSvc {
                 }
                 Ok(())
             })
+            .map_err(internal)
         })
         .await
-        .map_err(internal)?
-        .map_err(internal)?;
+        .map_err(internal)??;
         info!(pod = %req.pod_id, "stop_disk");
         Ok(Response::new(pb::Empty {}))
     }

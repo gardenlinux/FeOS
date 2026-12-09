@@ -1053,6 +1053,7 @@ dependencies = [
  "libc",
  "libublk",
  "nix 0.30.1",
+ "object_store",
  "serde",
  "serde_json",
  "tempfile",
