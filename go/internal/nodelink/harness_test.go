@@ -488,12 +488,14 @@ type ingressSide struct {
 	cc    *grpc.ClientConn
 	mu    sync.Mutex
 	conns []*watchedConn
-	api   *wire.Client
+	// dialled is closed, and replaced, when a dial returns a connection.
+	dialled chan struct{}
+	api     *wire.Client
 }
 
 func (e *env) dialIngress(n *tnode) *ingressSide {
 	e.t.Helper()
-	is := &ingressSide{}
+	is := &ingressSide{dialled: make(chan struct{})}
 	cfg := e.tlsConfig(n, ALPNIngress)
 	cc, err := grpc.NewClient("passthrough:///"+serverName,
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
@@ -504,6 +506,8 @@ func (e *env) dialIngress(n *tnode) *ingressSide {
 			w := watch(c)
 			is.mu.Lock()
 			is.conns = append(is.conns, w)
+			close(is.dialled)
+			is.dialled = make(chan struct{})
 			is.mu.Unlock()
 			return w, nil
 		}),
@@ -537,17 +541,40 @@ func (is *ingressSide) hello() (*wire.HelloResponse, error) {
 	return is.api.Hello(context.Background(), &wire.HelloRequest{Version: "test"})
 }
 
-// waitClosed waits until the i-th connection is closed.
+// waitClosed waits until the i-th connection is closed. The server may
+// have it, and close it, before its dial returned here.
 func (is *ingressSide) waitClosed(t *testing.T, i int, within time.Duration) {
 	t.Helper()
+	timeout := time.After(within)
+	for {
+		is.mu.Lock()
+		n, dialled := len(is.conns), is.dialled
+		is.mu.Unlock()
+		if i < n {
+			break
+		}
+		select {
+		case <-dialled:
+		case <-timeout:
+			t.Fatalf("ingress connection %d not dialled within %v", i, within)
+		}
+	}
 	select {
 	case <-is.conn(i).closed:
-	case <-time.After(within):
+	case <-timeout:
 		t.Fatalf("ingress connection %d not closed within %v", i, within)
 	}
 }
 
+// isClosed reports whether the i-th connection is closed; one whose dial
+// has not returned yet is not.
 func (is *ingressSide) isClosed(i int) bool {
+	is.mu.Lock()
+	n := len(is.conns)
+	is.mu.Unlock()
+	if i >= n {
+		return false
+	}
 	select {
 	case <-is.conn(i).closed:
 		return true
