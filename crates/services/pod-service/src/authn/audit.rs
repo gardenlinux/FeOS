@@ -614,6 +614,14 @@ mod tests {
             taken.lock().unwrap()[1].1,
             [B.trim_end().as_bytes().to_vec()]
         );
+        // The offset moves once the handler took the batch: a tail that
+        // ends in between publishes it again when it starts again. It ends
+        // here once the offset is kept.
+        let end = (A.len() + TOKEN.len() + B.len()) as u64;
+        while load_offset(&pod_dir).await.map(|(_, offset)| offset) != Some(end) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         task.abort();
 
         // A tail that starts again goes on from the kept offset.
@@ -622,7 +630,7 @@ mod tests {
         assert_eq!(taken.lock().unwrap().len(), 2, "nothing twice");
         again.abort();
         let (inode, offset) = load_offset(&pod_dir).await.unwrap();
-        assert_eq!(offset, (A.len() + TOKEN.len() + B.len()) as u64);
+        assert_eq!(offset, end);
         assert_eq!(inode, std::fs::metadata(pod_dir.join(AUDIT)).unwrap().ino());
     }
 
