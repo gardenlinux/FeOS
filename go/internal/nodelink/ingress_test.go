@@ -445,6 +445,44 @@ func TestRecheckIngress(t *testing.T) {
 	}
 }
 
+// A connection that a re-check refuses leaves the registry at once and
+// closes once OnIngressRefused, told the refusal's text, has returned.
+func TestRecheckIngressRefused(t *testing.T) {
+	type refused struct {
+		p    IngressPeer
+		text string
+	}
+	told, release := make(chan refused, 1), make(chan struct{})
+	e := newEnv(t, envOpt{cfg: func(c *Config) {
+		c.OnIngressRefused = func(p IngressPeer, text string) {
+			told <- refused{p, text}
+			<-release
+		}
+	}})
+	a := e.ingress("in-0", time.Hour)
+	ia := e.dialIngress(a)
+	if _, err := ia.hello(); err != nil {
+		t.Fatal(err)
+	}
+	e.ichk.set(a.serial, time.Time{}, IngressRefusal("ingress in-0 was removed; join it again"))
+	e.srv.RecheckIngress(context.Background(), "in-0")
+	var r refused
+	select {
+	case r = <-told:
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnIngressRefused was not called")
+	}
+	if r.p.Name != "in-0" || r.p.Serial != a.serial || r.text != "ingress in-0 was removed; join it again" {
+		t.Fatalf("told %+v", r)
+	}
+	if n := e.srv.IngressConnections("in-0"); n != 0 {
+		t.Errorf("connections %d", n)
+	}
+	never(t, 200*time.Millisecond, "closed before OnIngressRefused returned", func() bool { return ia.isClosed(0) })
+	close(release)
+	ia.waitClosed(t, 0, 3*time.Second)
+}
+
 // A re-check asked for while a connection's accept check runs is repeated
 // for it once it is registered, and the name counts as connected meanwhile.
 func TestRecheckIngressDuringAccept(t *testing.T) {

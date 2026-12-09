@@ -419,7 +419,8 @@ func TestSyncRemoved(t *testing.T) {
 }
 
 // A removal written by another instance reaches the stream on
-// ferun_ingress: it ends, refused or closed.
+// ferun_ingress: it ends with the refusal before the re-check closes its
+// connection.
 func TestSyncRemovedElsewhere(t *testing.T) {
 	h := newHarness(t, harnessOpts{})
 	_, c, _ := h.connect("in-0", 1, "10.0.0.1:51820")
@@ -428,11 +429,8 @@ func TestSyncRemovedElsewhere(t *testing.T) {
 	if found, err := h.st.RemoveIngress(bg, "in-0"); err != nil || !found {
 		t.Fatalf("remove: %v %v", found, err)
 	}
-	err := sy.ended(5 * time.Second)
-	if code := status.Code(err); code != codes.PermissionDenied && code != codes.Unavailable {
-		t.Fatalf("the stream ended with %v", err)
-	}
-	t.Logf("the stream ended with %v", err)
+	wantCode(t, "the stream", sy.ended(5*time.Second), codes.PermissionDenied, "ingress in-0 was removed; join it again")
+	closedWithin(t, c.conn(t, 0), 5*time.Second, "the removed ingress's connection")
 }
 
 // BeginStopping ends every stream with UNAVAILABLE, closes new ingress

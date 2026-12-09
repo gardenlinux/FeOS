@@ -32,10 +32,10 @@ const (
 	// defaultRowTimeout bounds a stream's read of the ingress's row, and
 	// the heartbeat's write of it (SeenIngress).
 	defaultRowTimeout = 5 * time.Second
-	// streamEndWait bounds how long RemoveIngress waits for the removed
-	// ingress's streams to end before it closes its connections;
-	// streamFlush is the time their status then has to reach the
-	// ingress.
+	// streamEndWait bounds how long RemoveIngress and OnIngressRefused
+	// wait for the refused ingress's streams to end before its
+	// connections close; streamFlush is the time their status then has to
+	// reach the ingress.
 	streamEndWait = time.Second
 	streamFlush   = 100 * time.Millisecond
 )
@@ -60,7 +60,9 @@ func removedText(name string) string {
 
 // syncStream is a Sync stream on this instance.
 type syncStream struct {
-	name   string
+	name string
+	// conn is the stream's connection (nodelink.IngressPeer.Conn).
+	conn   uint64
 	cancel context.CancelCauseFunc
 	// dirty: the ingress's row may have changed; the stream reads it
 	// again.
@@ -126,7 +128,7 @@ func (s *Service) Sync(_ *wire.SyncRequest, stream wire.SyncServer) error {
 	}
 	ctx, cancel := context.WithCancelCause(stream.Context())
 	defer cancel(nil)
-	st := &syncStream{name: p.Name, cancel: cancel, dirty: make(chan struct{}, 1), done: make(chan struct{})}
+	st := &syncStream{name: p.Name, conn: p.Conn, cancel: cancel, dirty: make(chan struct{}, 1), done: make(chan struct{})}
 	defer close(st.done)
 	if !s.register(st) {
 		return errStopping()
@@ -449,13 +451,47 @@ func (s *Service) streamsOf(name string, all bool) []*syncStream {
 // endStreams ends the streams of ingress name (every stream when all)
 // with err and returns the channels closed when each has ended.
 func (s *Service) endStreams(name string, all bool, err error) []<-chan struct{} {
-	sts := s.streamsOf(name, all)
+	return cancelStreams(s.streamsOf(name, all), err)
+}
+
+// cancelStreams ends the streams sts with err and returns the channels
+// closed when each has ended.
+func cancelStreams(sts []*syncStream, err error) []<-chan struct{} {
 	done := make([]<-chan struct{}, 0, len(sts))
 	for _, st := range sts {
 		st.cancel(err)
 		done = append(done, st.done)
 	}
 	return done
+}
+
+// flushStreams waits until the streams of done have ended, at most
+// streamEndWait, and then streamFlush, the time their status has to
+// reach the ingress before their connection closes; at most until ctx
+// ends.
+func (s *Service) flushStreams(ctx context.Context, done []<-chan struct{}) {
+	awaitStreams(done, streamEndWait)
+	select {
+	case <-time.After(streamFlush):
+	case <-ctx.Done():
+	}
+}
+
+// OnIngressRefused is nodelink.Config.OnIngressRefused: a re-check
+// refused the connection of p, which closes when it returns. The streams
+// on it end with PERMISSION_DENIED and the refusal's text, the one a new
+// call on a refused connection gets, and their status has its time to
+// reach the ingress (flushStreams) also when none was left to end: a
+// stream reads its ingress's row again on the same ferun_ingress that
+// asked for the re-check, and may have ended on its own a moment before.
+func (s *Service) OnIngressRefused(p nodelink.IngressPeer, refusal string) {
+	var sts []*syncStream
+	for _, st := range s.streamsOf(p.Name, false) {
+		if st.conn == p.Conn {
+			sts = append(sts, st)
+		}
+	}
+	s.flushStreams(context.Background(), cancelStreams(sts, status.Error(codes.PermissionDenied, refusal)))
 }
 
 // awaitStreams waits until every channel of done is closed, at most

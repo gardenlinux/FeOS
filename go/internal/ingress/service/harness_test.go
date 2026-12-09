@@ -143,7 +143,8 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 		CheckIngress: func(ctx context.Context, name, serial, peer string) (time.Time, error) {
 			return svc.CheckIngress(ctx, name, serial, peer)
 		},
-		Log: log,
+		OnIngressRefused: func(p nodelink.IngressPeer, refusal string) { svc.OnIngressRefused(p, refusal) },
+		Log:              log,
 	})
 	if err != nil {
 		t.Fatal(err)

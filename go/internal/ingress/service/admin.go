@@ -144,7 +144,8 @@ func certNotAfter(current string, certs []store.IngressCert, now time.Time) time
 // PERMISSION_DENIED "ingress <name> was removed; join it again", on which
 // the ingress declares its identity lost; its connections close once
 // they ended (at most streamEndWait) and their status had streamFlush to
-// reach the ingress. Its row stays; a token pinned to the name joins it
+// reach the ingress (flushStreams), as on a re-check's refusal
+// (OnIngressRefused). Its row stays; a token pinned to the name joins it
 // again. It reports whether the ingress exists.
 func (s *Service) RemoveIngress(ctx context.Context, name string) (bool, error) {
 	found, err := s.st.RemoveIngress(ctx, name)
@@ -154,12 +155,12 @@ func (s *Service) RemoveIngress(ctx context.Context, name string) (bool, error) 
 	if !found {
 		return false, nil
 	}
-	if ended := s.endStreams(name, false, status.Error(codes.PermissionDenied, removedText(name))); len(ended) > 0 {
-		awaitStreams(ended, streamEndWait)
-		select {
-		case <-time.After(streamFlush):
-		case <-ctx.Done():
-		}
+	// The time for the status also when no stream was left to end here:
+	// one may have ended on its own a moment before, on the removal's
+	// ferun_ingress, and its status may still be on its way.
+	ended := s.endStreams(name, false, status.Error(codes.PermissionDenied, removedText(name)))
+	if len(ended) > 0 || s.links != nil && s.links.IngressConnections(name) > 0 {
+		s.flushStreams(ctx, ended)
 	}
 	closed := 0
 	if s.links != nil {

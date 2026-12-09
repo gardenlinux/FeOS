@@ -269,9 +269,10 @@ func (s *Service) Run(ctx context.Context) error {
 				}
 				s.onEveryIngressChanged()
 			case strings.HasPrefix(p, prefix) && len(p) > len(prefix):
-				// The streams first: a removed ingress's stream then
-				// mostly ends with its refusal before the re-check closes
-				// the connection.
+				// The streams first: a removed ingress's stream reads its
+				// row again and ends with its refusal; the re-check's
+				// refusal ends what is left on the connection before it
+				// closes it (OnIngressRefused).
 				name := strings.TrimPrefix(p, prefix)
 				s.onIngressChanged(name)
 				s.recheck(name)

@@ -337,9 +337,10 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (_ *Instance,
 		CheckIngress: func(ctx context.Context, name, serial, peer string) (time.Time, error) {
 			return ing.CheckIngress(ctx, name, serial, peer)
 		},
-		OnPresented: func(node, serial, peer string) { fl.OnPresented(node, serial, peer) },
-		OnNodeConn:  func(node string) { fl.OnNodeConn(node) },
-		Log:         i.log,
+		OnIngressRefused: func(p nodelink.IngressPeer, refusal string) { ing.OnIngressRefused(p, refusal) },
+		OnPresented:      func(node, serial, peer string) { fl.OnPresented(node, serial, peer) },
+		OnNodeConn:       func(node string) { fl.OnNodeConn(node) },
+		Log:              i.log,
 	}); err != nil {
 		return nil, fmt.Errorf("the nodes' port: %w", err)
 	}

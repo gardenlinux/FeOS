@@ -312,8 +312,16 @@ func (s *Server) armIngressLocked(ic *ingressConn, revokeAt time.Time) {
 // after Server.mu is released, in a goroutine, since a TLS close may wait
 // for the peer.
 func (s *Server) closeIngressLocked(ic *ingressConn, reason string, d *deferred) {
+	if s.dropIngressLocked(ic, reason) {
+		d.add(func() { go ic.sc.Close() })
+	}
+}
+
+// dropIngressLocked takes a connection out of the registry, for the
+// caller to close; false when it was out already.
+func (s *Server) dropIngressLocked(ic *ingressConn, reason string) bool {
 	if ic.closed {
-		return
+		return false
 	}
 	ic.closed = true
 	if ic.timer != nil {
@@ -324,7 +332,7 @@ func (s *Server) closeIngressLocked(ic *ingressConn, reason string, d *deferred)
 		s.dropIngressIdleLocked(st)
 	}
 	s.log.Info("ingress connection closed", "ingress", ic.name, "serial", ic.serial, "peer", ic.addr, "reason", reason)
-	d.add(func() { go ic.sc.Close() })
+	return true
 }
 
 // closeIngress is closeIngressLocked with the lock taken. It is also how a
@@ -339,7 +347,8 @@ func (s *Server) closeIngress(ic *ingressConn, reason string) {
 
 // RecheckIngress runs CheckIngress again for every connection of the
 // ingress name on this instance and acts on the answers: a definitive
-// refusal closes a connection at once; a revocation time makes it close
+// refusal takes a connection out at once and closes it, after
+// OnIngressRefused when there is one; a revocation time makes it close
 // then, when that is earlier than its certificate's NotAfter. Nothing
 // else closes a connection: a transient error keeps it, and the name is
 // re-checked again with backoff (1 s doubling to 30 s) until a pass that
@@ -425,7 +434,20 @@ func (s *Server) applyIngress(ic *ingressConn, revokeAt time.Time, err error) (t
 		return false
 	case errors.Is(err, ErrIngressRefused):
 		s.log.Info("ingress refused on re-check", "ingress", ic.name, "serial", ic.serial, "err", err)
-		s.closeIngressLocked(ic, "refused: "+err.Error(), &d)
+		if !s.dropIngressLocked(ic, "refused: "+err.Error()) {
+			return false
+		}
+		if s.cfg.OnIngressRefused == nil {
+			d.add(func() { go ic.sc.Close() })
+			return false
+		}
+		p, text := ic.peer, ingressRefusalText(err)
+		d.add(func() {
+			go func() {
+				s.cfg.OnIngressRefused(p, text)
+				ic.sc.Close()
+			}()
+		})
 		return false
 	default:
 		s.rl.warn("ingress-recheck", "nodes' port: ingress re-check failed; connection kept, retrying",

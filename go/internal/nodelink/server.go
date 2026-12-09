@@ -81,10 +81,18 @@ type Config struct {
 	// (zero otherwise): the connection is closed then. An error wrapping
 	// ErrIngressRefused (see IngressRefusal) is definitive: at accept, its
 	// text is what every call on the connection is answered with
-	// (PERMISSION_DENIED); on a re-check it closes the connection. Any
-	// other error is transient.
+	// (PERMISSION_DENIED); on a re-check it closes the connection
+	// (OnIngressRefused). Any other error is transient.
 	CheckIngress func(ctx context.Context, name, serial, peerAddr string) (revokeAt time.Time, err error)
-	Log          *slog.Logger
+	// OnIngressRefused is called, in a goroutine of its own, when a
+	// re-check refuses a registered ingress connection definitively, with
+	// the connection's ingress and the refusal's text. The connection is
+	// out of the registry already and closes when it returns: the ingress
+	// service ends the connection's streams with the refusal there and
+	// gives their status the time to reach the ingress. Nil closes the
+	// connection at once.
+	OnIngressRefused func(p IngressPeer, refusal string)
+	Log              *slog.Logger
 }
 
 // Server is an instance's nodes' port. It implements Conns.
