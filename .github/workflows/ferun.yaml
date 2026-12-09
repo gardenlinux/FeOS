@@ -81,6 +81,7 @@ jobs:
   web:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     defaults:
       run:
@@ -112,6 +113,7 @@ jobs:
     # FeChat, FeRun's reference client: its Go backend and its SPA.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     defaults:
       run:
