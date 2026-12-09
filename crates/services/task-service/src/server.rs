@@ -3,7 +3,8 @@
 
 //! The task service as a process of its own (`feos --task-service`). It is
 //! the subreaper of the containers it creates, so their processes become its
-//! children and its reaper collects their exit codes.
+//! children, once the processes that create them have exited
+//! (crate::create), and its reaper collects their exit codes.
 
 use crate::api::TaskApiHandler;
 use crate::dispatcher::Dispatcher;

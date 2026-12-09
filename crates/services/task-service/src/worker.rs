@@ -3,18 +3,17 @@
 
 //! The container runtime: youki's libcontainer, as a library. Its calls
 //! block on the filesystem and on processes it forks, so they run on the
-//! blocking pool.
+//! blocking pool; a create, which clones the container's processes, runs
+//! in a process of its own (crate::create).
 
 use crate::error::TaskError;
-use crate::{Event, RUNTIME_STATE_DIR};
+use crate::{create, Event, RUNTIME_STATE_DIR};
 use feos_proto::task_service::{
     CreateRequest, CreateResponse, DeleteRequest, DeleteResponse, KillRequest, KillResponse,
     StartRequest, StartResponse,
 };
-use libcontainer::container::builder::ContainerBuilder;
 use libcontainer::container::{Container, ContainerStatus};
 use libcontainer::signal::Signal;
-use libcontainer::syscall::syscall::SyscallType;
 use log::{error, info, warn};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileTypeExt;
@@ -35,37 +34,28 @@ fn load(id: &str) -> Result<Container, TaskError> {
         .map_err(|e| TaskError::Runtime(format!("load container {id}: {e}")))
 }
 
-/// Where a container's stdout or stderr goes: appended to `path`, or
-/// discarded when it is empty. A FIFO at `path`, as the container service
-/// makes them (ADR 0026), is held open for reading too, the second file,
-/// while the container is there: its reader may restart, and a FIFO
-/// without one would end the container's writes with SIGPIPE.
-fn output(path: &str) -> Result<(File, Option<File>), TaskError> {
-    let path = if path.is_empty() { "/dev/null" } else { path };
-    let failed = |e: std::io::Error| TaskError::Io(format!("{path}: {e}"));
-    let is_fifo = std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_fifo());
+/// A container's stdout or stderr goes to `path` (create::output). A FIFO
+/// at `path`, as the container service makes them (ADR 0026), is held
+/// open for reading too, by the file this returns, while the container is
+/// there: its reader may restart, and a FIFO without one would end the
+/// container's writes with SIGPIPE.
+fn keeper(path: &str) -> Result<Option<File>, TaskError> {
+    if path.is_empty() || !std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_fifo()) {
+        return Ok(None);
+    }
     // Read and write: opening it never waits for a writer.
-    let keeper = match is_fifo {
-        true => Some(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .map_err(failed)?,
-        ),
-        false => None,
-    };
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    OpenOptions::new()
+        .read(true)
+        .write(true)
         .open(path)
-        .map_err(failed)?;
-    Ok((file, keeper))
+        .map(Some)
+        .map_err(|e| TaskError::Io(format!("{path}: {e}")))
 }
 
-/// Creates the container from its bundle; returns the pid of its init
-/// process, which waits for Start, and its output's FIFOs to hold.
-fn create(req: &CreateRequest) -> Result<(i32, Vec<File>), TaskError> {
+/// Readies the create of the container of `req` and starts the process
+/// that creates it (crate::create); returns that process and the FIFOs of
+/// the container's output to hold.
+fn spawn_create(req: &CreateRequest) -> Result<(std::process::Child, Vec<File>), TaskError> {
     let state = Path::new(RUNTIME_STATE_DIR).join(&req.container_id);
     if state.exists() {
         // Runtime state the dispatcher does not know: left from a task
@@ -84,22 +74,10 @@ fn create(req: &CreateRequest) -> Result<(i32, Vec<File>), TaskError> {
     }
 
     std::fs::create_dir_all(RUNTIME_STATE_DIR)?;
-    let (stdout, stdout_keeper) = output(&req.stdout_path)?;
-    let (stderr, stderr_keeper) = output(&req.stderr_path)?;
+    let stdout_keeper = keeper(&req.stdout_path)?;
+    let stderr_keeper = keeper(&req.stderr_path)?;
     let outputs = stdout_keeper.into_iter().chain(stderr_keeper).collect();
-    let container = ContainerBuilder::new(req.container_id.clone(), SyscallType::Linux)
-        .with_root_path(RUNTIME_STATE_DIR)
-        .map_err(|e| TaskError::Runtime(format!("runtime state directory: {e}")))?
-        .with_stdout(stdout)
-        .with_stderr(stderr)
-        .as_init(&req.bundle_path)
-        .with_systemd(false)
-        .build()
-        .map_err(|e| TaskError::Runtime(format!("create {}: {e}", req.container_id)))?;
-    container
-        .pid()
-        .map(|pid| (pid.as_raw(), outputs))
-        .ok_or_else(|| TaskError::Internal("created container has no pid".to_string()))
+    Ok((create::spawn(req)?, outputs))
 }
 
 pub async fn handle_create(
@@ -109,7 +87,11 @@ pub async fn handle_create(
 ) {
     let id = req.container_id.clone();
     info!("Worker: Creating container {id} from {}", req.bundle_path);
-    match blocking(move || create(&req)).await {
+    let created = match blocking(move || spawn_create(&req)).await {
+        Ok((child, outputs)) => create::created(&id, child).await.map(|pid| (pid, outputs)),
+        Err(error) => Err(error),
+    };
+    match created {
         Ok((pid, outputs)) => {
             info!("Worker: Created container {id} with init pid {pid}");
             let _ = event_tx
@@ -243,17 +225,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("stdout");
         nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
-        // No reader but the one it holds: the open does not wait, and a
-        // write does not fail.
-        let (mut file, keeper) = output(fifo.to_str().unwrap()).unwrap();
-        assert!(keeper.is_some());
+        // No reader but the one it holds: the create's open does not
+        // wait, and a write does not fail.
+        let held = keeper(fifo.to_str().unwrap()).unwrap();
+        assert!(held.is_some());
+        let mut file = create::output(fifo.to_str().unwrap()).unwrap();
         std::io::Write::write_all(&mut file, b"line\n").unwrap();
         // A file is appended to, as before.
         let log = dir.path().join("container.log");
-        let (_, keeper) = output(log.to_str().unwrap()).unwrap();
-        assert!(keeper.is_none() && log.is_file());
-        let (_, keeper) = output("").unwrap();
-        assert!(keeper.is_none());
+        assert!(keeper(log.to_str().unwrap()).unwrap().is_none());
+        create::output(log.to_str().unwrap()).unwrap();
+        assert!(log.is_file());
+        assert!(keeper("").unwrap().is_none());
+        create::output("").unwrap();
     }
 
     #[test]

@@ -294,6 +294,9 @@ impl Args {
 }
 
 fn main() -> Result<()> {
+    // A container's create runs in a process of one thread
+    // (task_service::create): here, before there is a second.
+    task_service::create::run_if_asked();
     // The resolver's sockets, if systemd, feos-host-init or the feosd
     // before a self-upgrade handed them over (ADR 0010), and the HTTP
     // bindings' listeners (ADR 0028).
