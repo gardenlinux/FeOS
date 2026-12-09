@@ -156,7 +156,7 @@ func TestTombstoneProcessingIsDetached(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("wait: %v", err)
 	}
-	// A second caller joins the same run.
+	// Two callers while it is in flight share the run that follows it.
 	if r1, r2 := e.processTombstone(k), e.processTombstone(k); r1 != r2 {
 		t.Fatal("two runs of one tombstone")
 	}

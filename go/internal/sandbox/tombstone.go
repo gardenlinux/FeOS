@@ -24,6 +24,9 @@ import (
 type tombRun struct {
 	done chan struct{}
 	err  error
+	// next is the run that follows this one, for the callers that came
+	// while it was in flight (nil: none came).
+	next *tombRun
 }
 
 // The reasons a tombstone was not processed (yet).
@@ -32,31 +35,52 @@ var (
 	errNotConnected = errors.New("node not connected to this instance")
 )
 
-// processTombstone starts the processing of tombstone k, or joins the one
-// in flight on this instance (single flight per tombstone). It always
-// runs detached (§9 "Tombstones"): a caller that stops waiting ends its
-// wait, never the DeletePod, which feosd would abort at an arbitrary
-// point.
+// processTombstone starts the processing of tombstone k. While a run is in
+// flight on this instance, it has one more follow it instead (one run at a
+// time per tombstone), which the callers that come meanwhile share: the
+// run in flight may have read the tombstone before the caller wrote it, as
+// a fenced-out create makes a deleted sandbox's tombstone due now after
+// the delete's run read it not due. A run always runs detached (§9
+// "Tombstones"): a caller that stops waiting ends its wait, never the
+// DeletePod, which feosd would abort at an arbitrary point.
 func (e *Engine) processTombstone(k store.TombstoneKey) *tombRun {
 	e.tombsMu.Lock()
 	if r := e.tombs[k]; r != nil {
+		if r.next == nil {
+			r.next = &tombRun{done: make(chan struct{})}
+		}
+		next := r.next
 		e.tombsMu.Unlock()
-		return r
+		return next
 	}
 	r := &tombRun{done: make(chan struct{})}
 	e.tombs[k] = r
 	e.tombsMu.Unlock()
+	e.startTombstone(k, r)
+	return r
+}
+
+// startTombstone runs r, the run of tombstone k in e.tombs, detached; at
+// its end, the run that follows it, if one does, starts.
+func (e *Engine) startTombstone(k store.TombstoneKey, r *tombRun) {
 	end := func(err error) {
 		e.tombsMu.Lock()
-		delete(e.tombs, k)
+		next := r.next
+		if next != nil {
+			e.tombs[k] = next
+		} else {
+			delete(e.tombs, k)
+		}
 		e.tombsMu.Unlock()
 		r.err = err
 		close(r.done)
+		if next != nil {
+			e.startTombstone(k, next)
+		}
 	}
 	if !e.goBackground(func(ctx context.Context) { end(e.runTombstone(ctx, k)) }) {
 		end(context.Canceled)
 	}
-	return r
 }
 
 // tombstoneInFlight reports whether this instance processes tombstone k.
