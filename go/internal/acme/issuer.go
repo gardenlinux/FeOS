@@ -151,6 +151,11 @@ type Issuer struct {
 	client    *xacme.Client
 	accountAt time.Time     // no account is tried before this
 	accountBk time.Duration // the wait after the next failure
+
+	// deliveryEnd, once closed, ends the wait for the ingress instances
+	// as the end of DeliveryWait does: for tests, whose instances take
+	// the challenge at the pace of the machine.
+	deliveryEnd <-chan struct{}
 }
 
 // New returns the issuer. With a directory it needs a Sealer, which

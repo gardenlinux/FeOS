@@ -165,7 +165,7 @@ func (s *Issuer) awaitIngress(ctx context.Context, token string) error {
 		if since.IsZero() {
 			since = now
 		}
-		if now.Sub(since) >= s.cfg.DeliveryWait {
+		if now.Sub(since) >= s.cfg.DeliveryWait || closed(s.deliveryEnd) {
 			if connected == 0 {
 				return errNoIngress
 			}
@@ -178,6 +178,16 @@ func (s *Issuer) awaitIngress(ctx context.Context, token string) error {
 			return ctx.Err()
 		case <-t.C:
 		}
+	}
+}
+
+// closed reports whether ch is closed; a nil ch never is.
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }
 

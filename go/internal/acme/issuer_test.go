@@ -485,11 +485,36 @@ func TestOrderWaitsForTheIngress(t *testing.T) {
 		t.Fatalf("without an ingress %+v", got)
 	}
 
+	// The wait ends once in-1 holds the challenge, however long that
+	// takes on a loaded machine: in-stuck alone is missing then.
 	f.mkIngressRow("in-stuck")
 	in := f.startIngress("in-1")
 	f.exec(`UPDATE domains SET next_issue_at = NULL WHERE id = $1`, id)
-	f.run(s)
-	if got := f.state(id); got.err != "the ingress instances in-stuck did not get the HTTP-01 challenge within 500ms" {
+	held := func() bool {
+		var n int
+		if err := f.d.Pool.QueryRow(bg, `SELECT count(*) FROM ingresses
+				WHERE name = 'in-1' AND cardinality(challenge_tokens) > 0`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n > 0
+	}
+	waiting := f.issuer(func(c *Config) { c.DeliveryWait = time.Hour })
+	end := make(chan struct{})
+	waiting.deliveryEnd = end
+	ran := make(chan error, 1)
+	go func() { ran <- waiting.Run(bg) }()
+	for deadline := time.Now().Add(30 * time.Second); !held(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			close(end)
+			<-ran
+			t.Fatal("in-1 did not take the challenge within 30s")
+		}
+	}
+	close(end)
+	if err := <-ran; err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got := f.state(id); got.err != "the ingress instances in-stuck did not get the HTTP-01 challenge within 1h0m0s" {
 		t.Fatalf("with an instance that does not take it %+v", got)
 	}
 
