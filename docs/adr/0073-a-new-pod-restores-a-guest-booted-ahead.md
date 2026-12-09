@@ -207,14 +207,75 @@ the pod cold, on its untouched disk.
   keeps and loads boot snapshots; the pod service clones where it can
   and boots otherwise.
 
-### To be shown before it is accepted
+### Shown before it is accepted
 
-- That the installed Firecracker gives a snapshot's interface another
-  TAP device at the load, has the VM generation ID device, and updates
-  a drive after a load and before the vCPUs run, with the guest told
-  the new size.
-- That a guest which drops its disks' buffers after the unpark reads
-  the pod's filesystem and nothing of the stand-in's, and that a
-  virtio-net guest takes another MAC without the control queue.
-- The load's and the unpark's time against a boot on a metal node, and
-  a boot snapshot's size.
+A spike on a metal node, 2026-12-09:
+- The node: i7i.metal-24xl, host Linux 6.18.
+- The guest: Firecracker 1.17.0, with the guest kernel 7.3.8 and the
+  initramfs of FeOS 5f5de806. A shell stood in for PID 1: it parked
+  before its disk and took its word on the vsock, as `Unpark` would
+  come.
+- The comparison: boots and clones, interleaved; the snapshot's memory
+  on a tmpfs.
+
+**Firecracker**
+- **TAP device at the load.** Firecracker gives the interface the
+  clone's TAP device at the load (`network_overrides`). Each clone
+  reached its host over its own device, and the stand-in carried
+  nothing.
+- **VM generation ID.** It always has the VM generation ID device. Each
+  clone's kernel logged its reseed ("virtual machine fork"), and 30
+  clones read 30 different values from the pool before the host's bytes
+  went in.
+- **Drive update.** A drive updated after the load and before the vCPUs
+  ran (`PATCH /drives`, same path) reached the guest with its new size.
+  Without the update, the guest kept the stand-in's size and could not
+  mount the pod's ext4.
+
+**The guest's disk and MAC**
+- **Buffers.** A guest that holds the stand-in open while parked keeps
+  the stand-in's blocks in its page cache. A clone read those blocks in
+  place of the pod's disk until it dropped its buffers (`BLKFLSBUF`),
+  and the pod's after that. Mounting ext4 drops them too, and a device
+  that nobody holds open drops them at its last close.
+- **MAC.** A virtio-net guest took another MAC without the control
+  queue, and the host's neighbour entry showed it.
+
+**Times** (median; n = 30 at 1 vCPU and 1 GiB, n = 10 at 2 vCPUs and
+2 GiB)
+
+| | 1 vCPU, 1 GiB | 2 vCPUs, 2 GiB |
+|---|---|---|
+| Boot, from Firecracker's start until the guest parked | 186 ms | 172 ms |
+| Clone, from Firecracker's start until the guest's vsock connection is there again | 27 ms | 27 ms |
+| The guest's work after its word, after a boot | 13 ms | 30 ms |
+| The guest's work after its word, in a clone | 26 ms | 53 ms |
+| In all, after a boot | 199 ms | 199 ms |
+| In all, in a clone | 53 ms | 79 ms |
+
+- The 27 ms of a clone (1 vCPU, 1 GiB): 3 ms until the API answers,
+  15 ms the load, 2 ms the drive update, 1 ms the resume, and 6 ms
+  until the guest's vsock connection is there again.
+- A clone does the same work after its word at about twice the cost:
+  each page its guest touches first faults in the private mapping of the
+  snapshot's memory.
+- `huge_pages: Transparent` at the load changed nothing.
+
+**Snapshot size**
+- Firecracker writes all of the memory: 1 GiB in 403 ms, 2 GiB in
+  779 ms.
+- Punching out the pages of zeroes takes 0.65 s and 1.2 s. What is left
+  is 158 MiB and 172 MiB.
+- The vmstate is 15 KiB.
+
+**What this means for a pod's start**
+- Measured on the same node (median, n = 50), after the console, the
+  initramfs and the waits were fixed:
+  - A pod's start took 610 ms on the node.
+  - Of these, 322 ms passed from Firecracker's start to the guest's
+    attach.
+  - It took 861 ms to Ready.
+- A clone saves about 150 ms of that: a quarter of the node's part and a
+  sixth of the time to Ready.
+- Not yet measured: the guest's own setup after the unpark (mounting its
+  disk, its services), which faults more in a clone than after a boot.
