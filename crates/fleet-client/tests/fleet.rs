@@ -589,10 +589,14 @@ impl VolumeService for Volumes {
 const MESH_NETWORK: &str = "fd5e:1b2c:93a0::/48";
 const MESH_PREFIX: &str = "fd5e:1b2c:93a0:7::/64";
 
-/// What the node was told of the mesh, the last answer.
-static JOINED: Mutex<Option<(String, String)>> = Mutex::new(None);
-
-struct Node;
+/// A node's pods and the rest it reports. Each its own: what one was told
+/// of the mesh is its alone, not that of the tests' nodes before it or
+/// beside it.
+#[derive(Clone, Default)]
+struct Node {
+    /// What the node was told of the mesh, the last answer.
+    joined: Arc<Mutex<Option<(String, String)>>>,
+}
 
 impl Inventory for Node {
     fn pods(&self) -> Vec<PodInfo> {
@@ -619,7 +623,7 @@ impl Inventory for Node {
     }
 
     fn pod_prefix(&self) -> Option<String> {
-        JOINED
+        self.joined
             .lock()
             .unwrap()
             .as_ref()
@@ -631,7 +635,7 @@ impl Inventory for Node {
     }
 
     async fn joined_mesh(&self, pod_network: String, pod_prefix: String) -> Result<(), String> {
-        *JOINED.lock().unwrap() = Some((pod_network, pod_prefix));
+        *self.joined.lock().unwrap() = Some((pod_network, pod_prefix));
         Ok(())
     }
 }
@@ -639,7 +643,7 @@ impl Inventory for Node {
 /// Starts the node's side with the token in `dir`, serving `Volumes` on
 /// its node connections.
 fn node(address: &str, dir: &Path) -> fleet_client::Fleet {
-    node_with(address, dir, Node, fleet_client::STALL_LIMIT)
+    node_with(address, dir, Node::default(), fleet_client::STALL_LIMIT)
 }
 
 /// `node` with another inventory and stall limit. The node's API runs on
@@ -702,7 +706,13 @@ async fn a_node_joins_reports_renews_and_serves_its_api() {
     let (token, address) = control_plane(pki, seen.clone()).await;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("join-token"), format!("{token}\n")).unwrap();
-    let fleet = node(&address, dir.path());
+    let inventory = Node::default();
+    let fleet = node_with(
+        &address,
+        dir.path(),
+        inventory.clone(),
+        fleet_client::STALL_LIMIT,
+    );
 
     // The join: the secret alone, the node's name, a signing request.
     wait_for(&seen, "the join", |seen| !seen.joins.is_empty()).await;
@@ -760,7 +770,7 @@ async fn a_node_joins_reports_renews_and_serves_its_api() {
     })
     .await;
     assert_eq!(
-        *JOINED.lock().unwrap(),
+        *inventory.joined.lock().unwrap(),
         Some((MESH_NETWORK.to_string(), MESH_PREFIX.to_string()))
     );
     let joins = seen.lock().unwrap().mesh_joins.clone();
@@ -893,7 +903,7 @@ fn node_reviewed(address: &str, dir: &Path, root: &Path) -> fleet_client::Fleet 
     config.pod_prefix = "fd00:fe05:1::/64".into();
     config.version = "0.6.0".into();
     let calls = fleet_client::NodeCalls::new();
-    let (fleet, incoming) = fleet_client::start(config, Node, calls.clone()).unwrap();
+    let (fleet, incoming) = fleet_client::start(config, Node::default(), calls.clone()).unwrap();
     fleet.serve(
         fleet_client::server(tokio::runtime::Handle::current(), &calls)
             .add_service(VolumeServiceServer::new(Volumes)),
@@ -981,15 +991,15 @@ struct Gated(Arc<Mutex<()>>);
 impl Inventory for Gated {
     fn pods(&self) -> Vec<PodInfo> {
         let _held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        Node.pods()
+        Node::default().pods()
     }
 
     fn installed(&self) -> Installed {
-        Node.installed()
+        Node::default().installed()
     }
 
     async fn diskd(&self) -> Option<Diskd> {
-        Node.diskd().await
+        Node::default().diskd().await
     }
 }
 
@@ -1090,7 +1100,12 @@ async fn a_runtime_stalled_past_the_limit_stops_the_reports_until_it_moves() {
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("join-token"), format!("{token}\n")).unwrap();
-    let _fleet = node_with(&address, dir.path(), Node, Duration::from_secs(2));
+    let _fleet = node_with(
+        &address,
+        dir.path(),
+        Node::default(),
+        Duration::from_secs(2),
+    );
     wait_for(&seen, "reports with the renewed certificate", |seen| {
         seen.reports
             .iter()
