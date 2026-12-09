@@ -139,6 +139,34 @@ func StartListener(t testing.TB, d *db.DB) {
 	}
 }
 
+// Delivered waits until d's listener has handed the notifications of the
+// transactions committed before the call to the subscribers, so that one
+// that subscribes after it gets none of them: it sends a marker on
+// channel, which channel's subscribers must ignore, and waits for it. The
+// server delivers the notifications to the listener in the order of their
+// commits.
+func Delivered(t testing.TB, d *db.DB, channel string) {
+	t.Helper()
+	notes, unsubscribe := d.Subscribe(channel)
+	defer unsubscribe()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	marker := "delivered:" + uuid.NewString()
+	if _, err := d.Pool.Exec(ctx, "SELECT pg_notify($1, $2)", channel, marker); err != nil {
+		t.Fatalf("notify %s: %v", channel, err)
+	}
+	for {
+		select {
+		case p := <-notes:
+			if p == marker {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatalf("the marker on %s not delivered within 30s", channel)
+		}
+	}
+}
+
 // Logger returns a logger that writes to the test's log at level Info and
 // above while the test runs, and drops what comes after it ended.
 func Logger(t testing.TB) *slog.Logger {

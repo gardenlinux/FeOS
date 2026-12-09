@@ -383,11 +383,11 @@ func TestBuilderTooLarge(t *testing.T) {
 // NOTIFY ferun_ingress "*".
 func TestBuilderFullRead(t *testing.T) {
 	f := newFixture(t)
+	// The builder subscribes once the setup's own notifications came: they
+	// have the table read.
+	dbtest.Delivered(t, f.d, db.ChanIngress)
 	b := f.builder(t)
 	use(t, b)
-	// The setup's own notifications may still be on their way: let the
-	// builder take them first.
-	time.Sleep(300 * time.Millisecond)
 
 	exec := func(sql string, args ...any) {
 		t.Helper()

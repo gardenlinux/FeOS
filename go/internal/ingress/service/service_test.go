@@ -17,6 +17,7 @@ import (
 
 	"github.com/gardenlinux/feos/go/internal/apierr"
 	"github.com/gardenlinux/feos/go/internal/db"
+	"github.com/gardenlinux/feos/go/internal/db/dbtest"
 	"github.com/gardenlinux/feos/go/internal/ingress/wire"
 	"github.com/gardenlinux/feos/go/internal/mesh"
 	"github.com/gardenlinux/feos/go/internal/model"
@@ -579,10 +580,12 @@ func TestRemoval(t *testing.T) {
 // ferun_ingress "*" re-checks every ingress connected here: a revocation
 // written without a notification of its own closes the connection.
 func TestRunRechecksAll(t *testing.T) {
-	h := newHarness(t, harnessOpts{})
+	h := newHarness(t, harnessOpts{runLater: true})
 	id, c, _ := h.connect("in-0", 1, "10.0.0.1:51820")
-	// The Hello's own ferun_ingress "ingress:in-0" settles first.
-	time.Sleep(500 * time.Millisecond)
+	// The service subscribes once the Hello's own ferun_ingress
+	// "ingress:in-0", which re-checks the connection, came.
+	dbtest.Delivered(t, h.d, db.ChanIngress)
+	h.run()
 	h.exec("UPDATE ingress_certs SET revoked_at = now(), revoked_reason = 'removed' WHERE serial = $1", id.serial)
 	time.Sleep(200 * time.Millisecond)
 	if h.links.IngressConnections("in-0") != 1 {

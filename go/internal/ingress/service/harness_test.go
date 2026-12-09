@@ -75,7 +75,7 @@ func TestMain(m *testing.M) {
 
 // harness is an instance's ingress side: a database with its listener,
 // a real nodes' port on 127.0.0.1:0 whose CheckIngress is the service's,
-// and the service registered on it and running, with its table's
+// and the service registered on it and running (run), with its table's
 // builder (b).
 type harness struct {
 	t     *testing.T
@@ -85,6 +85,8 @@ type harness struct {
 	links *nodelink.Server
 	s     *Service
 	b     *table.Builder
+	// run starts the service's Run and waits until it runs.
+	run func()
 }
 
 // harnessOpts shape a harness: noMesh leaves the cluster routed; grace is
@@ -97,7 +99,8 @@ type harness struct {
 // nil), collects changes for 10 ms, and tableMod changes it before it
 // runs. renewAnytime lets RenewCertificate take a certificate long
 // before its renew time. visits is the service's Deps.Visits (none when
-// nil).
+// nil). runLater leaves the start of the service's Run to the test
+// (harness.run).
 type harnessOpts struct {
 	noMesh       bool
 	grace        time.Duration
@@ -109,13 +112,13 @@ type harnessOpts struct {
 	tableMod     func(b *table.Builder)
 	renewAnytime bool
 	visits       Visits
+	runLater     bool
 }
 
 func newHarness(t *testing.T, o harnessOpts) *harness {
 	t.Helper()
 	t.Parallel()
 	d := dbtest.New(t)
-	dbtest.StartListener(t, d)
 	log := dbtest.Logger(t)
 	h := &harness{t: t, d: d, st: store.New(d)}
 	var ula netip.Prefix
@@ -172,15 +175,21 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 	svc.Register()
 	h.links, h.s, h.b = links, svc, b
 	ctx, cancel := context.WithCancel(bg)
-	served, ran := make(chan error, 1), make(chan error, 1)
+	served := make(chan error, 1)
+	stopped := []chan error{served}
 	go func() { served <- links.Serve(ctx) }()
-	go func() { ran <- svc.Run(ctx) }()
+	h.run = func() {
+		ran := make(chan error, 1)
+		stopped = append(stopped, ran)
+		go func() { ran <- svc.Run(ctx) }()
+		eventually(t, "the service runs", svc.running)
+	}
 	t.Cleanup(func() {
 		sctx, scancel := context.WithTimeout(bg, 10*time.Second)
 		defer scancel()
 		links.Shutdown(sctx)
 		cancel()
-		for _, ch := range []chan error{served, ran} {
+		for _, ch := range stopped {
 			select {
 			case <-ch:
 			case <-time.After(10 * time.Second):
@@ -188,7 +197,9 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 			}
 		}
 	})
-	eventually(t, "the service runs", svc.running)
+	if !o.runLater {
+		h.run()
+	}
 	return h
 }
 
