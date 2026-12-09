@@ -10,6 +10,12 @@ on:
       - 'docs/**'
       - '**/*.md'
 
+# One build of master at a time, on the one runner: a newer push makes the
+# image of the commit before it moot. A tag's build is its own.
+concurrency:
+  group: oci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/master' }}
+
 jobs:
   oci_release:
     permissions:
