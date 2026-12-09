@@ -19,7 +19,13 @@ use log::{error, info, warn};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
+
+/// How long a delete waits for the processes it killed to exit.
+const EXIT_WAIT: Duration = Duration::from_secs(10);
+/// How often it looks.
+const EXIT_POLL: Duration = Duration::from_millis(10);
 
 /// Runs `f` on the blocking pool.
 async fn blocking<T: Send + 'static>(
@@ -33,6 +39,38 @@ async fn blocking<T: Send + 'static>(
 fn load(id: &str) -> Result<Container, TaskError> {
     Container::load(Path::new(RUNTIME_STATE_DIR).join(id))
         .map_err(|e| TaskError::Runtime(format!("load container {id}: {e}")))
+}
+
+/// Deletes `container`. Processes of it that run are killed first, and the
+/// delete waits until its init has exited, and with it every process of
+/// its PID namespace: libcontainer's delete kills them too, but removes
+/// their cgroup right after, which libcgroups gives up on after 100 ms
+/// while they still exit, and the delete failed with "could not delete"
+/// where they took longer, as under load.
+fn delete(container: &mut Container) -> Result<(), String> {
+    container.refresh_status().map_err(|e| e.to_string())?;
+    if container.status().can_kill()
+        && let Some(pid) = container.pid()
+    {
+        let sigkill = Signal::try_from(libc::SIGKILL).map_err(|e| e.to_string())?;
+        container.kill(sigkill, true).map_err(|e| e.to_string())?;
+        // Until the init is reaped, as this process's reaper does once it
+        // has exited: this process is its subreaper. Not with
+        // refresh_status: it looks at /proc/<pid> and then reads its stat,
+        // and fails where the reaper reaps in between.
+        let proc = Path::new("/proc").join(pid.as_raw().to_string());
+        let deadline = Instant::now() + EXIT_WAIT;
+        while proc.exists() {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "its processes did not exit within {}s of SIGKILL",
+                    EXIT_WAIT.as_secs()
+                ));
+            }
+            std::thread::sleep(EXIT_POLL);
+        }
+    }
+    container.delete(true).map_err(|e| e.to_string())
 }
 
 /// A container's stdout or stderr goes to `path` (create::output). A FIFO
@@ -69,9 +107,7 @@ fn spawn_create(req: &CreateRequest) -> Result<(std::process::Child, Vec<File>),
             "Worker: Removing stale runtime state of {}",
             req.container_id
         );
-        stale
-            .delete(true)
-            .map_err(|e| TaskError::Runtime(format!("remove stale state: {e}")))?;
+        delete(&mut stale).map_err(|e| TaskError::Runtime(format!("remove stale state: {e}")))?;
     }
 
     std::fs::create_dir_all(RUNTIME_STATE_DIR)?;
@@ -185,9 +221,8 @@ pub async fn handle_delete(
             }
             Err(e) => return Err(e),
         };
-        // force: a running container is killed first.
-        container
-            .delete(true)
+        // A running container is killed first.
+        delete(&mut container)
             .map_err(|e| TaskError::Runtime(format!("delete {}: {e}", req.container_id)))
     })
     .await;
