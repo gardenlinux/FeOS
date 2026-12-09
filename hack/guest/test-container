@@ -42,6 +42,10 @@ KV_IMAGE=docker.io/valkey/valkey:8-alpine
 FEOSCTL="${REPO_ROOT}/target/debug/feosctl"
 IMAGE="${1:-docker.io/library/busybox:1.36}"
 TIMEOUT=60
+# A call to the guest that has not returned after this long fails the test
+# and names the call, instead of holding the job until its limit. A create
+# pulls its image, whose transfers fail once they stall.
+CALL_TIMEOUT=300
 
 # Names and a /30 of this run's own, so that runs side by side do not
 # remove each other's.
@@ -77,7 +81,14 @@ DNS=169.254.0.53
 OLD_DNS=2001:db8::53
 
 log() { printf '[test-container] %s\n' "$*"; }
-fail() { log "FAIL: $*"; tail -40 "${SERIAL_LOG:-/dev/null}" >&2 || true; exit 1; }
+# Ends the test, from a command substitution too: there it ends the
+# subshell, whose stdout is not shown, and the test with TERM.
+fail() {
+  log "FAIL: $*" >&2
+  tail -40 "${SERIAL_LOG:-/dev/null}" >&2 || true
+  [ "${BASHPID}" = "$$" ] || kill -TERM "$$"
+  exit 1
+}
 
 for f in "${FC}" "${KERNEL}" "${INITRD}"; do
   [ -e "$f" ] || { log "missing $f"; exit 1; }
@@ -127,6 +138,7 @@ stop_peer() {
   PEER_PID=""
 }
 trap 'stop_peer; stop_vm; cleanup_net' EXIT
+trap 'exit 1' TERM
 
 cleanup_net
 log "node namespace ${NS}: ${TAP}, NAT via ${UPLINK} and ${EGRESS}"
@@ -214,7 +226,12 @@ boot() {
   log "booted ($1), network pushed"
 }
 
-ctl() { "${FEOSCTL}" "$1" --address "vsock:${VSOCK}" "${@:2}"; }
+ctl() {
+  local code=0
+  timeout "${CALL_TIMEOUT}" "${FEOSCTL}" "$1" --address "vsock:${VSOCK}" "${@:2}" || code=$?
+  [ "${code}" != 124 ] || fail "no answer within ${CALL_TIMEOUT}s: feosctl $*"
+  return "${code}"
+}
 cexec() { ctl container exec main -- "$@"; }
 # Pushes a pod's network as feosd does: an IPv4 /32 ($1) and an IPv6 /128
 # ($2), each via the node's address on the link, and the node's resolver,
