@@ -1,9 +1,9 @@
 #!/bin/bash
 # Guest kernel: Linux for FeOS in a Firecracker microVM.
 
-export KERNEL_VERSION=7.2.6
+export KERNEL_VERSION=7.3.8
 export KERNEL_MAJOR=7.x
-export KERNEL_SHA256=039aef84f2b0994aeda3f4fcfc3d02ec9d7a9bbb9020ea264c43f446c860f606
+export KERNEL_SHA256=92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec
 export KERNEL_CONFIG="feos-guest-linux-${KERNEL_VERSION}.config"
 
 # The config starts from Firecracker's minimal microVM guest config of the

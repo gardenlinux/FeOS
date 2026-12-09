@@ -96,6 +96,8 @@ if [ "${DIET_DEV1}" = "1" ]; then
 # bisected, disabling PCI breaks probing of mmio virtio devices → -EINVAL)
 apply --disable PNP --disable PNPACPI
 apply --disable SERIAL_8250_PNP --disable SERIAL_8250_PCI --disable SERIAL_8250_PCILIB
+# Moxa's PCIe cards, part of SERIAL_8250_PCI until Linux 7.3
+apply --disable SERIAL_8250_MOXA_PCIE
 # IPv4 push config: no DHCP/bootp/rarp autoconfig, no NetLabel
 apply --disable IP_PNP --disable NETLABEL
 fi
