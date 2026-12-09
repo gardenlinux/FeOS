@@ -4,10 +4,11 @@
 //! The container runtime: youki's libcontainer, as a library. Its calls
 //! block on the filesystem and on processes it forks, so they run on the
 //! blocking pool; a create, which clones the container's processes, runs
-//! in a process of its own (crate::create).
+//! in a process of its own (crate::create), and so does a start, which
+//! changes the working directory (crate::start).
 
 use crate::error::TaskError;
-use crate::{create, Event, RUNTIME_STATE_DIR};
+use crate::{create, start, Event, RUNTIME_STATE_DIR};
 use feos_proto::task_service::{
     CreateRequest, CreateResponse, DeleteRequest, DeleteResponse, KillRequest, KillResponse,
     StartRequest, StartResponse,
@@ -119,12 +120,10 @@ pub async fn handle_start(
     responder: oneshot::Sender<Result<StartResponse, TaskError>>,
 ) {
     let id = req.container_id.clone();
-    let result = blocking(move || {
-        load(&req.container_id)?
-            .start()
-            .map_err(|e| TaskError::Runtime(format!("start {}: {e}", req.container_id)))
-    })
-    .await;
+    let result = match blocking(move || start::spawn(&req.container_id)).await {
+        Ok(child) => start::started(&id, child).await,
+        Err(error) => Err(error),
+    };
 
     match result {
         Ok(()) => {

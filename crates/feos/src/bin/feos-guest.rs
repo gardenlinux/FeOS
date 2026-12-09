@@ -48,8 +48,10 @@ impl ServerArgs {
 
 fn main() -> Result<()> {
     // A container's create runs in a process of one thread
-    // (task_service::create): here, before there is a second.
+    // (task_service::create): here, before there is a second. Its start
+    // runs in a process of its own too (task_service::start).
     task_service::create::run_if_asked();
+    task_service::start::run_if_asked();
     // The TLS bindings' process enters its jail before it has a second
     // thread, so it starts its runtime itself. PID 1 never parses here.
     if std::process::id() != 1

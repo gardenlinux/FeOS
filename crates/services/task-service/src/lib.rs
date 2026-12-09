@@ -10,6 +10,7 @@ pub mod dispatcher;
 pub mod error;
 pub mod exec;
 pub mod server;
+pub mod start;
 pub mod worker;
 
 pub use feos_proto::task_service::{

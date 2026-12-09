@@ -36,28 +36,31 @@ pub const FLAG: &str = "--create-container";
 /// Starts the process that creates the container of `req`. Blocks while it
 /// forks.
 pub(crate) fn spawn(req: &CreateRequest) -> Result<Child, TaskError> {
+    spawn_self(&[
+        FLAG,
+        &req.container_id,
+        &req.bundle_path,
+        &req.stdout_path,
+        &req.stderr_path,
+    ])
+    .map_err(|e| TaskError::Internal(format!("the create's process: {e}")))
+}
+
+/// Starts this binary with `args`, the process of a create or of a start
+/// (crate::start), with its stdout piped. Blocks while it forks.
+pub(crate) fn spawn_self(args: &[&str]) -> std::io::Result<Child> {
     // The binary that runs, even where an upgrade has replaced its file.
     Command::new("/proc/self/exe")
-        .arg(FLAG)
-        .args([
-            &req.container_id,
-            &req.bundle_path,
-            &req.stdout_path,
-            &req.stderr_path,
-        ])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| TaskError::Internal(format!("the create's process: {e}")))
 }
 
 /// Waits for the create's process `child` of container `id` to exit;
 /// returns the pid of the container's init.
-pub(crate) async fn created(id: &str, mut child: Child) -> Result<i32, TaskError> {
-    let stdout = child.stdout.take();
-    // The reaper owns waitpid in the task service.
-    let code = feos_utils::reaper::wait_for_exit(child.id() as i32).await;
-    let said = stdout.map(written).unwrap_or_default();
+pub(crate) async fn created(id: &str, child: Child) -> Result<i32, TaskError> {
+    let (code, said) = finished(child).await;
     match code {
         0 => said
             .parse()
@@ -67,6 +70,15 @@ pub(crate) async fn created(id: &str, mut child: Child) -> Result<i32, TaskError
         ))),
         _ => Err(TaskError::Runtime(said)),
     }
+}
+
+/// Waits for `child`, the process of a create or of a start, to exit;
+/// returns its exit code and what it wrote to stdout.
+pub(crate) async fn finished(mut child: Child) -> (i32, String) {
+    let stdout = child.stdout.take();
+    // The reaper owns waitpid in the task service.
+    let code = feos_utils::reaper::wait_for_exit(child.id() as i32).await;
+    (code, stdout.map(written).unwrap_or_default())
 }
 
 /// What a process that exited wrote to `stdout`. Read without waiting for
