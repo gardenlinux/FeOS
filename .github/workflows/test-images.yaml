@@ -1,0 +1,40 @@
+name: Test Images
+
+# The images the tests run, copied from Docker Hub to
+# ghcr.io/gardenlinux/feos/test/<name>, where the tests pull them from:
+# Docker Hub limits the pulls of an address without an account, and the
+# repository's own runner shares its address with the machines beside it.
+# The repository's token may create the packages, which a person's token
+# may not.
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - hack/test-images
+      - .github/workflows/test-images.yaml
+  workflow_dispatch:
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Copy the Images
+        # Every platform of each, so that a digest stays Docker Hub's.
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          grep -v -e '^#' -e '^$' hack/test-images | while read -r source; do
+            name="${source#docker.io/}"
+            name="${name#library/}"
+            skopeo copy --all --retry-times 3 --dest-creds "${{ github.actor }}:${TOKEN}" \
+              "docker://${source}" "docker://ghcr.io/gardenlinux/feos/test/${name}"
+          done

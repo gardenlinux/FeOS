@@ -1,0 +1,9 @@
+# The images the tests run, as Docker Hub names them. The workflow
+# test-images copies each to ghcr.io/gardenlinux/feos/test/<name>, its name
+# without docker.io/ and library/, where the tests pull them from.
+docker.io/library/busybox:1.36
+docker.io/library/alpine:3
+docker.io/library/alpine:3.20
+docker.io/library/postgres:17-alpine
+docker.io/valkey/valkey:8-alpine
+docker.io/curlimages/curl:8.11.1
