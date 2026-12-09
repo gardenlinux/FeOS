@@ -80,7 +80,7 @@ func newUpstreams(cfg Config, dial func(ctx context.Context, network, addr strin
 // failure is a dialError.
 //
 // The second check closes the race with a change of the table during
-// the dial: Proxy.SetState stores the new table before it cuts, under
+// the dial: Proxy.SetState stores the new table before it picks, under
 // the pool's lock, the connections to what the table dropped, and the
 // check runs under that lock as the connection joins the pool, so
 // either the cut sees the connection or the check sees the new table.
@@ -122,25 +122,24 @@ func (u *upstreams) closeIdle() {
 // closeAll closes every connection of the pool, idle or not.
 func (u *upstreams) closeAll() {
 	u.tr.CloseIdleConnections()
-	u.closeIf(func(*trackedConn) bool { return true })
+	for _, c := range u.matching(func(*trackedConn) bool { return true }) {
+		_ = c.Close()
+	}
 }
 
-// closeIf closes every connection of the pool, idle or not, for which
-// cut reports true, and returns how many. cut runs under the pool's
-// lock, which guards trackedConn.leftAt.
-func (u *upstreams) closeIf(cut func(c *trackedConn) bool) int {
+// matching returns the connections of the pool, idle or not, for which
+// cut reports true. cut runs under the pool's lock, which guards
+// trackedConn.leftAt.
+func (u *upstreams) matching(cut func(c *trackedConn) bool) []*trackedConn {
 	u.mu.Lock()
+	defer u.mu.Unlock()
 	var conns []*trackedConn
 	for c := range u.conns {
 		if cut(c) {
 			conns = append(conns, c)
 		}
 	}
-	u.mu.Unlock()
-	for _, c := range conns {
-		_ = c.Close()
-	}
-	return len(conns)
+	return conns
 }
 
 // open is how many connections the pool holds.

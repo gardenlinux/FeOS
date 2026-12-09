@@ -341,16 +341,23 @@ func (p *Proxy) SetState(s *wire.State) {
 	}
 	p.mu.Unlock()
 	close(old.changed)
+	// The cut picks its connections before the attempts end: an
+	// attempt's end closes its connection in a goroutine of its own
+	// (ReverseProxy's for an upgrade, the transport's for an answer),
+	// which may come before the cut closes it, and the cut counts it
+	// all the same.
+	var cut []*trackedConn
+	if left {
+		p.up.closeIdle()
+		cut = p.unrouted(t, time.Now())
+	}
 	// The attempts the table no longer admits end first, with their
-	// cause, so that an attempt whose connection cutConns closes as well
+	// cause, so that an attempt whose connection the cut closes as well
 	// is read as the table's cut (re-routed), not as the instance failing.
 	if n := p.visits.retable(t); n > 0 {
 		p.log.Info("closed the connections of visits whose environment no longer admits them", "attempts", n)
 	}
-	if left {
-		p.up.closeIdle()
-		p.cutConns(t, time.Now())
-	}
+	p.closeCut(cut)
 }
 
 // route tells what a dial address reaches in the current table.
@@ -363,15 +370,21 @@ func (p *Proxy) route(addr string) (dialTarget, bool) {
 	return to, ok
 }
 
-// cutConns closes the open connections, upgraded ones and streaming
+// cutConns closes the open connections to instances that the table t
+// does not route to (unrouted).
+func (p *Proxy) cutConns(t *table, now time.Time) {
+	p.closeCut(p.unrouted(t, now))
+}
+
+// unrouted returns the open connections, upgraded ones and streaming
 // answers included, to instances that the table t does not route to: at
 // once when what they reached is no longer routed (the environment was
 // unpublished or deleted, the service lost its routes, or the instance
 // its port), so that unpublishing ends every way in; after the grace
 // when only the instance left a service that stays routed, so that the
 // requests of a stopping replica end with its pod, not before.
-func (p *Proxy) cutConns(t *table, now time.Time) {
-	n := p.up.closeIf(func(c *trackedConn) bool {
+func (p *Proxy) unrouted(t *table, now time.Time) []*trackedConn {
+	return p.up.matching(func(c *trackedConn) bool {
 		if _, ok := t.dials[c.addr]; ok {
 			c.leftAt = time.Time{}
 			return false
@@ -384,7 +397,15 @@ func (p *Proxy) cutConns(t *table, now time.Time) {
 		}
 		return true
 	})
-	if n > 0 {
+}
+
+// closeCut closes the connections that a table cut (unrouted) and counts
+// them, those that closed since they were picked included.
+func (p *Proxy) closeCut(conns []*trackedConn) {
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	if n := len(conns); n > 0 {
 		p.m.connsCut.Add(uint64(n))
 		p.log.Info("closed connections to instances the table no longer routes to", "connections", n)
 	}
