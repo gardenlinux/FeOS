@@ -330,6 +330,10 @@ ctl container create --image-ref "${IMAGE}" --id ticks \
   -- sh -c 'i=0; while :; do echo "tick $i"; i=$((i + 1)); sleep 0.1; done' >/dev/null
 ctl container start ticks >/dev/null
 FOLLOW_LOG="${RUN_DIR}/follow.log"
+# A log a call in the background writes is emptied before the call starts:
+# the call's own redirection empties it only once the call's process runs,
+# and the wait after it may read the log of an earlier run before that.
+: >"${FOLLOW_LOG}"
 ctl container logs ticks --follow --tail 1 >"${FOLLOW_LOG}" 2>&1 &
 FOLLOW_PID=$!
 for _ in $(seq 100); do [ "$(wc -l <"${FOLLOW_LOG}")" -ge 20 ] && break; sleep 0.1; done
@@ -432,9 +436,11 @@ grep -q "Example Domain" <<<"$(tool webfetch https://example.com/)" || fail "too
 log "tools read, write, edit, rg, fd and webfetch in the container"
 
 WATCH_LOG="${RUN_DIR}/watch.log"
+: >"${WATCH_LOG}"
 "${FEOSCTL}" watch --address "vsock:${VSOCK}" --container main /work >"${WATCH_LOG}" 2>&1 &
 WATCH_PID=$!
 for _ in $(seq 50); do grep -q "^watching" "${WATCH_LOG}" && break; sleep 0.1; done
+grep -q "^watching" "${WATCH_LOG}" || fail "the watch did not start: $(cat "${WATCH_LOG}")"
 cexec touch /work/new-file
 for _ in $(seq 50); do grep -q "CREATED /work/new-file" "${WATCH_LOG}" && break; sleep 0.1; done
 kill "${WATCH_PID}" 2>/dev/null || true
@@ -509,6 +515,7 @@ DB_ID=spiffe://feos.test/project/t/env/e/addon/db
 PEER_LOG="${RUN_DIR}/peer.log"
 rm -f "${VSOCK}_10002"
 start_peer() {
+  : >"${PEER_LOG}"
   # Not through node(): PEER_PID has to be sudo's, which passes the kill on.
   sudo ip netns exec "${NS}" "${PEER}" "${VSOCK}_10002" "[${NODE_IP6}]:15432" "${POD_ID}" "${DB_ID}" \
     >"${PEER_LOG}" 2>&1 &
