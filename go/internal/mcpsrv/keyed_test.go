@@ -393,19 +393,40 @@ func TestKeyedHangUp(t *testing.T) {
 
 // A session client's abort through the SDK hangs up first and sends
 // notifications/cancelled after: the cancel finds the call with an id of
-// the request that ended, and cancels it in the guest.
+// the request that ended, and cancels it in the guest. The output the
+// instance received before is the call's.
 func TestKeyedAbort(t *testing.T) {
-	h := newHarness(t, toolstest.Options{}, Config{})
+	// No heartbeat on the timer: every progress notification is a chunk's.
+	h := newHarness(t, toolstest.Options{}, Config{ProgressInterval: time.Hour})
 	h.runCalls()
-	cs := h.session(legacy)
+	// The call's progress says the output reached the instance; the node's
+	// send of it does not, and a cancel ends the exec stream with a chunk
+	// still on its way (as TestKeyedCancelLocal in tools waits for the
+	// starter's heartbeat).
+	arrived := make(chan struct{}, 1)
+	cs, err := h.connect(h.http.URL, h.token, &mcp.ClientOptions{
+		ProgressNotificationHandler: func(context.Context, *mcp.ProgressNotificationClientRequest) {
+			select {
+			case arrived <- struct{}{}:
+			default:
+			}
+		},
+	}, legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cs.Close() })
 	x := holdExec(h.env)
 	ctx, cancel := context.WithCancel(bg)
 	done := make(chan error, 1)
 	go func() {
-		_, err := keyedCall(ctx, cs, "bash", map[string]any{"command": "wait"}, "abort")
+		params := &mcp.CallToolParams{Name: "bash", Arguments: map[string]any{"command": "wait"}, Meta: mcp.Meta{"ferun.callId": "abort"}}
+		params.SetProgressToken("abort")
+		_, err := cs.CallTool(ctx, params)
 		done <- err
 	}()
 	wait(t, x.started, "the call's exec")
+	wait(t, arrived, "the call's output at the instance")
 	cancel()
 	received(t, x.cancelled, 5*time.Second, "the abort's cancel of the exec")
 	if err := <-done; err == nil {
