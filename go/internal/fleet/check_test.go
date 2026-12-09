@@ -270,12 +270,30 @@ func TestPresentationLocks(t *testing.T) {
 	if _, err := tx.Exec(bg, "SELECT 1 FROM nodes WHERE name = 'n1' FOR UPDATE"); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
-	for range 20 {
-		h.s.OnPresented("n1", first, "198.51.100.1:5000")
+	waiting := func() int {
+		var n int
+		h.scalar(&n, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)
+		return n
 	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("20 presentations of the current certificate took %v behind the row lock", took)
+	// The presentations of the current certificate end with the lock still
+	// held, and none waits on it meanwhile: one that took the lock would
+	// wait behind tx for its lock timeout.
+	presented := make(chan struct{})
+	go func() {
+		defer close(presented)
+		for range 20 {
+			h.s.OnPresented("n1", first, "198.51.100.1:5000")
+		}
+	}()
+	for ended := false; !ended; {
+		select {
+		case <-presented:
+			ended = true
+		case <-time.After(10 * time.Millisecond):
+		}
+		if n := waiting(); n > 0 {
+			t.Fatalf("%d presentations of the current certificate wait on the node's row lock", n)
+		}
 	}
 
 	// The renewed certificate's first presentations queue on the lock,
@@ -287,11 +305,6 @@ func TestPresentationLocks(t *testing.T) {
 			defer done.Done()
 			h.s.OnPresented("n1", second, "198.51.100.1:6000")
 		}()
-	}
-	waiting := func() int {
-		var n int
-		h.scalar(&n, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)
-		return n
 	}
 	waitFor(t, "four presentations waiting on the lock", 5*time.Second, func() bool { return waiting() == maxPresentations })
 	never := time.Now().Add(300 * time.Millisecond)
