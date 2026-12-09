@@ -87,6 +87,69 @@ fn status_field(pid: u32, field: &str) -> String {
         .to_string()
 }
 
+/// Whether a thread of this process without capabilities can read the
+/// environment of process `pid`, which the kernel lets a user read of a
+/// process of its own that has no capabilities the reader lacks, and only
+/// while that is dumpable. Root reads it always, by CAP_SYS_PTRACE, and
+/// the tests run as root: the thread drops its effective capabilities
+/// first, which are its own (the other threads of the test keep theirs).
+fn readable_without_capabilities(pid: u32) -> bool {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    std::thread::spawn(move || {
+        let mut header = Header {
+            version: 0x2008_0522, // _LINUX_CAPABILITY_VERSION_3
+            pid: 0,
+        };
+        let mut data = [Data::default(); 2];
+        // SAFETY: a version 3 header and its two data structs.
+        let got = unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) };
+        assert_eq!(got, 0, "capget: {}", std::io::Error::last_os_error());
+        for d in &mut data {
+            d.effective = 0;
+        }
+        // SAFETY: as above; it sets the calling thread's capabilities.
+        let set = unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_ptr()) };
+        assert_eq!(set, 0, "capset: {}", std::io::Error::last_os_error());
+        std::fs::read(format!("/proc/{pid}/environ")).is_ok()
+    })
+    .join()
+    .unwrap()
+}
+
+/// A `sleep` of this process's user that is dumpable and has no
+/// capabilities, also when the user is root: its bounding set is empty.
+fn dumpable_without_capabilities() -> Child {
+    let last: libc::c_ulong = std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut cmd = Command::new("sleep");
+    cmd.arg("30");
+    // SAFETY: only prctl between fork and exec. A user without
+    // CAP_SETPCAP may not drop any, and has none to drop.
+    unsafe {
+        cmd.pre_exec(move || {
+            for cap in 0..=last {
+                libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0);
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn().unwrap()
+}
+
 fn binding(name: &str, upstream: &str, ca: &str) -> HttpBinding {
     HttpBinding {
         name: name.into(),
@@ -139,14 +202,18 @@ async fn the_jailed_binary_serves_both_modes() {
     assert_eq!(status_field(pid, "NoNewPrivs"), "1");
     assert_eq!(status_field(pid, "CapEff"), "0000000000000000");
     assert_eq!(status_field(pid, "CapPrm"), "0000000000000000");
-    let fds: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
-        .map(|d| {
-            d.map(|e| e.unwrap().file_name().into_string().unwrap())
-                .collect()
-        })
-        .unwrap_or_default();
-    // Readable only while the process is dumpable, which it is not.
-    assert!(fds.is_empty(), "{fds:?}");
+    // Not dumpable: its user may not read its environment (nor its memory
+    // or descriptors), as it may that of a dumpable process of its own
+    // without capabilities, which shows that the check tells them apart.
+    let mut dumpable = dumpable_without_capabilities();
+    assert_eq!(status_field(dumpable.id(), "CapPrm"), "0000000000000000");
+    assert!(
+        readable_without_capabilities(dumpable.id()),
+        "the check checks"
+    );
+    let _ = dumpable.kill();
+    let _ = dumpable.wait();
+    assert!(!readable_without_capabilities(pid));
 
     let node = Node::new().await;
     let mut s = h1(node.connect(&feosd, 80).await).await;
