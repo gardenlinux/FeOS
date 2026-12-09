@@ -83,6 +83,11 @@ func (c *Controller) stepService(ctx context.Context, s *stepState, name string,
 		s.wait(objectName(spec.KindService, name), "service %s waits for the addons and the deploy jobs", name)
 		return
 	}
+	// R fails before its new instances are healed: one that exited 3
+	// times, its backoff passed by now, is not started a fourth time.
+	if deploying(v) && c.rolloutFailed(ctx, s, name, svc, p, cur, old) {
+		return
+	}
 	var lost []store.EnvInstanceRow
 	for _, r := range cur {
 		c.keep(ctx, v, r, p.idle)
@@ -102,9 +107,6 @@ func (c *Controller) stepService(ctx context.Context, s *stepState, name string,
 		})
 	}
 	desired := replicasOf(svc)
-	if deploying(v) && c.rolloutFailed(ctx, s, name, svc, p, cur, old) {
-		return
-	}
 	ready := 0
 	for _, r := range cur {
 		if live(r, idles) {
