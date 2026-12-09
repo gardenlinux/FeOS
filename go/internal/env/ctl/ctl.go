@@ -282,7 +282,8 @@ type Controller struct {
 	specs *specCache
 
 	// bg is the parent of the work that outlives a call (RestartService's
-	// replica restarts); Run's end cancels it and waits for wg.
+	// replica restarts, started by goBg); Run's end cancels it and waits
+	// for wg.
 	bg       context.Context
 	cancelBg context.CancelFunc
 	wg       sync.WaitGroup
@@ -348,10 +349,28 @@ func New(deps Deps) (*Controller, error) {
 // term, inside the loops; a restart of a service's replicas with ctx).
 func (c *Controller) Run(ctx context.Context) error {
 	<-ctx.Done()
+	c.mu.Lock()
 	c.cancelBg()
+	c.mu.Unlock()
 	c.wg.Wait()
-	c.pool.wait()
+	c.pool.close()
 	return nil
+}
+
+// goBg runs fn in a goroutine of the background work Run waits for, unless
+// Run's end began: then it runs nothing. Under mu, as Run's cancelBg is,
+// so that every wg.Add comes before Run's Wait.
+func (c *Controller) goBg(fn func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.bg.Err() != nil {
+		return
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		fn()
+	}()
 }
 
 // Loops returns the controller's leader loops (§4.2).

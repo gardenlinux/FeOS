@@ -21,7 +21,7 @@ const poolWorkers = 8
 // whose key is queued or running is not queued again (single flight per
 // row). Each task runs with the context it was queued with, the loop's,
 // which ends with the leader's term; a worker ends when the queue is
-// empty.
+// empty. Once closed, the pool queues nothing more.
 type pool struct {
 	log     *slog.Logger
 	workers int
@@ -30,6 +30,7 @@ type pool struct {
 	queue   []task
 	keys    map[string]bool
 	running int
+	closed  bool
 	wg      sync.WaitGroup
 }
 
@@ -44,15 +45,15 @@ func newPool(workers int, log *slog.Logger) *pool {
 	return &pool{log: log, workers: workers, keys: map[string]bool{}}
 }
 
-// run queues fn under key unless a task of key is queued or running; it
-// reports whether it queued it.
+// run queues fn under key unless a task of key is queued or running or the
+// pool is closed; it reports whether it queued it.
 func (p *pool) run(ctx context.Context, key string, fn func(ctx context.Context)) bool {
 	if ctx.Err() != nil {
 		return false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.keys[key] {
+	if p.closed || p.keys[key] {
 		return false
 	}
 	p.keys[key] = true
@@ -94,8 +95,19 @@ func (p *pool) work() {
 	}
 }
 
-// wait waits for the running tasks; their contexts end them.
-func (p *pool) wait() { p.wg.Wait() }
+// close makes the pool queue nothing more and waits for the tasks it has;
+// their contexts end them. The loops that queue tasks may still run while
+// it waits, as Run's context and the leader's term end apart: what they
+// queue after it is refused. closed is set under mu, so that every
+// worker's wg.Add comes before the Wait, as sync.WaitGroup requires;
+// without, a task queued as the wait began could start a worker after
+// close returned, or make Wait panic.
+func (p *pool) close() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.wg.Wait()
+}
 
 // ensureKey is the pool's key of a row's Ensure.
 func ensureKey(id podid.ID) string { return "ensure/" + id.String() }

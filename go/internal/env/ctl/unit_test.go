@@ -552,7 +552,8 @@ func TestFreeReplicas(t *testing.T) {
 }
 
 // The pool runs a key once at a time, at most its workers at once, and
-// every task with its context.
+// every task with its context; closed, it waits for its tasks and queues
+// nothing more.
 func TestPool(t *testing.T) {
 	p := newPool(2, nil)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -585,17 +586,21 @@ func TestPool(t *testing.T) {
 		t.Errorf("%d tasks at once", peak.Load())
 	}
 	close(release)
-	p.wait()
-	if ran.Load() != 3 || p.busy("a") {
-		t.Errorf("%d tasks ran", ran.Load())
-	}
+	eventually(t, 5*time.Second, "the three tasks ran", func() bool { return ran.Load() == 3 && !p.busy("a") })
 	if !p.run(ctx, "a", task) {
 		t.Error("a key did not run again after its task")
 	}
-	p.wait()
-	cancel()
-	if p.run(ctx, "z", task) {
+	ended, end := context.WithCancel(ctx)
+	end()
+	if p.run(ended, "z", task) {
 		t.Error("a task was queued with an ended context")
+	}
+	p.close()
+	if ran.Load() != 4 || p.busy("a") {
+		t.Errorf("%d tasks ran before close returned", ran.Load())
+	}
+	if p.run(ctx, "y", task) {
+		t.Error("a closed pool queued a task")
 	}
 }
 

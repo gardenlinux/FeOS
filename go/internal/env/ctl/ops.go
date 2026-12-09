@@ -212,9 +212,7 @@ func (c *Controller) RestartService(ctx context.Context, envID uuid.UUID, name s
 	if err := c.restartReplica(ctx, ids[0]); err != nil {
 		return err
 	}
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
+	c.goBg(func() {
 		for i := 1; i < len(ids); i++ {
 			if !c.waitReady(c.bg, ids[i-1], idles) {
 				return
@@ -224,7 +222,7 @@ func (c *Controller) RestartService(ctx context.Context, envID uuid.UUID, name s
 				return
 			}
 		}
-	}()
+	})
 	return nil
 }
 
