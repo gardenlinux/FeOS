@@ -287,11 +287,11 @@ func TestEnsurePreemptRefused(t *testing.T) {
 			// Ensure's.
 			sb, hd, upload := h.hibernatingAtUpload("n1")
 			var begins, gets atomic.Int64
-			e.preBeginHook = func(_ context.Context, id podid.ID, kind OpKind) {
+			e.SetPreBeginHook(func(_ context.Context, id podid.ID, kind OpKind) {
 				if id == sb.ID && kind == OpResume {
 					begins.Add(1)
 				}
-			}
+			})
 			n.Script().SetHook(podv1.PodService_GetPod_FullMethodName, func(context.Context, string, any) error {
 				gets.Add(1)
 				return nil
@@ -375,7 +375,7 @@ func TestEnsurePreemptTooLate(t *testing.T) {
 	head := h.watchCalls("n1", testnode.HibernateHead, true)
 	resumes := h.watchCalls("n1", podv1.PodService_ResumePod_FullMethodName, false)
 	var once sync.Once
-	e.preBeginHook = func(_ context.Context, id podid.ID, kind OpKind) {
+	e.SetPreBeginHook(func(_ context.Context, id podid.ID, kind OpKind) {
 		if id != sb.ID || kind != OpResume {
 			return
 		}
@@ -387,7 +387,7 @@ func TestEnsurePreemptTooLate(t *testing.T) {
 				t.Error("the hibernation did not reach its head")
 			}
 		})
-	}
+	})
 	// Once the ResumePod has come, and the node shows the hibernation past
 	// its point of no return, its head is put.
 	pc := h.pods("n1")

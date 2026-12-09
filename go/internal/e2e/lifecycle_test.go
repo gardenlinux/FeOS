@@ -20,6 +20,7 @@ import (
 	"github.com/gardenlinux/feos/go/internal/config"
 	"github.com/gardenlinux/feos/go/internal/model"
 	"github.com/gardenlinux/feos/go/internal/podid"
+	engine "github.com/gardenlinux/feos/go/internal/sandbox"
 	"github.com/gardenlinux/feos/go/internal/testnode"
 )
 
@@ -149,8 +150,9 @@ func (c *cluster) lockWaiters(lock string) int {
 }
 
 // Scenario 3: the leader pauses an idle sandbox; an idle pause and an
-// admission interleaved at the sandbox's row lock (the test holds it while
-// both queue up, in either order) never suspend a running exec; a long
+// admission interleaved at the sandbox's row lock (one holds it in its
+// transaction, held there by the engines' hooks, while the other queues
+// up behind it, in either order) never suspend a running exec; a long
 // exec is not paused right after it ends.
 func TestIdlePause(t *testing.T) {
 	t.Parallel()
@@ -170,30 +172,44 @@ func TestIdlePause(t *testing.T) {
 		t.Fatalf("after the idle pause: %q", out)
 	}
 
+	// hooks sets the hooks of every instance's engine.
+	hooks := func(preBegin, begin engine.OpHook, admit engine.AdmitHook) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, in := range c.instances {
+			in.Engine.SetPreBeginHook(preBegin)
+			in.Engine.SetBeginHook(begin)
+			in.Engine.SetAdmitHook(admit)
+		}
+	}
+	closed := func(ch <-chan struct{}) func() bool {
+		return func() bool {
+			select {
+			case <-ch:
+				return true
+			default:
+				return false
+			}
+		}
+	}
 	for _, pauseFirst := range []bool{true, false} {
 		sb := c.create(nil)
 		c.run(nil, sb, "true")
-		// The row is held before the sandbox is idle, so that the idle
-		// pause's begin and the exec's admission queue behind the test.
-		tx, err := c.db.Pool.Begin(bg)
-		if err != nil {
-			t.Fatal(err)
+		// The first of the two holds the row in its transaction until it
+		// is released, and the other waits for the lock behind it: the
+		// lock timeout of a wait (5 s) does not reorder them.
+		held, release := make(chan struct{}), make(chan struct{})
+		var heldOnce, releaseOnce sync.Once
+		hold := func(ctx context.Context) {
+			heldOnce.Do(func() { close(held) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
 		}
-		// A check that fails below ends the test before the rollback, and
-		// the cleanup's close of the pool would wait for this connection.
-		defer func() { _ = tx.Rollback(bg) }()
-		if _, err := tx.Exec(bg, "SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE", sb.id); err != nil {
-			t.Fatal(err)
-		}
-		locked := time.Now()
-		// The idle loop runs every second: two seconds past the idle time
-		// its pause's begin waits. A Sync after a late pod event of the
-		// create may wait before it, with the same lock; it changes
-		// nothing. Every wait ends within the lock timeout (5 s).
-		idleWaits := func() bool {
-			return time.Since(locked) > idle+2*time.Second && c.lockWaiters("FOR UPDATE") >= 1
-		}
-		admissionWaits := func() bool { return c.lockWaiters("FOR NO KEY UPDATE") >= 1 }
+		free := func() { releaseOnce.Do(func() { close(release) }) }
+		// A check that fails below ends the test with the row held.
+		defer free()
 		type result struct {
 			r   reply
 			err error
@@ -206,18 +222,40 @@ func TestIdlePause(t *testing.T) {
 			}()
 		}
 		if pauseFirst {
-			eventually(t, 4*time.Second, "the idle pause waiting", idleWaits)
+			// The idle pause's begin holds the row; the exec's admission,
+			// which read the sandbox running, waits for it.
+			hooks(nil, func(ctx context.Context, id podid.ID, kind engine.OpKind) {
+				if id == sb.id && kind == engine.OpPause {
+					hold(ctx)
+				}
+			}, nil)
+			eventually(t, 30*time.Second, "the idle pause's begin holding the row", closed(held))
 			execute()
-			eventually(t, 1500*time.Millisecond, "the admission waiting", admissionWaits)
+			eventually(t, 30*time.Second, "the admission waiting", func() bool { return c.lockWaiters("FOR NO KEY UPDATE") >= 1 })
 		} else {
+			// The exec's admission holds the row; an idle pause that begins
+			// meanwhile read the sandbox idle, and waits for it. A Sync
+			// after a late pod event of the create may wait with the same
+			// lock; it changes nothing.
+			pausing := make(chan struct{})
+			var pausingOnce sync.Once
+			hooks(func(_ context.Context, id podid.ID, kind engine.OpKind) {
+				if id == sb.id && kind == engine.OpPause && closed(held)() {
+					pausingOnce.Do(func() { close(pausing) })
+				}
+			}, nil, func(ctx context.Context, id podid.ID) {
+				if id == sb.id {
+					hold(ctx)
+				}
+			})
 			execute()
-			eventually(t, 2*time.Second, "the admission waiting", admissionWaits)
-			eventually(t, 4*time.Second, "the idle pause waiting", idleWaits)
+			eventually(t, 30*time.Second, "the admission holding the row", closed(held))
+			eventually(t, 30*time.Second, "the idle pause's begin", closed(pausing))
+			eventually(t, 30*time.Second, "the idle pause waiting", func() bool { return c.lockWaiters("FOR UPDATE") >= 1 })
 		}
-		if err := tx.Rollback(bg); err != nil {
-			t.Fatal(err)
-		}
+		free()
 		res := <-done
+		hooks(nil, nil, nil)
 		if res.err != nil {
 			t.Fatalf("pause first %v: %v", pauseFirst, res.err)
 		}

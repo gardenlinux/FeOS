@@ -140,8 +140,8 @@ func (r *runner) beginOn(ctx context.Context, id podid.ID, in OpIntent, target s
 		if in.preempt != uuid.Nil {
 			return preemptEnded(id)
 		}
-		if e.beginHook != nil {
-			e.beginHook(ctx, id, in.Kind)
+		if hook := e.beginHook(); hook != nil {
+			hook(ctx, id, in.Kind)
 		}
 		if err := r.precheck(ctx, tx, row, in, target); err != nil {
 			return err

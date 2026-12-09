@@ -354,8 +354,8 @@ func (r *runner) start(ctx context.Context, id podid.ID, in OpIntent, wait bool)
 	if h := r.joinable(id, in); h != nil {
 		return h, nil
 	}
-	if r.e.preBeginHook != nil {
-		r.e.preBeginHook(ctx, id, in.Kind)
+	if hook := r.e.preBeginHook(); hook != nil {
+		hook(ctx, id, in.Kind)
 	}
 	if !r.enterBegin() {
 		return nil, r.stoppingError()

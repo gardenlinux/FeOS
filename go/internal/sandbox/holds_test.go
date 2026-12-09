@@ -136,13 +136,13 @@ func TestIdlePauseAdmissionInterleaved(t *testing.T) {
 	h.idleSince(sb.ID)
 	gate := make(chan struct{})
 	locked := make(chan struct{}, 1)
-	e.admitHook = func(context.Context, podid.ID) {
+	e.SetAdmitHook(func(context.Context, podid.ID) {
 		select {
 		case locked <- struct{}{}:
 		default:
 		}
 		<-gate
-	}
+	})
 	type acquired struct {
 		lease   model.Lease
 		release func()
@@ -168,7 +168,7 @@ func TestIdlePauseAdmissionInterleaved(t *testing.T) {
 	wantErr(t, <-paused, model.ErrPrecondition, "")
 	h.podState("n1", sb.ID, podv1.PodState_POD_STATE_RUNNING)
 	a.release()
-	e.admitHook = nil
+	e.SetAdmitHook(nil)
 
 	// The pause's begin holds the row while the admission waits: the
 	// pause goes first, and the admission, which then finds the sandbox
@@ -178,7 +178,7 @@ func TestIdlePauseAdmissionInterleaved(t *testing.T) {
 	h.idleSince(sb2.ID)
 	gate2 := make(chan struct{})
 	inBegin := make(chan struct{}, 1)
-	e.beginHook = func(_ context.Context, id podid.ID, kind OpKind) {
+	e.SetBeginHook(func(_ context.Context, id podid.ID, kind OpKind) {
 		if id != sb2.ID || kind != OpPause {
 			return
 		}
@@ -187,7 +187,7 @@ func TestIdlePauseAdmissionInterleaved(t *testing.T) {
 		default:
 		}
 		<-gate2
-	}
+	})
 	go func() {
 		_, err := h.begin(sb2.ID, OpIntent{Kind: OpPause, Trigger: TriggerIdle, Target: "n1"})
 		paused <- err
@@ -198,7 +198,7 @@ func TestIdlePauseAdmissionInterleaved(t *testing.T) {
 		acq <- acquired{l, r, err}
 	}()
 	time.Sleep(300 * time.Millisecond)
-	e.beginHook = nil
+	e.SetBeginHook(nil)
 	close(gate2)
 	if err := <-paused; err != nil {
 		t.Fatal(err)

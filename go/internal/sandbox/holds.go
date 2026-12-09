@@ -93,8 +93,8 @@ func (e *Engine) admitHold(ctx context.Context, k holdKey, hs *holdState) (model
 		if err != nil {
 			return err
 		}
-		if e.admitHook != nil {
-			e.admitHook(ctx, k.id)
+		if hook := e.admitHook(); hook != nil {
+			hook(ctx, k.id)
 		}
 		if row.ClientState != model.StateRunning || row.Op != "" {
 			return nil

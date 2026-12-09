@@ -361,16 +361,9 @@ type Engine struct {
 
 	rl *rateLog
 
-	// preBeginHook, when set, runs in Start right before the begin's
-	// transaction, after Before begin: tests let another instance act
-	// between a caller's read and its begin there.
-	preBeginHook func(ctx context.Context, id podid.ID, kind OpKind)
-	// beginHook, when set, runs inside a fresh begin's transaction after
-	// the row is locked, before its rechecks: tests inject delays there.
-	beginHook func(ctx context.Context, id podid.ID, kind OpKind)
-	// admitHook, when set, runs inside Acquire's transaction after the
-	// row is locked: tests inject delays there.
-	admitHook func(ctx context.Context, id podid.ID)
+	// testHooks are the tests' hooks in an op's begin and in a hold's
+	// admission (SetPreBeginHook, SetBeginHook, SetAdmitHook).
+	testHooks testHooks
 	// connHook, when set, runs where an op gets its connection; an error
 	// is taken for a connection that could not be had: tests inject it.
 	connHook func(h *OpHandle) error

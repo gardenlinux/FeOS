@@ -139,6 +139,70 @@ func (e *Engine) secretResolver() SecretResolver {
 	return e.hooks.secrets
 }
 
+// OpHook is a test's hook in an op's begin: it gets the sandbox and the
+// op's kind.
+type OpHook func(ctx context.Context, id podid.ID, kind OpKind)
+
+// AdmitHook is a test's hook in a hold's admission: it gets the sandbox.
+type AdmitHook func(ctx context.Context, id podid.ID)
+
+// testHooks are the hooks the tests set, also while the engine runs.
+type testHooks struct {
+	mu       sync.Mutex
+	preBegin OpHook
+	begin    OpHook
+	admit    AdmitHook
+}
+
+// SetPreBeginHook sets the hook that runs in Start right before an op's
+// begin transaction, after Before begin; nil: none. Tests let another
+// instance act between a caller's read and its begin there, or see that
+// an op begins.
+func (e *Engine) SetPreBeginHook(h OpHook) {
+	e.testHooks.mu.Lock()
+	defer e.testHooks.mu.Unlock()
+	e.testHooks.preBegin = h
+}
+
+// SetBeginHook sets the hook that runs inside a fresh begin's transaction
+// after the row is locked, before its rechecks; nil: none. Tests delay or
+// hold the begin there, and the row's lock with it.
+func (e *Engine) SetBeginHook(h OpHook) {
+	e.testHooks.mu.Lock()
+	defer e.testHooks.mu.Unlock()
+	e.testHooks.begin = h
+}
+
+// SetAdmitHook sets the hook that runs inside a hold's admission
+// (Acquire's transaction) after the row is locked; nil: none. Tests delay
+// or hold the admission there, and the row's lock with it.
+func (e *Engine) SetAdmitHook(h AdmitHook) {
+	e.testHooks.mu.Lock()
+	defer e.testHooks.mu.Unlock()
+	e.testHooks.admit = h
+}
+
+// preBeginHook is the hook SetPreBeginHook set, or nil.
+func (e *Engine) preBeginHook() OpHook {
+	e.testHooks.mu.Lock()
+	defer e.testHooks.mu.Unlock()
+	return e.testHooks.preBegin
+}
+
+// beginHook is the hook SetBeginHook set, or nil.
+func (e *Engine) beginHook() OpHook {
+	e.testHooks.mu.Lock()
+	defer e.testHooks.mu.Unlock()
+	return e.testHooks.begin
+}
+
+// admitHook is the hook SetAdmitHook set, or nil.
+func (e *Engine) admitHook() AdmitHook {
+	e.testHooks.mu.Lock()
+	defer e.testHooks.mu.Unlock()
+	return e.testHooks.admit
+}
+
 // prepareHook is the hook SetPrepareHook set, or nil.
 func (e *Engine) prepareHook() PrepareHook {
 	e.hooks.mu.Lock()

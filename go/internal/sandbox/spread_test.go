@@ -120,7 +120,7 @@ func placeTogether(t *testing.T, h *harness, services int) [][2]string {
 	seen := map[podid.ID]bool{}
 	all := make(chan struct{})
 	for _, in := range h.ins {
-		in.eng.preBeginHook = func(_ context.Context, id podid.ID, kind OpKind) {
+		in.eng.SetPreBeginHook(func(_ context.Context, id podid.ID, kind OpKind) {
 			if kind != OpCreate {
 				return
 			}
@@ -136,7 +136,7 @@ func placeTogether(t *testing.T, h *harness, services int) [][2]string {
 			case <-all:
 			case <-time.After(20 * time.Second):
 			}
-		}
+		})
 	}
 	var wg sync.WaitGroup
 	errs := make([]error, len(rows))

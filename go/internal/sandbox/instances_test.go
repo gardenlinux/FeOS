@@ -108,7 +108,7 @@ func holdBegin(e *Engine, id podid.ID, kind OpKind) (entered <-chan struct{}, re
 	in := make(chan struct{})
 	out := make(chan struct{})
 	var first, once sync.Once
-	e.preBeginHook = func(_ context.Context, bid podid.ID, k OpKind) {
+	e.SetPreBeginHook(func(_ context.Context, bid podid.ID, k OpKind) {
 		if bid != id || k != kind {
 			return
 		}
@@ -120,7 +120,7 @@ func holdBegin(e *Engine, id podid.ID, kind OpKind) (entered <-chan struct{}, re
 		if held {
 			<-out
 		}
-	}
+	})
 	return in, func() { once.Do(func() { close(out) }) }
 }
 
@@ -209,7 +209,7 @@ func TestStopWaitsForBegins(t *testing.T) {
 	var once, opened sync.Once
 	open := func() { opened.Do(func() { close(gate) }) }
 	defer open()
-	e.beginHook = func(ctx context.Context, id podid.ID, kind OpKind) {
+	e.SetBeginHook(func(ctx context.Context, id podid.ID, kind OpKind) {
 		if id != sb.ID || kind != OpPause {
 			return
 		}
@@ -218,7 +218,7 @@ func TestStopWaitsForBegins(t *testing.T) {
 		case <-gate:
 		case <-ctx.Done():
 		}
-	}
+	})
 	arrived, release := h.gate("n1", podv1.PodService_SuspendPod_FullMethodName)
 	defer release()
 	begun := make(chan error, 1)

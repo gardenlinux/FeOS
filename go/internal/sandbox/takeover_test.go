@@ -559,11 +559,11 @@ func TestBeginOutlivesItsCaller(t *testing.T) {
 	h.settle(sb.ID)
 	ctx, cancel := context.WithCancel(bg)
 	defer cancel()
-	e.beginHook = func(_ context.Context, id podid.ID, kind OpKind) {
+	e.SetBeginHook(func(_ context.Context, id podid.ID, kind OpKind) {
 		if id == sb.ID && kind == OpPause {
 			cancel()
 		}
-	}
+	})
 	hd, err := e.runner.Start(ctx, sb.ID, OpIntent{Kind: OpPause, Trigger: TriggerExplicit, Target: "n1",
 		Incarnation: sb.Incarnation})
 	if err != nil {
