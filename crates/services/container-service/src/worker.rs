@@ -458,9 +458,14 @@ pub async fn handle_delete_container(
             .await
             .map_err(|e| ContainerServiceError::Adapter(e.to_string()))?;
         outputs.stop(&id);
+        // The record goes before the directory. The exit of the process
+        // the runtime just killed may be recorded meanwhile (track_exit),
+        // and a record written into the directory while it was removed
+        // left it not empty. A record's write reads it first, under the
+        // repository's lock, and writes nothing once it is gone.
+        repository.delete_container(&id).await?;
         let remove_id = id.clone();
         blocking(move || bundle::remove(&remove_id)).await?;
-        repository.delete_container(&id).await?;
         Ok(DeleteContainerResponse {})
     }
     .await;

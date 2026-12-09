@@ -403,6 +403,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deleted_record_is_written_no_more() {
+        // A delete removes the record, then the directory; the exit of the
+        // process it killed, recorded in between, writes nothing there.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ContainerRepository::connect(dir.path()).await.unwrap();
+        let mut main = record("main");
+        main.status.process_id = Some(7);
+        repo.save_container(&main).await.unwrap();
+        repo.delete_container("main").await.unwrap();
+        assert!(!repo.record_exit("main", Some(7), 137).await.unwrap());
+        assert!(!repo
+            .update_container_state("main", ContainerState::Stopped)
+            .await
+            .unwrap());
+        repo.update_container_pid("main", 8).await.unwrap();
+        let left: Vec<_> = std::fs::read_dir(dir.path().join("main"))
+            .unwrap()
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir(dir.path().join("main")).unwrap();
+        assert!(!repo.record_exit("main", Some(7), 137).await.unwrap());
+        assert!(!dir.path().join("main").exists());
+    }
+
+    #[tokio::test]
     async fn directories_without_a_record_are_not_containers() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("stray")).unwrap();
