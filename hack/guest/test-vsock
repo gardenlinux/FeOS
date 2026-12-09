@@ -16,6 +16,9 @@ FC="${FC:-${REPO_ROOT}/target/firecracker/firecracker}"
 KERNEL="${KERNEL:-${GUEST_DIR}/vmlinuz}"
 INITRD="${INITRD:-${GUEST_DIR}/initramfs.cpio}"
 SERIAL_LOG="${RUN_DIR}/serial.log"
+# Firecracker's own lines: on its stdout they land in the middle of the
+# guest's lines, which the test reads.
+FC_LOG="${RUN_DIR}/firecracker.log"
 VSOCK="${RUN_DIR}/v.sock"
 DATA_IMG="${RUN_DIR}/data.img"
 UPLINK_SEEN="${RUN_DIR}/uplink-seen"
@@ -34,6 +37,7 @@ cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p feosctl
 
 mkdir -p "${RUN_DIR}"
 rm -f "${SERIAL_LOG}" "${VSOCK}" "${VSOCK}_10001" "${UPLINK_SEEN}" "${DATA_IMG}"
+: >"${FC_LOG}"
 
 # A sparse ext4 data volume; FeOS mounts it at /var/lib/feos.
 truncate -s 256M "${DATA_IMG}"
@@ -72,7 +76,8 @@ JSON
 SUDO=""
 [ -w /dev/kvm ] || SUDO="sudo"
 log "booting"
-${SUDO} "${FC}" --no-api --config-file "${RUN_DIR}/config.json" >"${SERIAL_LOG}" 2>&1 &
+${SUDO} "${FC}" --no-api --config-file "${RUN_DIR}/config.json" --log-path "${FC_LOG}" \
+  >"${SERIAL_LOG}" 2>&1 &
 FC_PID=$!
 cleanup() {
   ${SUDO} kill "${FC_PID}" 2>/dev/null || true
@@ -85,7 +90,7 @@ end=$((SECONDS + TIMEOUT))
 until grep -q "listening on vsock port" "${SERIAL_LOG}" 2>/dev/null; do
   [ ${SECONDS} -lt ${end} ] || fail "API not up within ${TIMEOUT}s"
   # Not kill -0: sudo is root's for a moment while it opens its session.
-  [ -d "/proc/${FC_PID}" ] || fail "Firecracker exited"
+  [ -d "/proc/${FC_PID}" ] || fail "Firecracker exited: $(tail -5 "${FC_LOG}")"
   sleep 0.2
 done
 [ -z "${SUDO}" ] || ${SUDO} chmod 0666 "${VSOCK}"

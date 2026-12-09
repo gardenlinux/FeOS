@@ -220,16 +220,20 @@ JSON
 
 boot() {
   SERIAL_LOG="${RUN_DIR}/serial-$1.log"
+  # Firecracker's own lines go to a log of their own: on its stdout they
+  # land in the middle of the guest's lines, which the test reads.
+  local fc_log="${RUN_DIR}/firecracker-$1.log"
   rm -f "${VSOCK}" "${SERIAL_LOG}"
+  : >"${fc_log}"
   # Not through node(): FC_PID has to be sudo's, which passes the kill on.
   sudo ip netns exec "${NS}" "${FC}" --no-api --config-file "${RUN_DIR}/config.json" \
-    >"${SERIAL_LOG}" 2>&1 &
+    --log-path "${fc_log}" >"${SERIAL_LOG}" 2>&1 &
   FC_PID=$!
   local end=$((SECONDS + TIMEOUT))
   until grep -q "listening on vsock port" "${SERIAL_LOG}" 2>/dev/null; do
     [ ${SECONDS} -lt ${end} ] || fail "API not up within ${TIMEOUT}s"
     # Not kill -0: sudo is root's for a moment while it opens its session.
-    [ -d "/proc/${FC_PID}" ] || fail "Firecracker exited"
+    [ -d "/proc/${FC_PID}" ] || fail "Firecracker exited: $(tail -5 "${fc_log}")"
     sleep 0.2
   done
   sudo chmod 0666 "${VSOCK}"
@@ -578,7 +582,8 @@ out="$(cexec sh -c 'printf ping | timeout 10 nc 127.64.0.3 6379' 2>&1 || true)"
 grep -q "ALPN None, the pod's certificate: true" "${PEER_LOG}" \
   || fail "the binding without ALPN offered one: $(tail -3 "${PEER_LOG}")"
 cexec sh -c 'printf ping | timeout 20 nc 127.64.0.2 5432' >/dev/null 2>&1 || true
-# Firecracker's own lines may land in the middle of the guest's.
+# The binding says so once it has the connection; Firecracker's own lines
+# no longer land in the middle of it (boot).
 for _ in $(seq 100); do grep -q "Name does not resolve" "${SERIAL_LOG}" && break; sleep 0.1; done
 grep -q "Name does not resolve" "${SERIAL_LOG}" \
   || fail "a name from the jail: $(grep -A1 "tls-bindings.invalid" "${SERIAL_LOG}" | tail -4)"
