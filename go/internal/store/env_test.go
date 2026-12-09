@@ -87,6 +87,7 @@ func TestSandboxInstanceColumns(t *testing.T) {
 	// address.
 	ch, unsubscribe := d.Subscribe(db.ChanSandbox)
 	defer unsubscribe()
+	drain(t, s, ch, db.ChanSandbox)
 	after := got
 	after.PinNode, after.IdleAfterS, after.Address = "n2", nil, "fd00::7"
 	w, err := s.UpdateSandbox(bg, got, after)

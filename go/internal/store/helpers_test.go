@@ -154,6 +154,18 @@ func expectNoPayload(t *testing.T, ch <-chan string, want string) {
 	}
 }
 
+// drain reads ch, a subscription to channel, up to a payload it sends on
+// channel itself: what ch holds then comes from commits after the call.
+// The listener hands notifications out in the order of their commits, but
+// one committed before the call, even before the subscription, may still
+// be on its way to ch; an empty ch does not tell that it is not.
+func drain(t *testing.T, s *store.Store, ch <-chan string, channel string) {
+	t.Helper()
+	mark := "drain:" + uuid.NewString()
+	must(t, s.Notify(bg, channel, mark))
+	expectPayload(t, ch, mark)
+}
+
 func tx(t *testing.T, s *store.Store, fn func(tx *store.Store) error) {
 	t.Helper()
 	if err := s.InTx(bg, fn); err != nil {

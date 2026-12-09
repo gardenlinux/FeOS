@@ -193,6 +193,7 @@ func TestEnvironmentAccess(t *testing.T) {
 	// Unchanged: nothing written, no notification, the visit stays.
 	ch, unsubscribe := d.Subscribe(db.ChanIngress)
 	defer unsubscribe()
+	drain(t, s, ch, db.ChanIngress)
 	before, _ := s.GetEnvironment(bg, e.ID)
 	got, ok, err = s.SetEnvironmentAccess(bg, e.ID, model.AccessVisitors, "")
 	if err != nil || ok || !got.UpdatedAt.Equal(before.UpdatedAt) {

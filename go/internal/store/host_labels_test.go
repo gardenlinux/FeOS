@@ -136,7 +136,7 @@ func TestProjectAddress(t *testing.T) {
 	defer unsubscribe()
 	prod := publish(t, s, mkEnv(t, s, "acme", "prod").ID, true)
 	stage := publish(t, s, mkEnv(t, s, "acme", "stage").ID, true)
-	drain(ch)
+	drain(t, s, ch, db.ChanIngress)
 
 	p, err := s.SetEnvironmentHostLabel(bg, prod, "acme")
 	if err != nil || p.HostLabel != "acme" {
@@ -267,7 +267,7 @@ func TestSetProjectZone(t *testing.T) {
 	never := mkEnv(t, s, "fecode", "draft") // never published: no label
 	// blue--fecode is another project's in the project zone.
 	exec(t, s, "INSERT INTO host_labels (zone, label, owner) VALUES ($1, 'blue--fecode', 'other')", tz)
-	drain(ch)
+	drain(t, s, ch, db.ChanIngress)
 
 	moves, err := s.SetProjectZone(bg, "fecode", tz)
 	if err != nil {
@@ -316,7 +316,7 @@ func TestSetProjectZone(t *testing.T) {
 	if owner, err := s.HostLabelOwner(bg, tz, "draft--fecode"); err != nil || owner != "fecode" {
 		t.Fatalf("draft's label %q %v", owner, err)
 	}
-	drain(ch)
+	drain(t, s, ch, db.ChanIngress)
 
 	// The same zone again: nothing.
 	if moves, err := s.SetProjectZone(bg, "fecode", tz); err != nil || len(moves) != 0 {
@@ -355,7 +355,7 @@ func TestRenameEnvironment(t *testing.T) {
 	if !strings.HasPrefix(fallback.HostLabel, "qa-") || fallback.HostLabel == "qa--fecode" {
 		t.Fatalf("fallback %+v", fallback)
 	}
-	drain(ch)
+	drain(t, s, ch, db.ChanIngress)
 
 	e, err := s.RenameEnvironment(bg, natural.ID, "web--prod")
 	if err != nil || e.Name != "web--prod" || e.HostLabel != "web--fecode" || !e.Public {
@@ -379,17 +379,6 @@ func TestRenameEnvironment(t *testing.T) {
 	for _, m := range moves {
 		if m.From != m.To {
 			t.Errorf("%s moved %s → %s, want its label kept", m.Name, m.From, m.To)
-		}
-	}
-}
-
-// drain empties a subscription's channel.
-func drain(ch <-chan string) {
-	for {
-		select {
-		case <-ch:
-		default:
-			return
 		}
 	}
 }
