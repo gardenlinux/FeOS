@@ -316,10 +316,7 @@ impl Authn {
         if !run && !pods.contains_key(pod_id) {
             return;
         }
-        let slot = pods
-            .entry(pod_id.to_string())
-            .or_insert_with(|| self.slot(pod_id));
-        slot.wanted.send_if_modified(|wanted| {
+        let update = |wanted: &mut Wanted| {
             let before = wanted.clone();
             if run && !wanted.run {
                 wanted.generation += 1;
@@ -328,7 +325,18 @@ impl Authn {
             wanted.version = version.to_string();
             wanted.key_type = key_type;
             *wanted != before
-        });
+        };
+        match pods.get(pod_id) {
+            Some(slot) => {
+                slot.wanted.send_if_modified(update);
+            }
+            None => {
+                let mut first = Wanted::default();
+                update(&mut first);
+                let slot = self.slot(pod_id, first);
+                pods.insert(pod_id.to_string(), slot);
+            }
+        }
     }
 
     /// The pod is deleted: its process ends, and its directory goes.
@@ -457,9 +465,12 @@ impl Authn {
     }
 
     /// A pod's slot, and its actor, which takes the process a feosd before
-    /// started for it.
-    fn slot(&self, pod_id: &str) -> Slot {
-        let (wanted, receiver) = watch::channel(Wanted::default());
+    /// started for it. The actor starts with `first`, the want that makes
+    /// the slot: one that started with none, and looked before the want
+    /// was sent, ended the process a feosd before started, which the pod
+    /// wanted, and started another.
+    fn slot(&self, pod_id: &str, first: Wanted) -> Slot {
+        let (wanted, receiver) = watch::channel(first);
         let current = Arc::new(Mutex::new(None));
         let error = Arc::new(Mutex::new(String::new()));
         let adopted = lock(&self.inner.adopted).remove(pod_id);
