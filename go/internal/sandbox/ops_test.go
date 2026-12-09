@@ -706,6 +706,10 @@ func TestHibernateDeadline(t *testing.T) {
 	if left := opLeft(sb.ID); left > time.Minute {
 		t.Fatalf("the dead owner's deadline is %v ahead", left)
 	}
+	// The takeover's call is held too, so that its op is still the row's
+	// when the deadline is read.
+	arrived, release = h.gate("n1", podv1.PodService_HibernatePod_FullMethodName)
+	defer release()
 	hd, err = h.begin(sb.ID, OpIntent{Kind: OpHibernate, Trigger: TriggerRepair, Target: "n1", takeover: row.OpID})
 	if err != nil {
 		t.Fatal(err)
@@ -713,7 +717,9 @@ func TestHibernateDeadline(t *testing.T) {
 	if !hd.takeover {
 		t.Fatal("not a takeover")
 	}
+	waitClosed(t, arrived, "the takeover's call")
 	near("takeover", opLeft(sb.ID))
+	release()
 	if res, err := hd.Wait(ctx); err != nil || res.State != model.StateHibernated {
 		t.Fatalf("taken over hibernate %+v %v", res, err)
 	}
