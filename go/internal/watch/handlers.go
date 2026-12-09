@@ -226,7 +226,7 @@ func (s *Service) waitAnswer(ctx context.Context, wid uuid.UUID, gen int64) (any
 			}
 			return s.placeTaken(ctx, o, row)
 		}
-		return s.answer(ctx, answer, err)
+		return s.answer(ctx, wctx, answer, err)
 	}
 }
 
@@ -270,8 +270,11 @@ func (s *Service) placeTaken(ctx context.Context, o *owned, row store.Watch) (an
 }
 
 // answer is what a PUT that waited for the owner returns: the owner's
-// answer, or why there is none.
-func (s *Service) answer(ctx context.Context, answer json.RawMessage, err error) (any, error) {
+// answer, or why there is none. The wait's context (wctx) says whether
+// the ack timeout ended it: the error alone may not, as a deadline that
+// passes while a read of the row is being sent fails the read with the
+// connection's "i/o timeout", not context.DeadlineExceeded.
+func (s *Service) answer(ctx, wctx context.Context, answer json.RawMessage, err error) (any, error) {
 	switch {
 	case err == nil:
 		// The row holds it as jsonb, which reorders it; it goes out in the
@@ -283,7 +286,7 @@ func (s *Service) answer(ctx context.Context, answer json.RawMessage, err error)
 		return res, nil
 	case ctx.Err() != nil:
 		return nil, errCancelled
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded), wctx.Err() != nil && !errors.Is(err, errNoWatch):
 		return nil, s.errAckTimeout()
 	}
 	return nil, err
