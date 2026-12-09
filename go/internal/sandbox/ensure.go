@@ -660,6 +660,7 @@ func opKey(kind OpKind, node string) string { return string(kind) + "@" + node }
 // read the row again, and the op's failure otherwise.
 func (en *ensurer) runOp(ctx context.Context, row store.Sandbox, in OpIntent) error {
 	e := en.e
+	in.Gen = row.Gen
 	if pinnedTarget(in) != "" {
 		if _, ran := en.ops[opKey(in.Kind, in.Target)]; ran {
 			if en.last != nil {
@@ -882,7 +883,7 @@ func (e *Engine) Pause(ctx context.Context, id podid.ID) error {
 			return fmt.Errorf("sandbox is %s", row.ClientState)
 		}
 		h, err := e.runner.Start(ctx, id, OpIntent{Kind: OpPause, Trigger: TriggerExplicit, Target: row.Node,
-			Incarnation: row.Incarnation})
+			Incarnation: row.Incarnation, Gen: row.Gen})
 		if errors.Is(err, model.ErrBusy) {
 			if werr := e.waitOpEnd(ctx, row); werr != nil {
 				return err

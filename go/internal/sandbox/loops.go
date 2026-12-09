@@ -192,6 +192,7 @@ func (e *Engine) startOps(ctx context.Context, rows []store.Sandbox, n int, inte
 				wg.Done()
 			}()
 			in := intent(row)
+			in.Gen = row.Gen
 			if _, err := e.runner.start(ctx, row.ID, in, false); err != nil && !quiet(err) {
 				e.rl.warn("loop-op", "a policy's op was not begun", "sandbox", row.ID, "op", in.Kind, "err", err)
 			}
@@ -368,7 +369,7 @@ func (e *Engine) startEvacuation(ctx context.Context, row store.Sandbox, trigger
 // first, then hibernated. It reports whether the sandbox is hibernated
 // now.
 func (e *Engine) evacuate(ctx context.Context, row store.Sandbox, trigger OpTrigger) bool {
-	in := OpIntent{Kind: OpHibernate, Trigger: trigger, Target: row.Node, Incarnation: row.Incarnation}
+	in := OpIntent{Kind: OpHibernate, Trigger: trigger, Target: row.Node, Incarnation: row.Incarnation, Gen: row.Gen}
 	if row.ClientState == model.StateRunning {
 		in.Kind = OpPause
 	}

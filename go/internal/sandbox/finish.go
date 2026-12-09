@@ -100,6 +100,7 @@ func (r *runner) finishOnce(ctx context.Context, h *OpHandle, res callResult, ob
 		if err := c.commit(ctx); err != nil {
 			return err
 		}
+		h.wrote(c.written.Gen)
 		if h.kind == OpStop && row.Instance {
 			// The controller deletes an instance's row once its pod has
 			// stopped: it need not wait for its next pass.
@@ -242,6 +243,7 @@ func (r *runner) rollbackOnce(ctx context.Context, h *OpHandle, cause *prepareEr
 		if err := c.commit(ctx); err != nil {
 			return err
 		}
+		h.wrote(c.written.Gen)
 		w := c.written
 		result.State, result.Node, result.Description = w.ClientState, w.Node, w.StatusDescription
 		events = append(c.events, h.endEvent(w, callResult{err: failure}))

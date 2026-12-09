@@ -28,7 +28,8 @@ func (h *harness) startOp(id podid.ID, in OpIntent) OpResult {
 	ctx, cancel := context.WithTimeout(bg, 60*time.Second)
 	defer cancel()
 	if in.Incarnation == uuid.Nil {
-		in.Incarnation = h.row(id).Incarnation
+		row := h.row(id)
+		in.Incarnation, in.Gen = row.Incarnation, row.Gen
 	}
 	hd, err := h.eng().runner.Start(ctx, id, in)
 	if err != nil {

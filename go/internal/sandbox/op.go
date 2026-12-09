@@ -78,6 +78,11 @@ type OpIntent struct {
 	// Incarnation is the one the caller read; a row of another is not
 	// found.
 	Incarnation uuid.UUID
+	// Gen is the row's gen the caller read. An op of this instance whose
+	// end the caller read already (its finish wrote that gen or an older
+	// one) is not joined, though it has not left the runner yet: the
+	// caller's own op begins. Zero joins it.
+	Gen int64
 	// ImageRef is the resolved image of a create, written only when the
 	// row's is empty.
 	ImageRef string
@@ -170,6 +175,10 @@ type OpHandle struct {
 	// settled: the finish has looked at dirty; later events are synced
 	// by whoever reports them.
 	settled bool
+	// endGen is the gen the op's finish or rollback wrote to the row,
+	// from just before its commit on (0 before): a caller that read it
+	// or a later one read the op's end (joinable).
+	endGen int64
 }
 
 // Wait waits for the op's end, or ctx; ctx ends the wait, never the op.
@@ -207,6 +216,22 @@ func (h *OpHandle) markDirty() bool {
 	}
 	h.dirty = true
 	return true
+}
+
+// wrote records the gen of the row the op's end writes, before its
+// commit.
+func (h *OpHandle) wrote(gen int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.endGen = gen
+}
+
+// endRead reports whether a caller that read the row at gen read the
+// op's end.
+func (h *OpHandle) endRead(gen int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.endGen != 0 && gen >= h.endGen
 }
 
 // settle ends the dirty window; it reports whether an event arrived.
@@ -349,15 +374,21 @@ func (r *runner) start(ctx context.Context, id podid.ID, in OpIntent, wait bool)
 // joinable returns this instance's op in flight for the sandbox when the
 // caller may join it instead of beginning one: an op of the incarnation
 // the caller read (the new row of a sandbox deleted and created again
-// never waits for its old row's op), for a takeover the op it means to
-// take over, and for a preempt any op but the hibernate it means to
-// preempt (a resume another caller began in its place is joined).
+// never waits for its old row's op) whose end the caller did not read (an
+// op leaves the runner only after its end committed, and a caller that
+// read the row without it means an op of its own), for a takeover the op
+// it means to take over, and for a preempt any op but the hibernate it
+// means to preempt (a resume another caller began in its place is
+// joined).
 func (r *runner) joinable(id podid.ID, in OpIntent) *OpHandle {
 	h := r.Running(id)
 	if h == nil {
 		return nil
 	}
 	if in.Incarnation != uuid.Nil && h.inc != in.Incarnation {
+		return nil
+	}
+	if in.Gen != 0 && h.endRead(in.Gen) {
 		return nil
 	}
 	if in.takeover != uuid.Nil && h.opID != in.takeover {

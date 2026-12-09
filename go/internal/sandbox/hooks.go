@@ -165,7 +165,7 @@ func (e *Engine) Restart(ctx context.Context, id podid.ID, reason string) error 
 		return errorf(model.ErrPrecondition, "sandbox %s is %s: no restart", id, row.ClientState)
 	}
 	h, err := e.runner.Start(ctx, id, OpIntent{Kind: OpRepair, Trigger: TriggerRestart, Target: row.Node,
-		Incarnation: row.Incarnation, reason: reason})
+		Incarnation: row.Incarnation, Gen: row.Gen, reason: reason})
 	if err != nil {
 		return err
 	}
@@ -202,7 +202,7 @@ func (e *Engine) StopPod(ctx context.Context, id podid.ID) error {
 		reason = fmt.Sprintf("stopping: its containers have SIGTERM and %d s to exit", int(g/time.Second))
 	}
 	h, err := e.runner.Start(ctx, id, OpIntent{Kind: OpStop, Trigger: TriggerStop, Target: row.Node,
-		Incarnation: row.Incarnation, reason: reason})
+		Incarnation: row.Incarnation, Gen: row.Gen, reason: reason})
 	if err != nil {
 		return err
 	}

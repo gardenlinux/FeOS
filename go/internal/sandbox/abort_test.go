@@ -58,8 +58,12 @@ func TestNoNodeCallCancelledByCaller(t *testing.T) {
 	}
 	op := func(kind OpKind) func(ctx context.Context) error {
 		return func(ctx context.Context) error {
+			row, err := h.st.GetSandbox(ctx, sb.ID)
+			if err != nil {
+				return err
+			}
 			hd, err := e.runner.Start(ctx, sb.ID, OpIntent{Kind: kind, Trigger: TriggerExplicit, Target: "n1",
-				Incarnation: sb.Incarnation})
+				Incarnation: row.Incarnation, Gen: row.Gen})
 			if err != nil {
 				return err
 			}
