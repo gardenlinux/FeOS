@@ -56,15 +56,6 @@ NS=feos-guest-test-$$
 UPLINK=feos-gt$$
 # The comment on this run's rules in this machine's nftables.
 NFT_TAG=feos-guest-test-$$
-# A /30 of 192.168.102.0/24 that holds no address of this machine, looked
-# for from one that the pid picks.
-for i in $(seq 0 63); do
-  base=$(((i + $$) % 64 * 4))
-  ip -4 -o addr show | grep -q " 192\.168\.102\.$((base + 1))/" || break
-done
-UPLINK_NET=192.168.102.${base}/30
-UPLINK_IP=192.168.102.$((base + 1))
-NS_UPLINK_IP=192.168.102.$((base + 2))
 UPSTREAM_DNS=1.1.1.1
 # The TAP is a link of its own, as feosd sets a pod's up (ADR 0010): the
 # node is fe80::1 on it and answers ARP for 169.254.0.1, and the guest's
@@ -139,14 +130,32 @@ stop_peer() {
   wait "${PEER_PID}" 2>/dev/null || true
   PEER_PID=""
 }
+# A /30 of 192.168.102.0/24 that holds no address of this machine, looked
+# for from one that the pid picks. Runs side by side look one after the
+# other, each under a lock until its address is added: two that looked at
+# once found the same /30 free, and one of them had no way out. The lock's
+# file is anyone's, and opened for reading: a file of another user in a
+# sticky directory may not be opened to be created.
+UPLINK_LOCK_FILE="${TMPDIR:-/tmp}/feos-guest-test-uplink.lock"
+[ -e "${UPLINK_LOCK_FILE}" ] || (umask 0 && : >>"${UPLINK_LOCK_FILE}") 2>/dev/null || true
+exec {UPLINK_LOCK}<"${UPLINK_LOCK_FILE}"
+flock "${UPLINK_LOCK}"
+for i in $(seq 0 63); do
+  base=$(((i + $$) % 64 * 4))
+  ip -4 -o addr show | grep -q " 192\.168\.102\.$((base + 1))/" || break
+done
+UPLINK_NET=192.168.102.${base}/30
+UPLINK_IP=192.168.102.$((base + 1))
+NS_UPLINK_IP=192.168.102.$((base + 2))
 trap 'stop_peer; stop_vm; cleanup_net' EXIT
 trap 'exit 1' TERM
 
 cleanup_net
-log "node namespace ${NS}: ${TAP}, NAT via ${UPLINK} and ${EGRESS}"
+log "node namespace ${NS}: ${TAP}, NAT via ${UPLINK} (${UPLINK_NET}) and ${EGRESS}"
 sudo ip netns add "${NS}"
 sudo ip link add "${UPLINK}" type veth peer name uplink netns "${NS}"
 sudo ip addr add "${UPLINK_IP}/30" dev "${UPLINK}"
+flock -u "${UPLINK_LOCK}"
 sudo ip link set "${UPLINK}" up
 sudo sysctl -qw net.ipv4.ip_forward=1
 sudo iptables -t nat -A POSTROUTING -s "${UPLINK_NET}" -o "${EGRESS}" -j MASQUERADE
