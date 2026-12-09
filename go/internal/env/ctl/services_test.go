@@ -618,9 +618,11 @@ func crash(t *testing.T, h *harness, n *testnode.Node, envID uuid.UUID, id podid
 
 // A crash loop's incident closes once the object has been ready for the
 // crash window, and a later crash loop of the same deployment opens a new
-// one.
+// one. The window is the controller's own (10 minutes), so that three
+// exits fall within it however slow the machine; the instance has been
+// ready for it once its readiness and its exits are moved back by it.
 func TestCrashLoopCloses(t *testing.T) {
-	h := newHarness(t, options{timings: func(t *timings) { t.crashWindow = 12 * time.Second }})
+	h := newHarness(t, options{})
 	n1 := h.addNode("n1")
 	env := h.newEnv("stage")
 	r1 := h.apply(env.ID, serviceSpec(1, "1", ""))
@@ -628,6 +630,14 @@ func TestCrashLoopCloses(t *testing.T) {
 	id := h.waitRows(env.ID, spec.KindService, "web", 1, 10*time.Second, "ready", ready)[0].Sandbox.ID
 	crash(t, h, n1, env.ID, id, 0, 3)
 	first := h.incident(env.ID, "service/web", model.ConditionCrashLoop, 10*time.Second)
+	eventually(t, 30*time.Second, "the instance ready again", func() bool {
+		inst, err := h.st.GetEnvInstance(bg, id)
+		return err == nil && inst.Phase == model.PhaseReady && !inst.ReadySince.IsZero()
+	})
+	h.exec(`UPDATE env_instances SET ready_since = ready_since - make_interval(secs => $2),
+		exits = (SELECT jsonb_agg(jsonb_set(x, '{at}', to_jsonb((x->>'at')::timestamptz - make_interval(secs => $2)))
+			ORDER BY n) FROM jsonb_array_elements(exits) WITH ORDINALITY AS e(x, n))
+		WHERE sandbox_id = $1`, id, h.c.t.crashWindow.Seconds())
 	eventually(t, 60*time.Second, "the crash loop closed", func() bool {
 		for _, i := range h.incidents(env.ID, false) {
 			if i.ID == first.ID {
@@ -641,8 +651,11 @@ func TestCrashLoopCloses(t *testing.T) {
 		t.Errorf("restarts %d after the crash window", inst.Restarts)
 	}
 	crash(t, h, n1, env.ID, id, 0, 3)
+	// The first loop's exits are out of the window: the second opens at
+	// the third exit of its own.
 	second := h.incident(env.ID, "service/web", model.ConditionCrashLoop, 10*time.Second)
-	if second.ID == first.ID || second.Deployment != r1 {
+	if second.ID == first.ID || second.Deployment != r1 ||
+		second.Summary != "web (deployment 1) exited 3 times within 10 minutes, last with code 1" {
 		t.Fatalf("the second crash loop %+v, the first %+v", second, first)
 	}
 }
