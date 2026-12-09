@@ -879,9 +879,46 @@ mod tests {
         addr
     }
 
+    /// A free port on a loopback address of its own, as each of a pod's
+    /// bindings has one: the socket that found the port is closed before
+    /// the binding binds it, and on 127.0.0.1 the next call, or a socket of
+    /// a test beside it, got the port again now and then. The addresses
+    /// follow each other from one this process picks at random, so that
+    /// tests in other processes pick others. The socket only binds, with
+    /// SO_REUSEADDR as the bindings' listeners do: a copy of it in a child
+    /// between fork and exec, as of the process a test beside it starts,
+    /// does not keep the binding from listening, as a listener's copy did.
     fn free_loopback() -> String {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().to_string()
+        use nix::sys::socket::{
+            bind, getsockname, setsockopt, socket, sockopt, AddressFamily, SockFlag, SockType,
+            SockaddrIn,
+        };
+        use std::hash::{BuildHasher, Hasher};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static FIRST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let first = *FIRST.get_or_init(|| {
+            std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish() as u32
+        });
+        let n = first.wrapping_add(CALLS.fetch_add(1, Ordering::Relaxed));
+        // Not in 127.0.0.0/16, where 127.0.0.1 is.
+        let [_, x, y, z] = n.to_be_bytes();
+        let address: SocketAddrV4 = format!("127.{}.{y}.{}:0", x % 254 + 1, z % 254 + 1)
+            .parse()
+            .unwrap();
+        let fd = socket(
+            AddressFamily::Inet,
+            SockType::Stream,
+            SockFlag::SOCK_CLOEXEC,
+            None,
+        )
+        .unwrap();
+        setsockopt(&fd, sockopt::ReuseAddr, &true).unwrap();
+        bind(fd.as_raw_fd(), &SockaddrIn::from(address)).unwrap();
+        let bound: SockaddrIn = getsockname(fd.as_raw_fd()).unwrap();
+        SocketAddrV4::from(bound).to_string()
     }
 
     /// The bindings served as the process serves them, with listeners
