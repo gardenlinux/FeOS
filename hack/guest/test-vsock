@@ -117,12 +117,18 @@ read_offset() {
 }
 now_us() { echo $(( $(date +%s%N) / 1000 )); }
 ctl set-time >/dev/null
-# 200 ms ahead is stepped back at once.
-read_offset; before=${offset}
+# 200 ms ahead is stepped back at once, by 200 ms as far as the readings
+# before and after tell: each is off by half its round trip at most, and
+# this machine's clock may run off the guest's by 100 ppm in between.
+t_start=$(now_us)
+read_offset; before=${offset} before_rt=${round_trip}
 out="$(ctl adjust-time 200000000)"; log "adjust +200 ms: ${out}"
 grep -q "^stepped" <<<"${out}" || fail "a 200 ms offset was not stepped: ${out}"
 read_offset; stepped=$(( offset - before ))
-[ "${stepped}" -le -195000 ] && [ "${stepped}" -ge -205000 ] || fail "a 200 ms step moved the clock by ${stepped} µs"
+error=$(( (before_rt + round_trip) / 2 + ($(now_us) - t_start) / 10000 ))
+log "stepped ${stepped} µs, round trips ${before_rt} and ${round_trip} µs: expected -200000 ± ${error} µs"
+[ "${stepped}" -le $(( error - 200000 )) ] && [ "${stepped}" -ge $(( -error - 200000 )) ] \
+  || fail "a 200 ms step moved the clock by ${stepped} µs, not -200000 ± ${error} µs"
 ctl set-time >/dev/null
 # 50 ms behind is slewed. The kernel slews 500 µs a second, from the first
 # second that begins after the call: over t seconds, 500 (t - 1) to 500 t µs.
