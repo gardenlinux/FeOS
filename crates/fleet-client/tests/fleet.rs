@@ -1141,7 +1141,14 @@ async fn a_stop_lets_the_calls_in_flight_end_and_cuts_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("join-token"), format!("{token}\n")).unwrap();
     let fleet = node(&address, dir.path());
-    wait_for(&seen, "a node connection", |seen| !seen.channels.is_empty()).await;
+    // Settled: renewed, and serving with the new certificate. The join's
+    // certificate is renewed at once, and the node dials anew with the
+    // renewed one: a connection still being dialed at the stop would be
+    // counted after it.
+    wait_for(&seen, "ListVolumes with the renewed certificate", |seen| {
+        seen.renewals > 0 && seen.volumes.iter().any(|(cert, _)| *cert == seen.issued)
+    })
+    .await;
     let channel = seen.lock().unwrap().channels[0].clone();
     let get = |id: &'static str| {
         let mut client = VolumeServiceClient::new(channel.clone());
