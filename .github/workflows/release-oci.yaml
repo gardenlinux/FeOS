@@ -16,7 +16,10 @@ jobs:
       contents: read
       packages: write
 
-    runs-on: ubuntu-latest
+    # The kernel builds and the image take the repository's own runner
+    # (8 CPUs, 64 GiB). Only a push to master or a tag starts this
+    # workflow, so nothing from a fork reaches that machine.
+    runs-on: [self-hosted, mem64]
 
     steps:
     - name: Checkout Code
@@ -106,6 +109,11 @@ jobs:
         echo "${{ secrets.SECUREBOOT_CERTIFICATE }}" > keys/secureboot.pem
         openssl x509 -in keys/secureboot.pem -out keys/feos.crt -outform DER
         make uki
+
+    - name: Remove the Signing Key
+      # The runner's machine outlives the job.
+      if: always()
+      run: rm -rf keys
 
     - name: Create Config JSON
       run: |

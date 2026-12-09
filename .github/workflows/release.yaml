@@ -9,7 +9,10 @@ jobs:
   build_release:
     permissions:
       contents: write
-    runs-on: ubuntu-latest
+    # The kernel builds and the image take the repository's own runner
+    # (8 CPUs, 64 GiB). Only a push to master or a tag starts this
+    # workflow, so nothing from a fork reaches that machine.
+    runs-on: [self-hosted, mem64]
 
     steps:
     - name: Checkout Code
@@ -57,3 +60,8 @@ jobs:
         files: |
           target/feos-${{ github.ref_name }}-x86_64.efi
           keys/feos.crt
+
+    - name: Remove the Signing Key
+      # The runner's machine outlives the job.
+      if: always()
+      run: rm -rf keys
