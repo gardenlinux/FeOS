@@ -8,6 +8,9 @@ workspace = true
 
 [lib]
 path = "src/lib.rs"
+# The code is generated: the comments of the protos it carries hold
+# indented examples (JSON among them) that rustdoc would compile as Rust.
+doctest = false
 
 [dependencies]
 tonic = { workspace = true }
