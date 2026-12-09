@@ -56,7 +56,7 @@ use feos_proto::microvm::{
     ShutdownVmRequest, ShutdownVmResponse, StartVmRequest, VmConfig, VmState, VmStateChangedEvent,
 };
 use feos_utils::pod_id::PodId;
-use log::{info, warn};
+use log::{error, info, warn};
 use nix::sys::signal::{kill, Signal};
 use nix::sys::stat::Mode;
 use nix::unistd::{self, Pid};
@@ -314,6 +314,52 @@ impl Drop for LateMark {
     fn drop(&mut self) {
         lock(&self.late).remove(&self.vm_id);
     }
+}
+
+/// How often a VM's jail that waits for its Firecracker to end says so.
+const OUTLIVED_REPORT: Duration = Duration::from_secs(60);
+
+/// Removes what is the VM's outside the jail, and its jail's directory:
+/// its Firecracker has ended.
+async fn release(vm_id: &str) {
+    let id = vm_id.to_string();
+    let removed = blocking(move || {
+        jail::release(&id);
+        std::fs::remove_dir_all(jail_dir(&id))
+    })
+    .await;
+    match removed {
+        Ok(()) => info!("FirecrackerAdapter ({vm_id}): Removed the VM directory"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => warn!("FirecrackerAdapter ({vm_id}): Failed to remove the VM directory: {e}"),
+    }
+}
+
+/// Runs `then` once the VM's Firecracker, which outlived SIGKILL, ended,
+/// and says every `report` that it has not.
+async fn once_ended(
+    vm_id: &str,
+    pid: i64,
+    mut exit: ExitWatch,
+    report: Duration,
+    then: impl Future<Output = ()>,
+) {
+    let since = tokio::time::Instant::now();
+    while tokio::time::timeout(report, exit.wait_for(Option::is_some))
+        .await
+        .is_err()
+    {
+        error!(
+            "FirecrackerAdapter ({vm_id}): Firecracker (pid {pid}) has not ended {}s after \
+             SIGKILL; its cgroup and files stay",
+            since.elapsed().as_secs()
+        );
+    }
+    info!(
+        "FirecrackerAdapter ({vm_id}): Firecracker (pid {pid}) ended {}s after SIGKILL",
+        since.elapsed().as_secs()
+    );
+    then.await;
 }
 
 /// Runs `f` on the blocking pool: what removes or creates a VM's files.
@@ -1387,6 +1433,7 @@ impl Hypervisor for FirecrackerAdapter {
     ) -> Result<DeleteVmResponse, VmmError> {
         let vm_id = req.vm_id.as_str();
         let pid = process_id.or_else(|| read_pid(vm_id).map(i64::from));
+        let mut outlived = None;
         if let Some(pid) = pid
             && self.is_vmm_process(vm_id, pid)
         {
@@ -1399,21 +1446,27 @@ impl Hypervisor for FirecrackerAdapter {
                     .await
                     .is_err()
             {
-                warn!("FirecrackerAdapter ({vm_id}): Firecracker (pid {pid}) outlived SIGKILL");
+                outlived = Some((pid, exit));
             }
         }
         self.exits().remove(vm_id);
 
-        let id = vm_id.to_string();
-        let removed = blocking(move || {
-            jail::release(&id);
-            std::fs::remove_dir_all(jail_dir(&id))
-        })
-        .await;
-        match removed {
-            Ok(()) => info!("FirecrackerAdapter ({vm_id}): Removed the VM directory"),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => warn!("FirecrackerAdapter ({vm_id}): Failed to remove the VM directory: {e}"),
+        if let Some((pid, exit)) = outlived {
+            // It waits in the kernel, as for a read of its disk that the
+            // disk holds: the stop of the pod's disk, which follows the
+            // VM's deletion, ends such reads, and with them Firecracker.
+            // Its cgroup cannot go while it is in it, nor should its
+            // files: they go once it ended.
+            warn!(
+                "FirecrackerAdapter ({vm_id}): Firecracker (pid {pid}) outlived SIGKILL; \
+                 its jail goes once it ends"
+            );
+            let id = vm_id.to_string();
+            tokio::spawn(async move {
+                once_ended(&id, pid, exit, OUTLIVED_REPORT, release(&id)).await;
+            });
+        } else {
+            release(vm_id).await;
         }
         Ok(DeleteVmResponse {})
     }
@@ -1926,6 +1979,34 @@ mod tests {
         assert_eq!(*exit.borrow(), Some(Some(128 + Signal::SIGKILL as i32)));
         assert!(lock(&answered).is_empty());
         assert!(!snapshot.exists());
+    }
+
+    #[tokio::test]
+    async fn the_jail_of_a_firecracker_that_outlived_sigkill_goes_once_it_ended() {
+        let (ended, exit) = watch::channel(None);
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waits = {
+            let released = released.clone();
+            tokio::spawn(async move {
+                let release = async move {
+                    released.store(true, std::sync::atomic::Ordering::SeqCst);
+                };
+                once_ended("vm", 1, exit, Duration::from_millis(20), release).await;
+            })
+        };
+        // Reported while it lives on, and not released.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!released.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!waits.is_finished());
+
+        ended
+            .send(Some(Some(128 + Signal::SIGKILL as i32)))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), waits)
+            .await
+            .expect("released once it ended")
+            .unwrap();
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]

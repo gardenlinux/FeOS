@@ -178,7 +178,9 @@ Every pod has one disk (`crates/services/pod-service/src/disk.rs`):
 - **When the microVM ends**, by a stop, a suspend, a crash or the guest,
   `feosd` stops the disk (`StopDisk`) and lets go of memory diskd served
   it (`CloseMemory`). A resume opens the disk before it restores the
-  microVM.
+  microVM. A Firecracker that outlives `SIGKILL` waits in the kernel, as
+  for a read the disk holds: the disk's stop ends that read, and
+  Firecracker with it. Its cgroup and files go once it ended.
 - **A delete** stops and removes the disk (`RemoveDevice`), its top with
   it, and fails while diskd cannot.
 
