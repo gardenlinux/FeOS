@@ -36,7 +36,8 @@ pub struct ForwardArgs {
     #[arg(long)]
     pub port: u32,
 
-    /// Where to accept connections on this machine.
+    /// Where to accept connections on this machine; with port 0, a free
+    /// port, which the line it prints names.
     #[arg(long, default_value = "127.0.0.1:8080")]
     pub listen: String,
 }
@@ -44,7 +45,11 @@ pub struct ForwardArgs {
 pub async fn handle_forward_command(args: ForwardArgs) -> Result<()> {
     let channel = crate::transport::channel(&args.guest.address).await?;
     let listener = TcpListener::bind(&args.listen).await?;
-    println!("forwarding {} to guest port {}", args.listen, args.port);
+    println!(
+        "forwarding {} to guest port {}",
+        listener.local_addr()?,
+        args.port
+    );
     loop {
         let (local, peer) = listener.accept().await?;
         let client = PortForwardServiceClient::new(channel.clone());
