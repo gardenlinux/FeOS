@@ -60,18 +60,20 @@ spec:
             type: object
           status:
             description: |-
-              SandboxNodeStatus is what the control plane must remember of a node
-              (ADR 0070): its identity's certificate, how it joined, and what it
-              reported last.
+              Status is what the control plane must remember of the node, and what
+              the node reported last.
             properties:
               certificateNotAfter:
                 description: CertificateNotAfter is when the current certificate ends.
                 format: date-time
                 type: string
               cpuCores:
+                description: CPUCores are the node's CPU cores, as it last reported
+                  them.
                 format: int32
                 type: integer
               diskBytes:
+                description: DiskBytes is the node's disk, as it last reported it.
                 format: int64
                 type: integer
               draining:
@@ -79,6 +81,7 @@ spec:
                   away.'
                 type: boolean
               feosVersion:
+                description: FeOSVersion is the version of FeOS the node runs.
                 type: string
               joinKeyHash:
                 description: |-
@@ -95,6 +98,7 @@ spec:
                 format: date-time
                 type: string
               kernel:
+                description: Kernel is the node's kernel release.
                 type: string
               lastReport:
                 description: |-
@@ -103,6 +107,8 @@ spec:
                 format: date-time
                 type: string
               memoryBytes:
+                description: MemoryBytes is the node's memory, as it last reported
+                  it.
                 format: int64
                 type: integer
               objectStore:
@@ -122,6 +128,7 @@ spec:
                   force: the current one and the one it renewed from.
                 items:
                   type: string
+                maxItems: 2
                 type: array
             type: object
         type: object

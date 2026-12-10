@@ -114,10 +114,11 @@ service mesh is ADR 0071.
   sandbox is made.
 - **The spec** says the image and its pull secrets, the microVM's
   vCPUs, memory and disk, the workdir, environment and command, egress,
-  HTTP credentials, idle times and ports. Image, size, workdir,
-  environment, command and egress are fixed at creation: another image
-  is another sandbox. Credentials, idle times and ports change in place.
-  Nothing else of a pod's spec exists, so no field is half honoured.
+  HTTP credentials, idle times and ports. Image, pull secrets, size,
+  workdir, environment, command and egress are fixed at creation:
+  another image is another sandbox. Credentials, idle times and ports
+  change in place. Nothing else of a pod's spec exists, so no field is
+  half honoured.
 - **The spec has no phase.** A sandbox runs because somebody calls it
   and sleeps because nobody does. **The status is the control plane's**:
   the phase (`Pending`, `Running`, `Paused`, `Hibernated`, `Expired`,
@@ -129,7 +130,13 @@ service mesh is ADR 0071.
   the caller's object goes with it.
 - **The cluster's RBAC** says who makes, reads and deletes sandboxes;
   a ResourceQuota how many a namespace holds. What one sandbox may
-  have at most, its vCPUs and memory, is bounded at admission.
+  have at most, its vCPUs and memory, is bounded by the CRD.
+- **What the object alone decides is the CRD's**: the fields fixed at
+  creation, the bounds and the egress blocks are validation rules of
+  the CRDs (CEL), which hold for every writer and which `kubectl
+  explain` documents with the API types' doc comments. A
+  ValidatingAdmissionPolicy checks only what needs the cluster's
+  authorizer: the right to use a credential.
 
 ### The control plane is controllers over the cluster's API
 
@@ -268,8 +275,8 @@ service mesh is ADR 0071.
   apply nor are needed.
 - **The cluster's pod, service and node ranges are denied prefixes**,
   which the installation gives FeOS (the base denies every private
-  range) and no declaration opens; a block inside them is refused at
-  admission. The link-local range is denied by FeOS already.
+  range) and no declaration opens; a block inside the private ranges is
+  refused by the CRD. The link-local range is denied by FeOS already.
 - **The cluster's names resolve, its addresses stay denied.** The
   node's resolver asks the cluster's DNS, as the node's pod does, and
   the cluster's domain is among every sandbox's names. A name answered
@@ -474,3 +481,8 @@ service mesh is ADR 0071.
   sandbox API, in prose and in its names: the Service
   `feos-sandbox-api`, the flag `--sandbox-api-listen` and feos-admin's
   `--sandbox-api-url`.
+- 2026-12-10: the fixed fields, the bounds and the egress blocks moved
+  from the admission policy into the CRDs' validation rules, which hold
+  for the control plane's writes too; the policy keeps the credential
+  check. A sandbox's pull secrets are fixed as well: the control plane
+  always took them from the sandbox as it was made.

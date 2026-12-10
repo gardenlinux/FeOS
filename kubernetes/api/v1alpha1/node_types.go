@@ -25,6 +25,7 @@ type SandboxNodeStatus struct {
 	// Serials are the serials of the node's certificates that are in
 	// force: the current one and the one it renewed from.
 	// +optional
+	// +kubebuilder:validation:MaxItems=2
 	Serials []string `json:"serials,omitempty"`
 	// CertificateNotAfter is when the current certificate ends.
 	// +optional
@@ -40,17 +41,22 @@ type SandboxNodeStatus struct {
 	// few minutes.
 	// +optional
 	LastReport *metav1.Time `json:"lastReport,omitempty"`
+	// CPUCores are the node's CPU cores, as it last reported them.
 	// +optional
 	CPUCores uint32 `json:"cpuCores,omitempty"`
+	// MemoryBytes is the node's memory, as it last reported it.
 	// +optional
 	MemoryBytes uint64 `json:"memoryBytes,omitempty"`
+	// DiskBytes is the node's disk, as it last reported it.
 	// +optional
 	DiskBytes uint64 `json:"diskBytes,omitempty"`
 	// ObjectStore is the ID of the node's object store.
 	// +optional
 	ObjectStore string `json:"objectStore,omitempty"`
+	// FeOSVersion is the version of FeOS the node runs.
 	// +optional
 	FeOSVersion string `json:"feosVersion,omitempty"`
+	// Kernel is the node's kernel release.
 	// +optional
 	Kernel string `json:"kernel,omitempty"`
 	// Draining: the node is cordoned, and its sandboxes move away.
@@ -73,6 +79,8 @@ type SandboxNode struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
+	// Status is what the control plane must remember of the node, and what
+	// the node reported last.
 	Status SandboxNodeStatus `json:"status,omitempty"`
 }
 

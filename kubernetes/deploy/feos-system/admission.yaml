@@ -1,5 +1,7 @@
 # What the API refuses of a sandbox before the control plane sees it
-# (ADR 0070), by the cluster's own admission, without a webhook.
+# (ADR 0070), by the cluster's own admission, without a webhook: what needs
+# the authorizer. What the object alone decides, the fixed fields and the
+# bounds, is the CRD's (deploy/crds), whoever writes the object.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -17,10 +19,8 @@ spec:
         operations: [CREATE, UPDATE]
         resources: [sandboxes]
   variables:
-    - name: params
-      expression: "has(object.spec) ? object.spec : {}"
     - name: credentials
-      expression: "has(variables.params.credentials) ? variables.params.credentials : []"
+      expression: "has(object.spec) && has(object.spec.credentials) ? object.spec.credentials : []"
     - name: oldCredentials
       expression: "oldObject != null && has(oldObject.spec) && has(oldObject.spec.credentials) ? oldObject.spec.credentials : []"
   validations:
@@ -34,43 +34,6 @@ spec:
         'the maker may not use every HTTP credential it names: ' + variables.credentials.join(', ') +
         ' (verb use on httpcredentials, ClusterRole sandbox-credential-user)'
       reason: Forbidden
-    # A block of the cluster's networks or the private ranges, which no
-    # sandbox reaches whatever it declares, is refused, not accepted
-    # silently (ADR 0070).
-    - expression: >-
-        !has(variables.params.egress) || !has(variables.params.egress.blocks) ||
-        variables.params.egress.blocks.all(b, isCIDR(b.cidr) &&
-          !['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '169.254.0.0/16']
-            .exists(d, cidr(d).containsCIDR(cidr(b.cidr))))
-      message: >-
-        an egress block is not a CIDR, or lies in the cluster's networks or a private range,
-        which no sandbox reaches (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16)
-    # Bounds of the installation: 16 vCPUs and 64 GiB at most.
-    - expression: >-
-        !has(variables.params.resources) || !has(variables.params.resources.cpu) ||
-        variables.params.resources.cpu <= 16
-      message: a sandbox has at most 16 vCPUs
-    - expression: >-
-        !has(variables.params.resources) || !has(variables.params.resources.memory) ||
-        quantity(string(variables.params.resources.memory)).compareTo(quantity('64Gi')) <= 0
-      message: a sandbox has at most 64Gi of memory
-    # Sandboxes are not changed into others (ADR 0070): what they are made
-    # of is fixed when they are made.
-    - expression: >-
-        oldObject == null ||
-        (has(object.spec.image) ? object.spec.image : '') == (has(oldObject.spec.image) ? oldObject.spec.image : '')
-      message: a sandbox's image is fixed when it is made
-    # So are its size, workdir, environment, command, egress and identity:
-    # a sandbox with others is another sandbox (ADR 0070, ADR 0071).
-    - expression: >-
-        oldObject == null ||
-        ((has(object.spec.resources) ? object.spec.resources : {}) == (has(oldObject.spec.resources) ? oldObject.spec.resources : {}) &&
-         (has(object.spec.workdir) ? object.spec.workdir : '') == (has(oldObject.spec.workdir) ? oldObject.spec.workdir : '') &&
-         (has(object.spec.env) ? object.spec.env : []) == (has(oldObject.spec.env) ? oldObject.spec.env : []) &&
-         (has(object.spec.command) ? object.spec.command : []) == (has(oldObject.spec.command) ? oldObject.spec.command : []) &&
-          (has(object.spec.egress) ? object.spec.egress : {}) == (has(oldObject.spec.egress) ? oldObject.spec.egress : {}) &&
-          (has(object.spec.identity) ? object.spec.identity : '') == (has(oldObject.spec.identity) ? oldObject.spec.identity : ''))
-      message: a sandbox's resources, workdir, env, command, egress and identity are fixed when it is made; its credentials, ports, exposeByCall and idle times change in place
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

@@ -52,7 +52,8 @@ deploy/crds/                 the CRDs
 deploy/feos-system/          the base: controller, roles, admission policies, feos-node
 docs/architecture/           the architecture pages and the API reference
 hack/                        call.sh (one call at the sandbox API), e2e.sh (a check on a cluster),
-                             openapi/ (writes the sandbox API's OpenAPI document)
+                             openapi/ (writes the sandbox API's OpenAPI document),
+                             apidocs/ (writes api.html's field tables from the CRDs)
 ```
 
 ## Build and test
@@ -66,6 +67,7 @@ the admin UI; `make` installs controller-gen and ko into `bin/`.
     make -C kubernetes ui           # the admin UI into internal/admin/ui/dist (npm ci, build)
     make -C kubernetes ui-test      # the admin UI's tests (vitest)
     make -C kubernetes crds         # deploy/crds and deepcopy from api/v1alpha1 (controller-gen)
+    make -C kubernetes apidocs      # api.html's field tables from deploy/crds
     make -C kubernetes openapi      # docs/architecture/sandbox-api.openapi.json from the sandbox API's routes
     make -C kubernetes images       # the UI, then the images with ko, not pushed
     make -C kubernetes push-images  # pushed to ghcr.io/gardenlinux/feos, tagged with the
@@ -93,7 +95,8 @@ kubectl finds it (`kubectl sandbox exec <sandbox> -- <command>`).
 
 ## Install
 
-The cluster must serve `ValidatingAdmissionPolicy` in
+The cluster must be Kubernetes 1.31 or later, whose CRD validation rules
+have CEL's CIDR library, and serve `ValidatingAdmissionPolicy` in
 `admissionregistration.k8s.io/v1`.
 
     kubectl apply -k kubernetes/deploy/crds
@@ -111,7 +114,7 @@ overlay sets, by kustomize patches:
   and the DaemonSet's `nodeSelector` together.
 - **The cluster's ranges**: its pod, service and node ranges as
   `DENY_PREFIXES` in the ConfigMap `feos-node`. The base denies the
-  private ranges, and its admission policy refuses egress blocks in them.
+  private ranges, and the Sandbox CRD refuses egress blocks in them.
   `feosd` runs on the host's network and reaches the control plane at the
   Service `feos-nodes` by the cluster's DNS (`CONTROL_PLANE`); a cluster
   whose domain is not `cluster.local` changes that name.

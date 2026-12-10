@@ -41,7 +41,7 @@ help: ## Show this help.
 
 ##@ Development
 
-.PHONY: build test lint crds openapi
+.PHONY: build test lint crds openapi apidocs
 
 build: ## Build every package of the module.
 	$(GO) build ./...
@@ -56,6 +56,9 @@ lint: ## gofmt and go vet.
 
 crds: $(CONTROLLER_GEN) ## Generate the CRDs (deploy/crds) and the deepcopy functions from api/.
 	$(CONTROLLER_GEN) object crd paths=./api/... output:crd:artifacts:config=deploy/crds
+
+apidocs: ## Write the field tables of docs/architecture/api.html from the CRDs (make crds first).
+	$(GO) run ./hack/apidocs docs/architecture/api.html deploy/crds
 
 openapi: ## Write the sandbox API's OpenAPI document, docs/architecture/sandbox-api.openapi.json, from its routes.
 	$(GO) run ./hack/openapi docs/architecture/sandbox-api.openapi.json

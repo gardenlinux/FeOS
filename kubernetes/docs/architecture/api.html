@@ -117,31 +117,42 @@ spec:
   idle: { pauseAfter: 30s, hibernateAfter: 10m, expireAfter: 168h }</code></pre>
 
 <h3>Spec</h3>
-<p class="prose">Every field but <code>image</code> is optional. <b>Fixed</b>: set when
-the sandbox is made, an update that changes it is refused at admission. <b>In place</b>: an update takes effect on the
-running sandbox.</p>
+<p class="prose">The tables of the kinds are made of the CRDs (<code>make -C kubernetes apidocs</code>), whose
+descriptions are the API types' doc comments: <code>kubectl explain sandbox.spec.egress</code> says the same. Every field
+of the spec is optional. <b>Fixed</b>: set when the sandbox is made; an update that changes it is refused by the CRD's
+validation, whoever writes it. <b>In place</b>: an update takes effect on the running sandbox.</p>
+<!-- make apidocs: sandbox-spec -->
 <div class="tbl"><table>
   <tr><th>Field</th><th>Type</th><th>Change</th><th>What</th></tr>
-  <tr><td class="f">image</td><td>string</td><td>fixed</td><td>The container image, by tag or digest. The tag is resolved once, at creation; <code>status.image</code> holds the digest. The first sandbox of an image pulls it and bakes it into the object store (<a href="#own">ImageBake</a>); later ones start from the bake.</td></tr>
-  <tr><td class="f">imagePullSecrets</td><td>[]{name}</td><td>fixed</td><td>Secrets of the namespace, of type <code>kubernetes.io/dockerconfigjson</code>, for the image's registry.</td></tr>
-  <tr><td class="f">resources.cpu</td><td>int</td><td>fixed</td><td>vCPUs. Default 2, at most 16 (admission).</td></tr>
-  <tr><td class="f">resources.memory</td><td>quantity</td><td>fixed</td><td>The microVM's memory. Default <code>2Gi</code>, at most <code>64Gi</code> (admission). The control plane books it against the node.</td></tr>
-  <tr><td class="f">resources.disk</td><td>quantity</td><td>fixed</td><td>The sandbox's disk. Default: the guest's own size.</td></tr>
-  <tr><td class="f">workdir</td><td>string</td><td>fixed</td><td>Where <code>bash</code> runs and relative paths of the tools start.</td></tr>
-  <tr><td class="f">env</td><td>[]{name, value}</td><td>fixed</td><td>The container's environment. Plain values only: a secret goes into an HTTPCredential, never into the sandbox.</td></tr>
-  <tr><td class="f">command</td><td>[]string</td><td>fixed</td><td>Replaces the image's own command. Left out, the container sleeps and is used by calls, which is what an agent's sandbox wants. Its stdout and stderr are what the <a href="records.html#output">sink</a> receives.</td></tr>
-  <tr><td class="f">egress.none</td><td>bool</td><td>fixed</td><td>The sandbox reaches nothing but its image's registry.</td></tr>
-  <tr><td class="f">egress.domains</td><td>[]string</td><td>fixed</td><td>Exact names and <code>*.</code> suffixes. The node's resolver answers only for them, and only their addresses are admitted. The cluster's own names resolve too; their addresses stay denied.</td></tr>
-  <tr><td class="f">egress.blocks</td><td>[]{cidr, except[]}</td><td>fixed</td><td>Address ranges with exceptions. A block inside the private ranges or the cluster's networks is refused at admission.</td></tr>
-  <tr><td class="f">credentials</td><td>[]string</td><td>in place</td><td>HTTPCredentials of the namespace the sandbox may call. Naming one needs the verb <code>use</code> on it (<a href="#admission">admission</a>). A change reaches the running sandbox; <code>status.credentialsVersion</code> and the condition <code>CredentialsServed</code> say when.</td></tr>
-  <tr><td class="f">identity</td><td>DNS label</td><td>fixed</td><td>The last segment of the sandbox's SPIFFE ID, <code>spiffe://&lt;trust domain&gt;/ns/&lt;namespace&gt;/sandbox/&lt;identity&gt;</code>. Sandboxes with the same identity are one caller to whoever verifies them. Default: the sandbox's name.</td></tr>
-  <tr><td class="f">ports[].port</td><td>1–65535</td><td>in place</td><td>An HTTP port in the sandbox to serve. Without <code>clients</code>: on the internet at <code>https://&lt;port&gt;--&lt;sandbox&gt;--&lt;namespace&gt;.&lt;port domain&gt;</code>.</td></tr>
-  <tr><td class="f">ports[].clients</td><td>[]string</td><td>in place</td><td>SPIFFE IDs admitted to the port, exact or ending in <code>*</code>. Stated, the port is served only inside the cluster, at the entrance, to those clients (<a href="#ports">Ports</a>).</td></tr>
-  <tr><td class="f">exposeByCall</td><td>Allowed | Denied</td><td>in place</td><td>Whether a caller at the sandbox API may serve further ports (<code>expose_port</code>, <code>POST …/expose</code>). Default <code>Allowed</code>.</td></tr>
-  <tr><td class="f">idle.pauseAfter</td><td>duration</td><td>in place</td><td>Time without a call before the microVM is paused on its node (memory kept, CPU free). Go durations: <code>90s</code>, <code>5m</code>, <code>168h</code>, no days. Default: the installation's, <code>15s</code>.</td></tr>
-  <tr><td class="f">idle.hibernateAfter</td><td>duration</td><td>in place</td><td>Time without a call before the sandbox is checkpointed into the object store with its memory and leaves its node. Default: the installation's, <code>2m</code>.</td></tr>
-  <tr><td class="f">idle.expireAfter</td><td>duration</td><td>in place</td><td>Time without a call before the sandbox expires: it can no longer be called, and its checkpoint becomes garbage. Default: the installation's, none.</td></tr>
+  <tr><td class="f">image</td><td>string</td><td>fixed</td><td>Image is the container image, by tag or digest. A tag is resolved to its digest when the sandbox is made (ADR 0070), which status.image holds. The first sandbox of an image pulls it and bakes it into the object store (ImageBake); later ones start from the bake.</td></tr>
+  <tr><td class="f">imagePullSecrets</td><td>[]{name}</td><td>fixed</td><td>ImagePullSecrets name Secrets of the namespace, of type kubernetes.io/dockerconfigjson, that admit to the image's registry.</td></tr>
+  <tr><td class="f">resources</td><td>object</td><td>fixed</td><td>Resources are what the microVM has.</td></tr>
+  <tr><td class="f">resources.cpu</td><td>int ≥ 1</td><td>fixed</td><td>CPU is the microVM's vCPUs: at most 16; left out, 2.</td></tr>
+  <tr><td class="f">resources.memory</td><td>quantity</td><td>fixed</td><td>Memory is the microVM's memory, which the control plane books against its node: at most 64Gi; left out, 2Gi.</td></tr>
+  <tr><td class="f">resources.disk</td><td>quantity</td><td>fixed</td><td>Disk is the sandbox's disk, in whole GiB; left out, the guest's own size.</td></tr>
+  <tr><td class="f">workdir</td><td>string</td><td>fixed</td><td>Workdir is where commands run and relative paths start; left out, /.</td></tr>
+  <tr><td class="f">env</td><td>[]object</td><td>fixed</td><td>Env is the container's environment, plain values only: a secret goes into an HTTPCredential, never into the sandbox.</td></tr>
+  <tr><td class="f">env[].name</td><td>string, required</td><td>fixed</td><td>Name is the variable's name; it has no "=".</td></tr>
+  <tr><td class="f">env[].value</td><td>string</td><td>fixed</td><td>Value is the variable's value; left out, empty.</td></tr>
+  <tr><td class="f">command</td><td>[]string</td><td>fixed</td><td>Command replaces the image's own; left out, the container sleeps and is used by calls. Its output is what the installation's log sink receives.</td></tr>
+  <tr><td class="f">egress</td><td>object</td><td>fixed</td><td>Egress says what the sandbox reaches (ADR 0070). Left out: the internet.</td></tr>
+  <tr><td class="f">egress.none</td><td>bool</td><td>fixed</td><td>None: the sandbox reaches nothing but its image's registry.</td></tr>
+  <tr><td class="f">egress.domains</td><td>[]string</td><td>fixed</td><td>Domains are exact names and names under a "*." suffix. The node's resolver answers only for them, and only their addresses are admitted. The cluster's own names resolve too; their addresses stay denied.</td></tr>
+  <tr><td class="f">egress.blocks</td><td>[]object</td><td>fixed</td><td>Blocks are address ranges, each with exceptions.</td></tr>
+  <tr><td class="f">egress.blocks[].cidr</td><td>string, required</td><td>fixed</td><td>CIDR is the range, IPv4 or IPv6, such as 203.0.113.0/24. A range in the cluster's networks or a private range, which no sandbox reaches whatever it declares, is refused rather than ignored (ADR 0070).</td></tr>
+  <tr><td class="f">egress.blocks[].except</td><td>[]string</td><td>fixed</td><td>Except are ranges inside the block that the sandbox does not reach.</td></tr>
+  <tr><td class="f">credentials</td><td>[]string</td><td>in place</td><td>Credentials name HTTPCredentials of the namespace the sandbox calls (ADR 0070). Naming one needs the verb use on it, which admission checks. They change in place: status.credentialsVersion and the condition CredentialsServed say when a change reached the sandbox.</td></tr>
+  <tr><td class="f">identity</td><td>string</td><td>fixed</td><td>Identity names the sandbox in its certificate's SPIFFE ID, spiffe://&lt;trust domain&gt;/ns/&lt;namespace&gt;/sandbox/&lt;identity&gt;, a DNS label: sandboxes that state the same identity are one caller to whoever verifies them (ADR 0071). Left out, it is the sandbox's name. It is fixed when the sandbox is made.</td></tr>
+  <tr><td class="f">ports</td><td>[]object</td><td>in place</td><td>Ports are HTTP ports in the sandbox served on the internet at https://&lt;port&gt;--&lt;sandbox&gt;--&lt;namespace&gt;.&lt;the installation's domain&gt;, or to the clients they name at the entrance inside the cluster (ADR 0071); they change in place.</td></tr>
+  <tr><td class="f">ports[].port</td><td>1–65535, required</td><td>in place</td><td>Port is the port in the sandbox. Without clients it is served on the internet at https://&lt;port&gt;--&lt;sandbox&gt;--&lt;namespace&gt;.&lt;the installation's domain&gt;.</td></tr>
+  <tr><td class="f">ports[].clients</td><td>[]string</td><td>in place</td><td>Clients are the SPIFFE IDs admitted to the port, each an exact ID or one that ends in "*", which admits every ID it begins (ADR 0071). Stated, the port is served at the entrance inside the cluster to them alone, and not on the internet; left out, on the internet.</td></tr>
+  <tr><td class="f">exposeByCall</td><td>Allowed | Denied</td><td>in place</td><td>ExposeByCall says whether a caller at the sandbox API may serve the sandbox's ports (expose_port); Denied serves the ports of the spec and no others (ADR 0070). Left out: Allowed. It changes in place.</td></tr>
+  <tr><td class="f">idle</td><td>object</td><td>in place</td><td>Idle says after how long without a call the sandbox pauses, hibernates and expires (ADR 0070); left out, the installation's times. They change in place.</td></tr>
+  <tr><td class="f">idle.pauseAfter</td><td>duration</td><td>in place</td><td>PauseAfter is the time without a call before the microVM is paused on its node: its memory kept, its CPU free. Left out, the installation's, 15s unless it says otherwise.</td></tr>
+  <tr><td class="f">idle.hibernateAfter</td><td>duration</td><td>in place</td><td>HibernateAfter is the time without a call before the sandbox is checkpointed into the object store with its memory and leaves its node. Left out, the installation's, 2m unless it says otherwise.</td></tr>
+  <tr><td class="f">idle.expireAfter</td><td>duration</td><td>in place</td><td>ExpireAfter is the time without a call before the sandbox expires: it can no longer be called, and its checkpoint becomes garbage. Left out, the installation's, none unless it says otherwise.</td></tr>
 </table></div>
+<!-- end: sandbox-spec -->
 <p class="prose">There are no templates in the API: a client that makes many sandboxes of one kind keeps its own and
 writes the whole spec into each Sandbox.</p>
 <p class="prose">A call wakes a sandbox from any of these: a paused one resumes in milliseconds, a hibernated one is
@@ -150,22 +161,40 @@ restored from its checkpoint on any worker of the pool, with its processes. The 
 <code>--default-expire-after</code>); an installation may set others.</p>
 
 <h3>Status</h3>
+<!-- make apidocs: sandbox-status -->
 <div class="tbl"><table>
-  <tr><th>Field</th><th>What</th></tr>
-  <tr><td class="f">phase</td><td><code>Pending</code> (being placed, pulled, started or restored), <code>Running</code>, <code>Paused</code> (on its node, the next call resumes it), <code>Hibernated</code> (in the object store, the next call restores it), <code>Expired</code>, <code>Failed</code>, <code>Lost</code> (its node is gone and there is no checkpoint). The last three cannot be called: the sandbox API answers 409.</td></tr>
-  <tr><td class="f">node</td><td>The Kubernetes node it is on, or was hibernated from.</td></tr>
-  <tr><td class="f">podID</td><td>The FeOS pod's ID on that node.</td></tr>
-  <tr><td class="f">identity, identityKeyType</td><td>The SPIFFE ID of its certificate, and its key's type (<code>Ed25519</code> or <code>P256</code>, the installation's setting when it was made).</td></tr>
-  <tr><td class="f">image</td><td>The image by digest.</td></tr>
-  <tr><td class="f">resolved</td><td>The spec with the installation's defaults filled in, fixed at creation: what the sandbox really is. <code>kubectl get sbx</code> shows its image.</td></tr>
-  <tr><td class="f">checkpoint</td><td><code>headKey</code>, <code>epoch</code>, <code>memory</code> (the checkpoint holds the processes, not only the disk), <code>objectStore</code>, <code>time</code>.</td></tr>
-  <tr><td class="f">lastActiveTime, expiresAt</td><td>The end of the last call, or the start; when a sandbox that is not running expires.</td></tr>
-  <tr><td class="f">endpoints</td><td><code>cluster</code> and <code>external</code>: the sandbox's address at the sandbox API; <code>ports[]</code>: <code>port</code>, <code>host</code>, <code>url</code>, <code>from</code> (<code>spec</code> or <code>call</code>), <code>scope</code> (<code>internet</code> or <code>cluster</code>).</td></tr>
-  <tr><td class="f">exposedPorts</td><td>Ports a call exposed, beside those of the spec.</td></tr>
-  <tr><td class="f">credentialsVersion</td><td>The version of the HTTP credentials its pod was last given.</td></tr>
-  <tr><td class="f">incarnation, observedGeneration</td><td>Tells this pod from an earlier one of the same ID; the generation the status answers.</td></tr>
-  <tr><td class="f">conditions</td><td><code>Ready</code>, whose reason and message say why a sandbox waits or failed (<code>Placing</code>, <code>Paused</code>, <code>NoImage</code>, <code>NodeLost</code>, <code>Expired</code>, …); <code>CredentialsServed</code>; <code>PortsServed</code>; <code>MemoryRestored</code>, false (<code>ColdBoot</code>) when a restore had to boot from the disk.</td></tr>
+  <tr><th>Field</th><th>Type</th><th>What</th></tr>
+  <tr><td class="f">phase</td><td>Pending | Running | Paused | Hibernated | Expired | Failed | Lost</td><td>Phase is where the sandbox is in its life: Pending (being placed, pulled, started or restored), Running, Paused (on its node; the next call resumes it), Hibernated (in the object store; the next call restores it), Expired, Failed, Lost (its node is gone and there is no checkpoint). The last three are not called any more.</td></tr>
+  <tr><td class="f">node</td><td>string</td><td>Node is the Kubernetes node the sandbox is on, or was hibernated from.</td></tr>
+  <tr><td class="f">podID</td><td>string</td><td>PodID is the FeOS pod's ID on its node.</td></tr>
+  <tr><td class="f">identity</td><td>string</td><td>Identity is the SPIFFE ID of the sandbox's certificate (ADR 0071).</td></tr>
+  <tr><td class="f">identityKeyType</td><td>Ed25519 | P256</td><td>IdentityKeyType is the type of the sandbox's identity key, the installation's setting when the sandbox was made, and kept: its pod is made with it (ADR 0071). Empty, for a sandbox made before, is Ed25519.</td></tr>
+  <tr><td class="f">image</td><td>string</td><td>Image is the image by digest.</td></tr>
+  <tr><td class="f">resolved</td><td>object, as spec</td><td>Resolved is the sandbox's spec with the installation's defaults, fixed when the sandbox is made: what the sandbox is, whose image kubectl get shows. Its credentials, ports, exposeByCall and idle times follow the spec's.</td></tr>
+  <tr><td class="f">checkpoint</td><td>object</td><td>Checkpoint is the sandbox's last checkpoint in the object store.</td></tr>
+  <tr><td class="f">checkpoint.headKey</td><td>string, required</td><td>HeadKey is the object store's key of the checkpoint's head.</td></tr>
+  <tr><td class="f">checkpoint.epoch</td><td>int</td><td>Epoch is the checkpoint's epoch, which counts the sandbox's checkpoints.</td></tr>
+  <tr><td class="f">checkpoint.memory</td><td>bool</td><td>Memory: the checkpoint holds the processes, not only the disk.</td></tr>
+  <tr><td class="f">checkpoint.objectStore</td><td>string</td><td>ObjectStore is the ID of the object store the checkpoint is in.</td></tr>
+  <tr><td class="f">checkpoint.time</td><td>time</td><td>Time is when the checkpoint was made.</td></tr>
+  <tr><td class="f">lastActiveTime</td><td>time</td><td>LastActiveTime is the end of the last call, or the start.</td></tr>
+  <tr><td class="f">expiresAt</td><td>time</td><td>ExpiresAt is when a sandbox that is not running expires.</td></tr>
+  <tr><td class="f">endpoints</td><td>object</td><td>Endpoints are the sandbox's addresses at the sandbox API (ADR 0070).</td></tr>
+  <tr><td class="f">endpoints.cluster</td><td>string</td><td>Cluster is the sandbox's address at the sandbox API inside the cluster.</td></tr>
+  <tr><td class="f">endpoints.external</td><td>string</td><td>External is its address at the sandbox API from outside the cluster, where the installation serves one.</td></tr>
+  <tr><td class="f">endpoints.ports</td><td>[]object</td><td>Ports are the sandbox's served HTTP ports.</td></tr>
+  <tr><td class="f">endpoints.ports[].port</td><td>int, required</td><td>Port is the port in the sandbox.</td></tr>
+  <tr><td class="f">endpoints.ports[].host</td><td>string, required</td><td>Host is the DNS name it is served at.</td></tr>
+  <tr><td class="f">endpoints.ports[].url</td><td>string, required</td><td>URL is its address, https://&lt;host&gt;/.</td></tr>
+  <tr><td class="f">endpoints.ports[].from</td><td>spec | call, required</td><td>From says what exposed it: the spec, or a call.</td></tr>
+  <tr><td class="f">endpoints.ports[].scope</td><td>internet | cluster</td><td>Scope says who reaches it: whoever has its name on the internet, or the clients the spec names, inside the cluster at the entrance (ADR 0071). Left out: internet.</td></tr>
+  <tr><td class="f">exposedPorts</td><td>[]int</td><td>ExposedPorts are the ports a call exposed (expose_port), beside those of the spec.</td></tr>
+  <tr><td class="f">credentialsVersion</td><td>string</td><td>CredentialsVersion is the version of the HTTP credentials the sandbox's pod was last given (ADR 0070).</td></tr>
+  <tr><td class="f">incarnation</td><td>string</td><td>Incarnation tells this sandbox's pod from an earlier one of the same ID.</td></tr>
+  <tr><td class="f">observedGeneration</td><td>int</td><td>ObservedGeneration is the generation of the spec the status answers.</td></tr>
+  <tr><td class="f">conditions</td><td>[]Condition</td><td>Conditions are Ready, whose reason and message say why a sandbox waits or failed (Placing, Paused, NoImage, NodeLost, Expired, ...); CredentialsServed; PortsServed; and MemoryRestored, false (ColdBoot) when a restore had to boot from the disk.</td></tr>
 </table></div>
+<!-- end: sandbox-status -->
 <p class="prose">Every change of phase is also an Event of the Sandbox (<code>kubectl describe sbx</code>), and so is every
 call (<code>ToolCall</code>, with the command or path, never a file's content). A delete ends the microVM under a finalizer, and the sweep
 removes its checkpoint. A sandbox with an owner reference goes with its owner.</p>
@@ -190,23 +219,41 @@ spec:
 
 <span class="c"># in the sandbox: plain HTTP to the credential's name, the node speaks TLS upstream</span>
 curl http://github/repos/acme/app/issues</code></pre>
+<!-- make apidocs: httpcredential -->
 <div class="tbl"><table>
-  <tr><th>Field</th><th>What</th></tr>
-  <tr><td class="f">upstream</td><td><code>https://host[:port]</code>, no path. Exactly one of <code>upstream</code> and <code>service</code>.</td></tr>
-  <tr><td class="f">service</td><td><code>{namespace, name, port}</code>: a Service of the cluster, reached by the node in mutual TLS with the sandbox's own identity; only with <code>auth.identity</code> (a service mesh, ADR 0071). <code>port</code> is the Service's port.</td></tr>
-  <tr><td class="f">caPEM</td><td>The upstream's CA, when it is not one of the WebPKI's. Not with <code>auth.identity</code>.</td></tr>
-  <tr><td class="f">paths</td><td>Path prefixes the credential serves; none: every path.</td></tr>
-  <tr><td class="f">mode</td><td><code>Name</code> (default): the sandbox calls <code>http://&lt;host&gt;/…</code>. <code>Intercept</code>: the sandbox calls the upstream's own <code>https://</code> address, and the node answers with a certificate of the sandbox's own interception CA, which its container trusts; the upstream must be on port 443. <code>auth.identity</code> takes <code>Name</code> only.</td></tr>
-  <tr><td class="f">host</td><td>The name the sandbox calls in the mode <code>Name</code>; default the credential's name. A DNS label. Two credentials of one sandbox may not share a host.</td></tr>
-  <tr><td class="f">auth.bearer</td><td><code>{name, key}</code> of a Secret: <code>Authorization: Bearer …</code>.</td></tr>
-  <tr><td class="f">auth.headers</td><td><code>[{name, secretRef: {name, key}}]</code>: headers whose values are a Secret's.</td></tr>
-  <tr><td class="f">auth.basic</td><td><code>{user, passwordRef: {name, key}}</code>.</td></tr>
-  <tr><td class="f">auth.identity</td><td><code>{serverIDs: [spiffe://…]}</code>: the sandbox's certificate in mutual TLS and nothing else; the server is verified by the mesh's roots and must present one of these IDs. The only auth when given.</td></tr>
+  <tr><th>Field</th><th>Type</th><th>What</th></tr>
+  <tr><td class="f">upstream</td><td>string</td><td>Upstream is https://host[:port], without a path. Exactly one of upstream and service is given.</td></tr>
+  <tr><td class="f">service</td><td>object</td><td>Service is a Service of the cluster, in place of upstream, reached at its cluster address by the sandbox's node in mutual TLS with the sandbox's identity (ADR 0071); with auth.identity only.</td></tr>
+  <tr><td class="f">service.namespace</td><td>string, required</td><td>Namespace is the Service's namespace.</td></tr>
+  <tr><td class="f">service.name</td><td>string, required</td><td>Name is the Service's name.</td></tr>
+  <tr><td class="f">service.port</td><td>1–65535, required</td><td>Port is the Service's port, not its pods'.</td></tr>
+  <tr><td class="f">caPEM</td><td>string</td><td>CAPEM is the upstream's CA in PEM, if it is not one of the WebPKI's; not with auth.identity, which verifies by the mesh's roots.</td></tr>
+  <tr><td class="f">paths</td><td>[]string</td><td>Paths are the path prefixes the credential serves, each beginning with "/"; none: every path.</td></tr>
+  <tr><td class="f">mode</td><td>Name | Intercept</td><td>Mode is how a sandbox reaches the credential. Name: at http://&lt;host&gt;/. Intercept: at the upstream's own https:// address, which the node answers with a certificate of the sandbox's own interception CA, trusted in its containers (ADR 0028); the upstream must be a host name on port 443.</td></tr>
+  <tr><td class="f">host</td><td>string</td><td>Host is the name a sandbox calls in the mode Name, http://&lt;host&gt;/, a DNS label; left out, the credential's own name. It lets the object's name be unique in the namespace while the sandbox calls a short one. Two credentials a sandbox names may not have the same host.</td></tr>
+  <tr><td class="f">auth</td><td>object, required</td><td>Auth is what the node adds to every request: exactly one of bearer, headers, basic and identity.</td></tr>
+  <tr><td class="f">auth.bearer</td><td>object</td><td>Bearer is a key of a Secret whose value the node sends as Authorization: Bearer &lt;value&gt;.</td></tr>
+  <tr><td class="f">auth.bearer.name</td><td>string, required</td><td>Name is the Secret's name.</td></tr>
+  <tr><td class="f">auth.bearer.key</td><td>string, required</td><td>Key is the key of the Secret's data whose value is sent.</td></tr>
+  <tr><td class="f">auth.headers</td><td>[]object</td><td>Headers are headers whose values are a Secret's.</td></tr>
+  <tr><td class="f">auth.headers[].name</td><td>string, required</td><td>Name is the header's name. Host, the hop-by-hop headers and those beginning with Proxy- are the node's to set.</td></tr>
+  <tr><td class="f">auth.headers[].secretRef</td><td>object, required</td><td>SecretRef is the key of a Secret whose value the header has.</td></tr>
+  <tr><td class="f">auth.headers[].secretRef.name</td><td>string, required</td><td>Name is the Secret's name.</td></tr>
+  <tr><td class="f">auth.headers[].secretRef.key</td><td>string, required</td><td>Key is the key of the Secret's data whose value is sent.</td></tr>
+  <tr><td class="f">auth.basic</td><td>object</td><td>Basic is HTTP basic authentication, with a password from a Secret.</td></tr>
+  <tr><td class="f">auth.basic.user</td><td>string, required</td><td>User is the user's name; it has no ":".</td></tr>
+  <tr><td class="f">auth.basic.passwordRef</td><td>object, required</td><td>PasswordRef is the key of a Secret whose value is the password.</td></tr>
+  <tr><td class="f">auth.basic.passwordRef.name</td><td>string, required</td><td>Name is the Secret's name.</td></tr>
+  <tr><td class="f">auth.basic.passwordRef.key</td><td>string, required</td><td>Key is the key of the Secret's data whose value is sent.</td></tr>
+  <tr><td class="f">auth.identity</td><td>object</td><td>Identity presents the sandbox's certificate (ADR 0071) in mutual TLS, and adds nothing else.</td></tr>
+  <tr><td class="f">auth.identity.serverIDs</td><td>[]string, required</td><td>ServerIDs are the SPIFFE IDs the server must present one of.</td></tr>
+  <tr><td class="f">status.conditions</td><td>[]Condition</td><td>Conditions say whether the credential can be served. They are not written yet: a sandbox's condition CredentialsServed says whether its credentials were served.</td></tr>
 </table></div>
+<!-- end: httpcredential -->
 <p class="prose">The control plane reads the Secrets of a namespace only where its owner allows it (the ClusterRole
 <code>feos-sandboxes-secret-reader</code> bound to the controller's service account, see <a href="#roles">Roles</a>).
 A changed Secret or credential reaches running sandboxes in place; the sandbox's condition <code>CredentialsServed</code>
-says whether it was served. The credential's own <code>status.conditions</code> is not written yet.</p>
+says whether it was served.</p>
 </section>
 
 <!-- ============================================================ -->
@@ -214,29 +261,68 @@ says whether it was served. The credential's own <code>status.conditions</code> 
 <h2>SandboxNode and ImageBake</h2>
 <p class="prose">Two cluster-scoped kinds are the control plane's own: it writes them, people read them
 (<code>sandbox-operator</code> may). Nobody needs to make one.</p>
+<h3>SandboxNode</h3>
+<p class="prose"><code>sandboxnodes.sandbox.feos.neonephos.org</code>, short name <code>sbxnode</code>: the record of a
+Kubernetes node that runs FeOS, named after it; status only.</p>
+<!-- make apidocs: sandboxnode -->
 <div class="tbl"><table>
-  <tr><th>Kind</th><th>What</th><th>Fields worth reading</th></tr>
-  <tr><td class="nw"><code>SandboxNode</code> (<code>sbxnode</code>)</td><td>The record of a Kubernetes node that runs FeOS, named after it; status only.</td><td><code>ready</code>, <code>lastReport</code>, <code>cpuCores</code>, <code>memoryBytes</code>, <code>diskBytes</code>, <code>feosVersion</code>, <code>kernel</code>, <code>draining</code>, <code>podPrefix</code> (the node's /96 for sandboxes), <code>objectStore</code>, the certificate's <code>serials</code> and <code>certificateNotAfter</code>, <code>joined</code>.</td></tr>
-  <tr><td class="nw"><code>ImageBake</code></td><td>The catalog entry of an image baked once: a new sandbox of the image starts on a baked disk layer instead of pulling, and the sweep keeps the layers.</td><td><code>spec.image</code> (registry, repository and digest); <code>status.layers[]</code>: <code>guestVersion</code>, <code>l0</code>, <code>layerID</code>, <code>node</code>, <code>time</code>.</td></tr>
+  <tr><th>Field</th><th>Type</th><th>What</th></tr>
+  <tr><td class="f">status.joinTokenHash</td><td>string</td><td>JoinTokenHash is the hash of the join token the node joins with, while it has not joined.</td></tr>
+  <tr><td class="f">status.joined</td><td>time</td><td>Joined is when the node joined.</td></tr>
+  <tr><td class="f">status.joinKeyHash</td><td>string</td><td>JoinKeyHash is the hash of the key the node joined with, so that a lost answer can be given again.</td></tr>
+  <tr><td class="f">status.serials</td><td>[]string</td><td>Serials are the serials of the node's certificates that are in force: the current one and the one it renewed from.</td></tr>
+  <tr><td class="f">status.certificateNotAfter</td><td>time</td><td>CertificateNotAfter is when the current certificate ends.</td></tr>
+  <tr><td class="f">status.podPrefix</td><td>string</td><td>PodPrefix is the node's /96 of the installation's pod network, from which its sandboxes take their IPv6 addresses (ADR 0070).</td></tr>
+  <tr><td class="f">status.ready</td><td>bool</td><td>Ready: the node reports and has a connection.</td></tr>
+  <tr><td class="f">status.lastReport</td><td>time</td><td>LastReport is when the node last reported, written at most every few minutes.</td></tr>
+  <tr><td class="f">status.cpuCores</td><td>int</td><td>CPUCores are the node's CPU cores, as it last reported them.</td></tr>
+  <tr><td class="f">status.memoryBytes</td><td>int</td><td>MemoryBytes is the node's memory, as it last reported it.</td></tr>
+  <tr><td class="f">status.diskBytes</td><td>int</td><td>DiskBytes is the node's disk, as it last reported it.</td></tr>
+  <tr><td class="f">status.objectStore</td><td>string</td><td>ObjectStore is the ID of the node's object store.</td></tr>
+  <tr><td class="f">status.feosVersion</td><td>string</td><td>FeOSVersion is the version of FeOS the node runs.</td></tr>
+  <tr><td class="f">status.kernel</td><td>string</td><td>Kernel is the node's kernel release.</td></tr>
+  <tr><td class="f">status.draining</td><td>bool</td><td>Draining: the node is cordoned, and its sandboxes move away.</td></tr>
 </table></div>
+<!-- end: sandboxnode -->
+
+<h3>ImageBake</h3>
+<p class="prose"><code>imagebakes.sandbox.feos.neonephos.org</code>: the catalog entry of an image baked once, named
+<code>img-</code> and a hash of the image. A new sandbox of the image starts on a baked disk layer instead of pulling,
+and the sweep keeps the layers.</p>
+<!-- make apidocs: imagebake -->
+<div class="tbl"><table>
+  <tr><th>Field</th><th>Type</th><th>What</th></tr>
+  <tr><td class="f">spec.image</td><td>string, required</td><td>Image is the image, registry/repository@sha256:&lt;digest&gt;. It is the bake's: the bake's name is made of it.</td></tr>
+  <tr><td class="f">status.layers</td><td>[]object</td><td>Layers are the image's baked layers, one for each blank data volume a guest was installed with.</td></tr>
+  <tr><td class="f">status.layers[].guestVersion</td><td>string, required</td><td>GuestVersion is the version of the guest the layer was made with. A record only: a layer fits every guest with the same l0.</td></tr>
+  <tr><td class="f">status.layers[].l0</td><td>string, required</td><td>L0 is the layer of the guest's blank data volume, the layer's parent.</td></tr>
+  <tr><td class="f">status.layers[].layerID</td><td>string, required</td><td>LayerID is the baked layer's ID in the object store.</td></tr>
+  <tr><td class="f">status.layers[].node</td><td>string</td><td>Node is the node that baked it.</td></tr>
+  <tr><td class="f">status.layers[].time</td><td>time</td><td>Time is when the node reported it.</td></tr>
+</table></div>
+<!-- end: imagebake -->
 </section>
 
 <!-- ============================================================ -->
 <section id="admission">
 <h2>Admission</h2>
-<p class="prose">A <code>ValidatingAdmissionPolicy</code> named
-<code>sandboxes.sandbox.feos.neonephos.org</code> checks what CRD schemas cannot. They skip the controller's own
-writes.</p>
+<p class="prose">What the object alone decides is the CRDs' own validation: their schemas and CEL rules
+(<code>x-kubernetes-validations</code>), which hold for every writer, the control plane included. One
+<code>ValidatingAdmissionPolicy</code>, <code>sandboxes.sandbox.feos.neonephos.org</code>, checks what needs the cluster's
+authorizer; it skips the controller's own writes. A rule added to a CRD later holds for what an update changes: a field
+an object already had is not refused while it stays as it is (validation ratcheting).</p>
 <div class="tbl"><table>
-  <tr><th>Rule</th><th>On</th><th>Answer when broken</th></tr>
-  <tr><td>Every credential named must be one the maker may <code>use</code> (credentials already on the object are not checked again).</td><td>Sandbox</td><td><code>Forbidden</code>: the maker may not use every HTTP credential it names</td></tr>
-  <tr><td>An egress block is a CIDR outside <code>10.0.0.0/8</code>, <code>172.16.0.0/12</code>, <code>192.168.0.0/16</code>, <code>100.64.0.0/10</code>, <code>169.254.0.0/16</code>.</td><td>Sandbox</td><td>refused, not silently ignored</td></tr>
-  <tr><td>At most 16 vCPUs and <code>64Gi</code> of memory.</td><td>Sandbox</td><td>refused</td></tr>
-  <tr><td>Image, resources, workdir, env, command, egress and identity do not change after creation.</td><td>Sandbox</td><td>refused; credentials, ports, exposeByCall and idle change in place</td></tr>
+  <tr><th>Rule</th><th>Checked by</th><th>Answer when broken</th></tr>
+  <tr><td>Every credential a sandbox names must be one its maker may <code>use</code> (credentials already on the object are not checked again).</td><td>the policy</td><td><code>Forbidden</code>: the maker may not use every HTTP credential it names</td></tr>
+  <tr><td>A sandbox's image, imagePullSecrets, resources, workdir, env, command, egress and identity do not change after it is made; a field left out and one empty are the same.</td><td>the Sandbox CRD</td><td><code>Invalid</code>: a sandbox's env is fixed when it is made; its credentials, ports, exposeByCall and idle times change in place</td></tr>
+  <tr><td>1 to 16 vCPUs, at most <code>64Gi</code> of memory; memory and disk more than 0.</td><td>the Sandbox CRD</td><td><code>Invalid</code>: a sandbox has at most 16 vCPUs</td></tr>
+  <tr><td>An egress block is a CIDR outside <code>10.0.0.0/8</code>, <code>172.16.0.0/12</code>, <code>192.168.0.0/16</code>, <code>100.64.0.0/10</code>, <code>169.254.0.0/16</code>, which no sandbox reaches; its exceptions are CIDRs inside it; <code>none</code> takes no domains or blocks; a domain is a DNS name or one after <code>*.</code>.</td><td>the Sandbox CRD</td><td><code>Invalid</code>, not accepted silently: the egress block 10.1.0.0/16 lies in the networks of the cluster or a private range, …</td></tr>
+  <tr><td>A credential has one of <code>upstream</code> and <code>service</code> and exactly one auth; a header it sets is neither <code>Host</code> nor a hop-by-hop or <code>Proxy-</code> header, nor named twice; an intercepted upstream is a host name on port 443.</td><td>the HTTPCredential CRD</td><td><code>Invalid</code>, with the rule's message</td></tr>
+  <tr><td>An image bake's image does not change.</td><td>the ImageBake CRD</td><td><code>Invalid</code></td></tr>
 </table></div>
-<p class="prose">The cluster must serve <code>ValidatingAdmissionPolicy</code> in <code>admissionregistration.k8s.io/v1</code>. How many
-sandboxes a namespace holds is a <code>ResourceQuota</code> on <code>count/sandboxes.sandbox.feos.neonephos.org</code>,
-the cluster's own.</p>
+<p class="prose">The cluster must be Kubernetes 1.31 or later, whose CRD rules have CEL's CIDR library, and serve
+<code>ValidatingAdmissionPolicy</code> in <code>admissionregistration.k8s.io/v1</code>. How many sandboxes a namespace
+holds is a <code>ResourceQuota</code> on <code>count/sandboxes.sandbox.feos.neonephos.org</code>, the cluster's own.</p>
 </section>
 
 <!-- ============================================================ -->

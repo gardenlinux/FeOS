@@ -42,7 +42,11 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: Sandbox is one microVM of FeOS with one container, and its state.
+        description: |-
+          Sandbox is one microVM of FeOS with one container, and its state.
+
+          What a sandbox is made of is fixed when it is made (ADR 0070): an update
+          that changes it is refused, whoever writes it.
         properties:
           apiVersion:
             description: |-
@@ -63,22 +67,32 @@ spec:
             type: object
           spec:
             description: |-
-              SandboxSpec is what a sandbox is made of and how long it may idle. A
-              client that makes sandboxes of one purpose keeps their spec itself and
-              writes it whole into each (ADR 0070).
+              Spec is what the sandbox is made of. Its image, imagePullSecrets,
+              resources, workdir, env, command, egress and identity are fixed when
+              the sandbox is made: a sandbox with others is another sandbox (ADR
+              0070). Its credentials, ports, exposeByCall and idle times change in
+              place.
             properties:
               command:
                 description: |-
                   Command replaces the image's own; left out, the container sleeps and
-                  is used by calls.
+                  is used by calls. Its output is what the installation's log sink
+                  receives.
                 items:
                   type: string
+                maxItems: 256
                 type: array
               credentials:
-                description: Credentials name HTTPCredentials of the namespace (ADR
-                  0070).
+                description: |-
+                  Credentials name HTTPCredentials of the namespace the sandbox calls
+                  (ADR 0070). Naming one needs the verb use on it, which admission
+                  checks. They change in place: status.credentialsVersion and the
+                  condition CredentialsServed say when a change reached the sandbox.
                 items:
+                  maxLength: 253
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                   type: string
+                maxItems: 64
                 type: array
               egress:
                 description: |-
@@ -91,36 +105,83 @@ spec:
                       description: Block is an address range with exceptions.
                       properties:
                         cidr:
+                          description: |-
+                            CIDR is the range, IPv4 or IPv6, such as 203.0.113.0/24. A range in
+                            the cluster's networks or a private range, which no sandbox reaches
+                            whatever it declares, is refused rather than ignored (ADR 0070).
+                          maxLength: 64
                           type: string
+                          x-kubernetes-validations:
+                          - messageExpression: '''the egress block '' + self + ''
+                              is not a CIDR'''
+                            rule: isCIDR(self)
+                          - messageExpression: '''the egress block '' + self + ''
+                              lies in the networks of the cluster or a private range,
+                              which no sandbox reaches (10.0.0.0/8, 172.16.0.0/12,
+                              192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16)'''
+                            rule: '!isCIDR(self) || ![''10.0.0.0/8'', ''172.16.0.0/12'',
+                              ''192.168.0.0/16'', ''100.64.0.0/10'', ''169.254.0.0/16''].exists(d,
+                              cidr(d).containsCIDR(cidr(self)))'
                         except:
+                          description: Except are ranges inside the block that the
+                            sandbox does not reach.
                           items:
+                            maxLength: 64
                             type: string
+                          maxItems: 64
                           type: array
                       required:
                       - cidr
                       type: object
+                      x-kubernetes-validations:
+                      - message: an exception of an egress block is a CIDR inside
+                          the block
+                        rule: '!has(self.except) || !isCIDR(self.cidr) || self.except.all(e,
+                          isCIDR(e) && cidr(self.cidr).containsCIDR(cidr(e)))'
+                    maxItems: 64
                     type: array
                   domains:
-                    description: Domains are exact names and names under a "*." suffix.
+                    description: |-
+                      Domains are exact names and names under a "*." suffix. The node's
+                      resolver answers only for them, and only their addresses are
+                      admitted. The cluster's own names resolve too; their addresses stay
+                      denied.
                     items:
+                      maxLength: 256
+                      pattern: ^(\*\.)?[A-Za-z0-9_]([-A-Za-z0-9_]{0,61}[A-Za-z0-9_])?(\.[A-Za-z0-9_]([-A-Za-z0-9_]{0,61}[A-Za-z0-9_])?)*\.?$
                       type: string
+                    maxItems: 256
                     type: array
                   none:
-                    description: 'None: the sandbox reaches nothing.'
+                    description: 'None: the sandbox reaches nothing but its image''s
+                      registry.'
                     type: boolean
                 type: object
+                x-kubernetes-validations:
+                - message: 'egress.none reaches nothing: it takes no domains or blocks'
+                  rule: '!has(self.none) || !self.none || ((!has(self.domains) ||
+                    size(self.domains) == 0) && (!has(self.blocks) || size(self.blocks)
+                    == 0))'
               env:
-                description: Env is the container's environment.
+                description: |-
+                  Env is the container's environment, plain values only: a secret
+                  goes into an HTTPCredential, never into the sandbox.
                 items:
                   description: EnvVar is one variable of the container's environment.
                   properties:
                     name:
+                      description: Name is the variable's name; it has no "=".
+                      maxLength: 256
+                      minLength: 1
+                      pattern: ^[^=]+$
                       type: string
                     value:
+                      description: Value is the variable's value; left out, empty.
                       type: string
                   required:
                   - name
                   type: object
+                maxItems: 256
                 type: array
               exposeByCall:
                 description: |-
@@ -144,27 +205,42 @@ spec:
               idle:
                 description: |-
                   Idle says after how long without a call the sandbox pauses,
-                  hibernates and expires (ADR 0070).
+                  hibernates and expires (ADR 0070); left out, the installation's
+                  times. They change in place.
                 properties:
                   expireAfter:
+                    description: |-
+                      ExpireAfter is the time without a call before the sandbox expires:
+                      it can no longer be called, and its checkpoint becomes garbage. Left
+                      out, the installation's, none unless it says otherwise.
                     pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
                     type: string
                   hibernateAfter:
+                    description: |-
+                      HibernateAfter is the time without a call before the sandbox is
+                      checkpointed into the object store with its memory and leaves its
+                      node. Left out, the installation's, 2m unless it says otherwise.
                     pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
                     type: string
                   pauseAfter:
+                    description: |-
+                      PauseAfter is the time without a call before the microVM is paused
+                      on its node: its memory kept, its CPU free. Left out, the
+                      installation's, 15s unless it says otherwise.
                     pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
                     type: string
                 type: object
               image:
                 description: |-
                   Image is the container image, by tag or digest. A tag is resolved to
-                  its digest when the sandbox is made (ADR 0070).
+                  its digest when the sandbox is made (ADR 0070), which
+                  status.image holds. The first sandbox of an image pulls it and bakes
+                  it into the object store (ImageBake); later ones start from the bake.
                 type: string
               imagePullSecrets:
                 description: |-
-                  ImagePullSecrets name Secrets of the namespace that admit to the
-                  image's registry.
+                  ImagePullSecrets name Secrets of the namespace, of type
+                  kubernetes.io/dockerconfigjson, that admit to the image's registry.
                 items:
                   description: |-
                     LocalObjectReference contains enough information to let you locate the
@@ -181,6 +257,7 @@ spec:
                       type: string
                   type: object
                   x-kubernetes-map-type: atomic
+                maxItems: 16
                 type: array
               ports:
                 description: |-
@@ -205,6 +282,10 @@ spec:
                       type: array
                       x-kubernetes-list-type: set
                     port:
+                      description: |-
+                        Port is the port in the sandbox. Without clients it is served on the
+                        internet at https://<port>--<sandbox>--<namespace>.<the
+                        installation's domain>.
                       format: int32
                       maximum: 65535
                       minimum: 1
@@ -220,36 +301,65 @@ spec:
                 description: Resources are what the microVM has.
                 properties:
                   cpu:
+                    description: 'CPU is the microVM''s vCPUs: at most 16; left out,
+                      2.'
                     format: int32
+                    minimum: 1
                     type: integer
+                    x-kubernetes-validations:
+                    - message: a sandbox has at most 16 vCPUs
+                      rule: self <= 16
                   disk:
                     anyOf:
                     - type: integer
                     - type: string
+                    description: |-
+                      Disk is the sandbox's disk, in whole GiB; left out, the guest's own
+                      size.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: a sandbox's disk is more than 0
+                      rule: '!isQuantity(string(self)) || quantity(string(self)).isGreaterThan(quantity(''0''))'
                   memory:
                     anyOf:
                     - type: integer
                     - type: string
+                    description: |-
+                      Memory is the microVM's memory, which the control plane books
+                      against its node: at most 64Gi; left out, 2Gi.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: a sandbox's memory is more than 0
+                      rule: '!isQuantity(string(self)) || quantity(string(self)).isGreaterThan(quantity(''0''))'
+                    - message: a sandbox has at most 64Gi of memory
+                      rule: '!isQuantity(string(self)) || quantity(string(self)).compareTo(quantity(''64Gi''))
+                        <= 0'
                 type: object
               workdir:
-                description: Workdir is where commands run and relative paths start.
+                description: |-
+                  Workdir is where commands run and relative paths start; left out,
+                  /.
+                maxLength: 4096
                 type: string
             type: object
           status:
-            description: SandboxStatus is what the control plane knows of a sandbox.
+            description: Status is what the control plane knows of the sandbox.
             properties:
               checkpoint:
                 description: Checkpoint is the sandbox's last checkpoint in the object
                   store.
                 properties:
                   epoch:
+                    description: |-
+                      Epoch is the checkpoint's epoch, which counts the sandbox's
+                      checkpoints.
                     format: int64
                     type: integer
                   headKey:
+                    description: HeadKey is the object store's key of the checkpoint's
+                      head.
                     type: string
                   memory:
                     description: 'Memory: the checkpoint holds the processes, not
@@ -260,12 +370,18 @@ spec:
                       is in.
                     type: string
                   time:
+                    description: Time is when the checkpoint was made.
                     format: date-time
                     type: string
                 required:
                 - headKey
                 type: object
               conditions:
+                description: |-
+                  Conditions are Ready, whose reason and message say why a sandbox
+                  waits or failed (Placing, Paused, NoImage, NodeLost, Expired, ...);
+                  CredentialsServed; PortsServed; and MemoryRestored, false (ColdBoot)
+                  when a restore had to boot from the disk.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -334,8 +450,14 @@ spec:
                   API (ADR 0070).
                 properties:
                   cluster:
+                    description: |-
+                      Cluster is the sandbox's address at the sandbox API inside the
+                      cluster.
                     type: string
                   external:
+                    description: |-
+                      External is its address at the sandbox API from outside the cluster,
+                      where the installation serves one.
                     type: string
                   ports:
                     description: Ports are the sandbox's served HTTP ports.
@@ -351,9 +473,10 @@ spec:
                           - call
                           type: string
                         host:
-                          description: Host is the DNS name.
+                          description: Host is the DNS name it is served at.
                           type: string
                         port:
+                          description: Port is the port in the sandbox.
                           format: int32
                           type: integer
                         scope:
@@ -366,6 +489,7 @@ spec:
                           - cluster
                           type: string
                         url:
+                          description: URL is its address, https://<host>/.
                           type: string
                       required:
                       - from
@@ -419,10 +543,17 @@ spec:
                   from.
                 type: string
               observedGeneration:
+                description: ObservedGeneration is the generation of the spec the
+                  status answers.
                 format: int64
                 type: integer
               phase:
-                description: SandboxPhase is where a sandbox is in its life.
+                description: |-
+                  Phase is where the sandbox is in its life: Pending (being placed,
+                  pulled, started or restored), Running, Paused (on its node; the next
+                  call resumes it), Hibernated (in the object store; the next call
+                  restores it), Expired, Failed, Lost (its node is gone and there is no
+                  checkpoint). The last three are not called any more.
                 enum:
                 - Pending
                 - Running
@@ -438,20 +569,30 @@ spec:
               resolved:
                 description: |-
                   Resolved is the sandbox's spec with the installation's defaults,
-                  fixed when the sandbox is made.
+                  fixed when the sandbox is made: what the sandbox is, whose image
+                  kubectl get shows. Its credentials, ports, exposeByCall and idle
+                  times follow the spec's.
                 properties:
                   command:
                     description: |-
                       Command replaces the image's own; left out, the container sleeps and
-                      is used by calls.
+                      is used by calls. Its output is what the installation's log sink
+                      receives.
                     items:
                       type: string
+                    maxItems: 256
                     type: array
                   credentials:
-                    description: Credentials name HTTPCredentials of the namespace
-                      (ADR 0070).
+                    description: |-
+                      Credentials name HTTPCredentials of the namespace the sandbox calls
+                      (ADR 0070). Naming one needs the verb use on it, which admission
+                      checks. They change in place: status.credentialsVersion and the
+                      condition CredentialsServed say when a change reached the sandbox.
                     items:
+                      maxLength: 253
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       type: string
+                    maxItems: 64
                     type: array
                   egress:
                     description: |-
@@ -464,37 +605,84 @@ spec:
                           description: Block is an address range with exceptions.
                           properties:
                             cidr:
+                              description: |-
+                                CIDR is the range, IPv4 or IPv6, such as 203.0.113.0/24. A range in
+                                the cluster's networks or a private range, which no sandbox reaches
+                                whatever it declares, is refused rather than ignored (ADR 0070).
+                              maxLength: 64
                               type: string
+                              x-kubernetes-validations:
+                              - messageExpression: '''the egress block '' + self +
+                                  '' is not a CIDR'''
+                                rule: isCIDR(self)
+                              - messageExpression: '''the egress block '' + self +
+                                  '' lies in the networks of the cluster or a private
+                                  range, which no sandbox reaches (10.0.0.0/8, 172.16.0.0/12,
+                                  192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16)'''
+                                rule: '!isCIDR(self) || ![''10.0.0.0/8'', ''172.16.0.0/12'',
+                                  ''192.168.0.0/16'', ''100.64.0.0/10'', ''169.254.0.0/16''].exists(d,
+                                  cidr(d).containsCIDR(cidr(self)))'
                             except:
+                              description: Except are ranges inside the block that
+                                the sandbox does not reach.
                               items:
+                                maxLength: 64
                                 type: string
+                              maxItems: 64
                               type: array
                           required:
                           - cidr
                           type: object
+                          x-kubernetes-validations:
+                          - message: an exception of an egress block is a CIDR inside
+                              the block
+                            rule: '!has(self.except) || !isCIDR(self.cidr) || self.except.all(e,
+                              isCIDR(e) && cidr(self.cidr).containsCIDR(cidr(e)))'
+                        maxItems: 64
                         type: array
                       domains:
-                        description: Domains are exact names and names under a "*."
-                          suffix.
+                        description: |-
+                          Domains are exact names and names under a "*." suffix. The node's
+                          resolver answers only for them, and only their addresses are
+                          admitted. The cluster's own names resolve too; their addresses stay
+                          denied.
                         items:
+                          maxLength: 256
+                          pattern: ^(\*\.)?[A-Za-z0-9_]([-A-Za-z0-9_]{0,61}[A-Za-z0-9_])?(\.[A-Za-z0-9_]([-A-Za-z0-9_]{0,61}[A-Za-z0-9_])?)*\.?$
                           type: string
+                        maxItems: 256
                         type: array
                       none:
-                        description: 'None: the sandbox reaches nothing.'
+                        description: 'None: the sandbox reaches nothing but its image''s
+                          registry.'
                         type: boolean
                     type: object
+                    x-kubernetes-validations:
+                    - message: 'egress.none reaches nothing: it takes no domains or
+                        blocks'
+                      rule: '!has(self.none) || !self.none || ((!has(self.domains)
+                        || size(self.domains) == 0) && (!has(self.blocks) || size(self.blocks)
+                        == 0))'
                   env:
-                    description: Env is the container's environment.
+                    description: |-
+                      Env is the container's environment, plain values only: a secret
+                      goes into an HTTPCredential, never into the sandbox.
                     items:
                       description: EnvVar is one variable of the container's environment.
                       properties:
                         name:
+                          description: Name is the variable's name; it has no "=".
+                          maxLength: 256
+                          minLength: 1
+                          pattern: ^[^=]+$
                           type: string
                         value:
+                          description: Value is the variable's value; left out, empty.
                           type: string
                       required:
                       - name
                       type: object
+                    maxItems: 256
                     type: array
                   exposeByCall:
                     description: |-
@@ -518,27 +706,42 @@ spec:
                   idle:
                     description: |-
                       Idle says after how long without a call the sandbox pauses,
-                      hibernates and expires (ADR 0070).
+                      hibernates and expires (ADR 0070); left out, the installation's
+                      times. They change in place.
                     properties:
                       expireAfter:
+                        description: |-
+                          ExpireAfter is the time without a call before the sandbox expires:
+                          it can no longer be called, and its checkpoint becomes garbage. Left
+                          out, the installation's, none unless it says otherwise.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
                         type: string
                       hibernateAfter:
+                        description: |-
+                          HibernateAfter is the time without a call before the sandbox is
+                          checkpointed into the object store with its memory and leaves its
+                          node. Left out, the installation's, 2m unless it says otherwise.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
                         type: string
                       pauseAfter:
+                        description: |-
+                          PauseAfter is the time without a call before the microVM is paused
+                          on its node: its memory kept, its CPU free. Left out, the
+                          installation's, 15s unless it says otherwise.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$
                         type: string
                     type: object
                   image:
                     description: |-
                       Image is the container image, by tag or digest. A tag is resolved to
-                      its digest when the sandbox is made (ADR 0070).
+                      its digest when the sandbox is made (ADR 0070), which
+                      status.image holds. The first sandbox of an image pulls it and bakes
+                      it into the object store (ImageBake); later ones start from the bake.
                     type: string
                   imagePullSecrets:
                     description: |-
-                      ImagePullSecrets name Secrets of the namespace that admit to the
-                      image's registry.
+                      ImagePullSecrets name Secrets of the namespace, of type
+                      kubernetes.io/dockerconfigjson, that admit to the image's registry.
                     items:
                       description: |-
                         LocalObjectReference contains enough information to let you locate the
@@ -555,6 +758,7 @@ spec:
                           type: string
                       type: object
                       x-kubernetes-map-type: atomic
+                    maxItems: 16
                     type: array
                   ports:
                     description: |-
@@ -579,6 +783,10 @@ spec:
                           type: array
                           x-kubernetes-list-type: set
                         port:
+                          description: |-
+                            Port is the port in the sandbox. Without clients it is served on the
+                            internet at https://<port>--<sandbox>--<namespace>.<the
+                            installation's domain>.
                           format: int32
                           maximum: 65535
                           minimum: 1
@@ -594,28 +802,110 @@ spec:
                     description: Resources are what the microVM has.
                     properties:
                       cpu:
+                        description: 'CPU is the microVM''s vCPUs: at most 16; left
+                          out, 2.'
                         format: int32
+                        minimum: 1
                         type: integer
+                        x-kubernetes-validations:
+                        - message: a sandbox has at most 16 vCPUs
+                          rule: self <= 16
                       disk:
                         anyOf:
                         - type: integer
                         - type: string
+                        description: |-
+                          Disk is the sandbox's disk, in whole GiB; left out, the guest's own
+                          size.
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
+                        x-kubernetes-validations:
+                        - message: a sandbox's disk is more than 0
+                          rule: '!isQuantity(string(self)) || quantity(string(self)).isGreaterThan(quantity(''0''))'
                       memory:
                         anyOf:
                         - type: integer
                         - type: string
+                        description: |-
+                          Memory is the microVM's memory, which the control plane books
+                          against its node: at most 64Gi; left out, 2Gi.
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
+                        x-kubernetes-validations:
+                        - message: a sandbox's memory is more than 0
+                          rule: '!isQuantity(string(self)) || quantity(string(self)).isGreaterThan(quantity(''0''))'
+                        - message: a sandbox has at most 64Gi of memory
+                          rule: '!isQuantity(string(self)) || quantity(string(self)).compareTo(quantity(''64Gi''))
+                            <= 0'
                     type: object
                   workdir:
-                    description: Workdir is where commands run and relative paths
-                      start.
+                    description: |-
+                      Workdir is where commands run and relative paths start; left out,
+                      /.
+                    maxLength: 4096
                     type: string
                 type: object
             type: object
         type: object
+        x-kubernetes-validations:
+        - fieldPath: .spec.image
+          message: a sandbox's image is fixed when it is made; its credentials, ports,
+            exposeByCall and idle times change in place
+          rule: '(has(self.spec) && has(self.spec.image) ? self.spec.image : "") ==
+            (has(oldSelf.spec) && has(oldSelf.spec.image) ? oldSelf.spec.image : "")'
+        - fieldPath: .spec.imagePullSecrets
+          message: a sandbox's imagePullSecrets are fixed when it is made; its credentials,
+            ports, exposeByCall and idle times change in place
+          rule: '(has(self.spec) && has(self.spec.imagePullSecrets) ? self.spec.imagePullSecrets
+            : []) == (has(oldSelf.spec) && has(oldSelf.spec.imagePullSecrets) ? oldSelf.spec.imagePullSecrets
+            : [])'
+        - fieldPath: .spec.resources
+          message: a sandbox's resources are fixed when it is made; its credentials,
+            ports, exposeByCall and idle times change in place
+          rule: '(has(self.spec) && has(self.spec.resources) && has(self.spec.resources.cpu)
+            ? self.spec.resources.cpu : 0) == (has(oldSelf.spec) && has(oldSelf.spec.resources)
+            && has(oldSelf.spec.resources.cpu) ? oldSelf.spec.resources.cpu : 0) &&
+            (has(self.spec) && has(self.spec.resources) && has(self.spec.resources.memory)
+            ? self.spec.resources.memory : "") == (has(oldSelf.spec) && has(oldSelf.spec.resources)
+            && has(oldSelf.spec.resources.memory) ? oldSelf.spec.resources.memory
+            : "") && (has(self.spec) && has(self.spec.resources) && has(self.spec.resources.disk)
+            ? self.spec.resources.disk : "") == (has(oldSelf.spec) && has(oldSelf.spec.resources)
+            && has(oldSelf.spec.resources.disk) ? oldSelf.spec.resources.disk : "")'
+        - fieldPath: .spec.workdir
+          message: a sandbox's workdir is fixed when it is made; its credentials,
+            ports, exposeByCall and idle times change in place
+          rule: '(has(self.spec) && has(self.spec.workdir) ? self.spec.workdir : "")
+            == (has(oldSelf.spec) && has(oldSelf.spec.workdir) ? oldSelf.spec.workdir
+            : "")'
+        - fieldPath: .spec.env
+          message: a sandbox's env is fixed when it is made; its credentials, ports,
+            exposeByCall and idle times change in place
+          rule: '(has(self.spec) && has(self.spec.env) ? self.spec.env : []) == (has(oldSelf.spec)
+            && has(oldSelf.spec.env) ? oldSelf.spec.env : [])'
+        - fieldPath: .spec.command
+          message: a sandbox's command is fixed when it is made; its credentials,
+            ports, exposeByCall and idle times change in place
+          rule: '(has(self.spec) && has(self.spec.command) ? self.spec.command : [])
+            == (has(oldSelf.spec) && has(oldSelf.spec.command) ? oldSelf.spec.command
+            : [])'
+        - fieldPath: .spec.egress
+          message: a sandbox's egress is fixed when it is made; its credentials, ports,
+            exposeByCall and idle times change in place
+          rule: '(has(self.spec) && has(self.spec.egress) && has(self.spec.egress.none)
+            ? self.spec.egress.none : false) == (has(oldSelf.spec) && has(oldSelf.spec.egress)
+            && has(oldSelf.spec.egress.none) ? oldSelf.spec.egress.none : false) &&
+            (has(self.spec) && has(self.spec.egress) && has(self.spec.egress.domains)
+            ? self.spec.egress.domains : []) == (has(oldSelf.spec) && has(oldSelf.spec.egress)
+            && has(oldSelf.spec.egress.domains) ? oldSelf.spec.egress.domains : [])
+            && (has(self.spec) && has(self.spec.egress) && has(self.spec.egress.blocks)
+            ? self.spec.egress.blocks : []) == (has(oldSelf.spec) && has(oldSelf.spec.egress)
+            && has(oldSelf.spec.egress.blocks) ? oldSelf.spec.egress.blocks : [])'
+        - fieldPath: .spec.identity
+          message: a sandbox's identity is fixed when it is made; its credentials,
+            ports, exposeByCall and idle times change in place
+          rule: '(has(self.spec) && has(self.spec.identity) ? self.spec.identity :
+            "") == (has(oldSelf.spec) && has(oldSelf.spec.identity) ? oldSelf.spec.identity
+            : "")'
     served: true
     storage: true
     subresources:
