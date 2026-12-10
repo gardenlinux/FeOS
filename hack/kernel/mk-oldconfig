@@ -20,7 +20,7 @@ wget -qO- --show-progress "https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJ
     tar xJ
 cp "$thisDir/config/$KERNEL_CONFIG" linux-${KERNEL_VERSION}/.config
 pushd linux-${KERNEL_VERSION}
-make oldconfig
+kernel_make oldconfig
 
 popd # linux src
 

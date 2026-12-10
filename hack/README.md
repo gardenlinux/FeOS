@@ -19,7 +19,7 @@ This directory includes scripts to run FeOS as the pid 1 process within a VM.
 
 FeOS is a statically linked musl binary, so the initramfs needs no shared libraries. To get a consistent result across different build machines, the kernel, FeOS and the initramfs are built in a Debian-based build container (`make build-container`) that carries the Rust toolchain pinned in `rust-toolchain.toml`.
 
-The Linux kernel is built from source (`make kernel`) with a custom kernel config. You can specify the used kernel version in `hack/kernel/config.sh` and modify the kernel config using `make menuconfig`.
+The Linux kernel is built from source (`make kernel`) with a custom kernel config. You can specify the used kernel version in `hack/kernel/config.sh` and modify the kernel config using `make menuconfig`. The kernel builds no Rust, and its make gets no rustc, so the config does not change with the build container's Rust toolchain.
 
 The virtual machine has a virtio-net NIC attached which will be connected to a Linux bridge on the host system. You can create and configure this bridge using `make network`. The NIC will appear as `eth0` within the VM.
 

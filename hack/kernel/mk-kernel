@@ -32,7 +32,7 @@ wget -qO- --show-progress "https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJ
     tar xJ
 cp "$thisDir/config/$KERNEL_CONFIG" linux-${KERNEL_VERSION}/.config
 pushd linux-${KERNEL_VERSION}
-make -j`nproc`
+kernel_make -j`nproc`
 
 mkdir -p ${TARGET_DIR}/kernel
 cp -v arch/x86/boot/bzImage ${TARGET_DIR}/kernel/vmlinuz-$KERNEL_VERSION
