@@ -75,6 +75,7 @@ use feos_proto::pod_service::{
 };
 use feos_proto::volume_service::{Volume, VolumeCheckpoint, VolumeState};
 use feos_utils::vsock::{self, API_PORT};
+use feos_utils::writer::Done;
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt;
 use log::{info, warn};
@@ -1905,9 +1906,11 @@ impl Pods {
         let size = u64::from(bake::disk_gib(&info)) << 30;
         let (device, made) = self.inner.disks.open(pod_id, head_key, image, size).await?;
         // A new disk: what it was made on is the pod's, for its bake
-        // point and for the control plane.
+        // point and for the control plane. The boot does not wait for its
+        // write: it reads the record in memory, and the pod's next write,
+        // as of its state, comes after it.
         if let Some(disk) = made {
-            self.update(pod_id, |info| info.disk = Some(disk)).await;
+            self.update_behind(pod_id, |info| info.disk = Some(disk));
         }
         Ok(device)
     }
@@ -2715,17 +2718,35 @@ impl Pods {
     /// is asked to be kept under the pods' lock, in its order, and waited
     /// for without it (`Store`).
     async fn update(&self, pod_id: &str, change: impl FnOnce(&mut PodInfo)) {
-        let saved = {
-            let mut pods = self.pods();
-            let Some(pod) = pods.get_mut(pod_id) else {
-                return;
-            };
-            change(&mut pod.info);
-            self.inner.store.save(&pod.info)
+        let Some(saved) = self.change(pod_id, change) else {
+            return;
         };
         if let Err(e) = saved.await {
             warn!("Pods: Failed to keep {pod_id}: {e}");
         }
+    }
+
+    /// Changes the pod's record as `update` does, without waiting for it
+    /// to be kept: a failure is logged.
+    fn update_behind(&self, pod_id: &str, change: impl FnOnce(&mut PodInfo)) {
+        let Some(saved) = self.change(pod_id, change) else {
+            return;
+        };
+        let pod_id = pod_id.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = saved.await {
+                warn!("Pods: Failed to keep {pod_id}: {e}");
+            }
+        });
+    }
+
+    /// Changes the pod's record and asks for it to be kept, under the pods'
+    /// lock, in its order (`Store`); None without the pod.
+    fn change(&self, pod_id: &str, change: impl FnOnce(&mut PodInfo)) -> Option<Done<()>> {
+        let mut pods = self.pods();
+        let pod = pods.get_mut(pod_id)?;
+        change(&mut pod.info);
+        Some(self.inner.store.save(&pod.info))
     }
 
     /// Changes the pod's state, and announces it once it is kept.
