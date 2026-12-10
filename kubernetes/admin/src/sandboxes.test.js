@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it } from 'vitest';
-import { egressWords, emptyForm, formToParams, paramsToForm, phaseCounts } from './sandboxes.js';
+import { egressWords, emptyForm, formToParams, phaseCounts } from './sandboxes.js';
 import { parsePath, nsPath } from './routes.js';
 import { toYAML, quantity, yamlLines } from './format.js';
 
@@ -10,15 +10,19 @@ describe('the parameters form', () => {
   it('leaves out what is empty', () => {
     expect(formToParams(emptyForm())).toEqual({ params: {}, errs: [] });
   });
-  it('round-trips a full template', () => {
-    const p = {
+  it('makes a full spec', () => {
+    const f = {
+      image: 'python:3.13-slim', pullSecrets: 'ghcr', cpu: '2', memory: '4Gi', disk: '20Gi', workdir: '/work',
+      env: 'A=b=c', command: 'sleep\ninfinity', egress: 'some', domains: 'pypi.org\n*.pythonhosted.org',
+      blocks: '10.0.0.0/8 except 10.1.0.0/16', credentials: ['echo'], pauseAfter: '5m', hibernateAfter: '30m', expireAfter: '168h',
+    };
+    expect(formToParams(f)).toEqual({ params: {
       image: 'python:3.13-slim', imagePullSecrets: [{ name: 'ghcr' }],
       resources: { cpu: 2, memory: '4Gi', disk: '20Gi' }, workdir: '/work',
       env: [{ name: 'A', value: 'b=c' }], command: ['sleep', 'infinity'],
       egress: { domains: ['pypi.org', '*.pythonhosted.org'], blocks: [{ cidr: '10.0.0.0/8', except: ['10.1.0.0/16'] }] },
       credentials: ['echo'], idle: { pauseAfter: '5m', hibernateAfter: '30m', expireAfter: '168h' },
-    };
-    expect(formToParams(paramsToForm(p))).toEqual({ params: p, errs: [] });
+    }, errs: [] });
   });
   it('names what is wrong', () => {
     const f = { ...emptyForm(), cpu: '40', memory: 'lots', env: 'NOEQUALS', egress: 'some', pauseAfter: '5 minutes' };

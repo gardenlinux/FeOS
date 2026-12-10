@@ -46,37 +46,29 @@ import (
 const testTD = "sandboxes.feos.internal"
 
 func TestIdentityResolves(t *testing.T) {
-	tmpl := &sandboxv1.SandboxParameters{Image: "python:3.13", Identity: "agent"}
 	for _, c := range []struct {
-		own, tmpl *sandboxv1.SandboxParameters
-		want      string
+		own  *sandboxv1.SandboxSpec
+		want string
 	}{
-		{&sandboxv1.SandboxParameters{}, tmpl, "agent"},
-		{&sandboxv1.SandboxParameters{Identity: "reviewer"}, tmpl, "reviewer"},
-		{&sandboxv1.SandboxParameters{}, &sandboxv1.SandboxParameters{Image: "python:3.13"}, "box-7f3a"},
+		{&sandboxv1.SandboxSpec{Image: "python:3.13", Identity: "reviewer"}, "reviewer"},
+		{&sandboxv1.SandboxSpec{Image: "python:3.13"}, "box-7f3a"},
 	} {
-		p := merge(c.own, c.tmpl)
-		withIdentity(p, "box-7f3a")
-		if p.Identity != c.want {
-			t.Errorf("identity %q, want %q", p.Identity, c.want)
+		withIdentity(c.own, "box-7f3a")
+		if c.own.Identity != c.want {
+			t.Errorf("identity %q, want %q", c.own.Identity, c.want)
 		}
-	}
-	if tmpl.Identity != "agent" {
-		t.Fatal("resolving changed the template")
 	}
 }
 
 // A made sandbox keeps the identity it was resolved with, whatever its
-// template says since; one resolved before sandboxes had one shows its
+// spec says since; one resolved before sandboxes had one shows its
 // name's.
 func TestIdentityStaysAsMade(t *testing.T) {
 	r := testReconciler(t, testIssuer(t))
 	made := placedSandbox("box-1", "node-a", sandboxv1.PhaseRunning, "agent")
-	made.Spec.Template = "agents"
+	made.Spec.Identity = "planner"
 	old := placedSandbox("box-2", "node-a", sandboxv1.PhaseRunning, "")
-	tmpl := &sandboxv1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "agents"},
-		Spec: sandboxv1.SandboxParameters{Identity: "planner"}}
-	r.C = testClient(t, made, old, tmpl)
+	r.C = testClient(t, made, old)
 	for _, c := range []struct {
 		s    *sandboxv1.Sandbox
 		want string
@@ -284,7 +276,7 @@ func TestKeyTypeResolvedAndKept(t *testing.T) {
 	r := testReconciler(t, testIssuer(t))
 	r.IdentityKeyType = sandboxv1.IdentityKeyP256
 	s := &sandboxv1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "box-1", UID: "uid-box-1"},
-		Spec: sandboxv1.SandboxSpec{SandboxParameters: sandboxv1.SandboxParameters{Image: image, Identity: "agent"}}}
+		Spec: sandboxv1.SandboxSpec{Image: image, Identity: "agent"}}
 	old := placedSandbox("box-0", "node-a", sandboxv1.PhaseHibernated, "agent")
 	r.C = testClient(t, s, old)
 	ctx := context.Background()
@@ -395,7 +387,7 @@ func testReconciler(t *testing.T, iss *pki.Issuer) *Reconciler {
 }
 
 func placedSandbox(name, node string, phase sandboxv1.SandboxPhase, identity string) *sandboxv1.Sandbox {
-	p := &sandboxv1.SandboxParameters{Image: "python:3.13", Identity: identity}
+	p := &sandboxv1.SandboxSpec{Image: "python:3.13", Identity: identity}
 	defaults(p)
 	return &sandboxv1.Sandbox{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: name, UID: types.UID("uid-" + name)},

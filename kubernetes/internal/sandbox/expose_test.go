@@ -18,47 +18,30 @@ import (
 	sandboxv1 "github.com/gardenlinux/feos/kubernetes/api/v1alpha1"
 )
 
-func TestMergeExposeByCall(t *testing.T) {
-	tmpl := &sandboxv1.SandboxParameters{ExposeByCall: sandboxv1.ExposeByCallDenied}
-	if got := merge(&sandboxv1.SandboxParameters{}, tmpl); got.ExposeByCall != sandboxv1.ExposeByCallDenied {
-		t.Fatalf("the template's Denied is lost: %q", got.ExposeByCall)
-	}
-	own := &sandboxv1.SandboxParameters{ExposeByCall: sandboxv1.ExposeByCallAllowed}
-	if got := merge(own, tmpl); got.ExposeByCall != sandboxv1.ExposeByCallAllowed {
-		t.Fatalf("the sandbox's Allowed does not win: %q", got.ExposeByCall)
-	}
-	if got := merge(&sandboxv1.SandboxParameters{}, &sandboxv1.SandboxParameters{}); got.ExposeByCall != "" {
-		t.Fatalf("neither states it: %q", got.ExposeByCall)
-	}
-}
-
 func TestCallsMayExpose(t *testing.T) {
 	denied, allowed := sandboxv1.ExposeByCallDenied, sandboxv1.ExposeByCallAllowed
 	sbx := func(spec sandboxv1.ExposeByCall, resolved *sandboxv1.ExposeByCall) *sandboxv1.Sandbox {
 		s := &sandboxv1.Sandbox{}
 		s.Spec.ExposeByCall = spec
 		if resolved != nil {
-			s.Status.Resolved = &sandboxv1.SandboxParameters{ExposeByCall: *resolved}
+			s.Status.Resolved = &sandboxv1.SandboxSpec{ExposeByCall: *resolved}
 		}
 		return s
 	}
-	tmplDenied := &sandboxv1.SandboxParameters{ExposeByCall: denied}
 	empty := sandboxv1.ExposeByCall("")
 	for _, c := range []struct {
 		name string
 		s    *sandboxv1.Sandbox
-		t    *sandboxv1.SandboxParameters
 		want bool
 	}{
-		{"nothing stated", sbx("", &empty), nil, true},
-		{"resolved from the template", sbx("", &denied), nil, false},
-		{"the sandbox's own, changed in place", sbx(denied, &allowed), nil, false},
-		{"the sandbox's own Allowed over the resolved", sbx(allowed, &denied), nil, true},
-		{"not made yet, the template's", sbx("", nil), tmplDenied, false},
-		{"not made yet, the sandbox's over the template's", sbx(allowed, nil), tmplDenied, true},
-		{"made: the template is not read again", sbx("", &empty), tmplDenied, true},
+		{"nothing stated", sbx("", &empty), true},
+		{"denied when made", sbx("", &denied), false},
+		{"the sandbox's own, changed in place", sbx(denied, &allowed), false},
+		{"the sandbox's own Allowed over the resolved", sbx(allowed, &denied), true},
+		{"not made yet, its own", sbx(denied, nil), false},
+		{"not made yet, nothing stated", sbx("", nil), true},
 	} {
-		if got := callsMayExpose(c.s, c.t); got != c.want {
+		if got := callsMayExpose(c.s); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -67,7 +50,7 @@ func TestCallsMayExpose(t *testing.T) {
 func TestEndpointsWithoutCallPortsWhenDenied(t *testing.T) {
 	r := &Reconciler{PortDomain: "ports.example", DoorURL: "http://door"}
 	s := &sandboxv1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns"}}
-	p := &sandboxv1.SandboxParameters{Ports: []sandboxv1.PortSpec{{Port: 3000}}}
+	p := &sandboxv1.SandboxSpec{Ports: []sandboxv1.PortSpec{{Port: 3000}}}
 
 	st := &sandboxv1.SandboxStatus{ExposedPorts: []int32{3000, 8080}}
 	r.setEndpoints(s, st, p)
@@ -105,7 +88,7 @@ func madeSandbox(spec sandboxv1.ExposeByCall) *sandboxv1.Sandbox {
 	s.Spec.ExposeByCall = spec
 	s.Spec.Ports = []sandboxv1.PortSpec{{Port: 3000}}
 	s.Status.Phase = sandboxv1.PhaseRunning
-	s.Status.Resolved = &sandboxv1.SandboxParameters{Ports: []sandboxv1.PortSpec{{Port: 3000}}}
+	s.Status.Resolved = &sandboxv1.SandboxSpec{Ports: []sandboxv1.PortSpec{{Port: 3000}}}
 	s.Status.ExposedPorts = []int32{8080}
 	return s
 }
@@ -159,20 +142,5 @@ func TestExposeRefusedWhenDenied(t *testing.T) {
 	}
 	if err := r.ExposeByCall(ctx, key); err != nil {
 		t.Fatalf("ExposeByCall: %v", err)
-	}
-}
-
-func TestExposeByCallReadsTheTemplateBeforeTheSandboxIsMade(t *testing.T) {
-	ctx := context.Background()
-	s := &sandboxv1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns"}}
-	s.Spec.Template = "agents"
-	tmpl := &sandboxv1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Name: "agents", Namespace: "ns"},
-		Spec: sandboxv1.SandboxParameters{ExposeByCall: sandboxv1.ExposeByCallDenied}}
-	r := newExposeReconciler(t, s)
-	if err := r.C.Create(ctx, tmpl); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.ExposeByCall(ctx, types.NamespacedName{Namespace: "ns", Name: "a"}); !errors.Is(err, ErrExposeDenied) {
-		t.Fatalf("%v, want ErrExposeDenied", err)
 	}
 }

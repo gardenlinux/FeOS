@@ -160,7 +160,7 @@ func startEntrance(t *testing.T, roots *x509.CertPool) *entrance {
 
 	s := &sandboxv1.Sandbox{ObjectMeta: metav1.ObjectMeta{Namespace: "agents", Name: "box"}}
 	s.Status.Phase = sandboxv1.PhaseExpired
-	s.Status.Resolved = &sandboxv1.SandboxParameters{Ports: []sandboxv1.PortSpec{{Port: 8080, Clients: []string{frontend}}}}
+	s.Status.Resolved = &sandboxv1.SandboxSpec{Ports: []sandboxv1.PortSpec{{Port: 8080, Clients: []string{frontend}}}}
 	s.Status.Endpoints = &sandboxv1.Endpoints{Ports: []sandboxv1.PortEndpoint{
 		{Port: 8080, Host: host, URL: "https://" + host + "/", From: "spec", Scope: sandboxv1.ScopeCluster}}}
 	scheme := runtime.NewScheme()

@@ -98,18 +98,20 @@ service mesh is ADR 0071.
 - **Not here**: a second FeChat. The chat client for this control plane
   becomes a backend of `fechat/`, not a copy of it (BACKLOG).
 
-### The API: three kinds in a namespace
+### The API: two kinds in a namespace
 
-- **`Sandbox`**, one microVM and its state; **`SandboxTemplate`**, what
-  the sandboxes of one purpose share; **`HTTPCredential`**, an API
+- **`Sandbox`**, one microVM and its state; **`HTTPCredential`**, an API
   paired with the Secret that admits to it. The group is
   `sandbox.feos.neonephos.org`, version `v1alpha1`, and the control
   plane's labels and annotations take the same prefix. Two
   cluster-scoped kinds are the control plane's own: a node's record and
   an image's bake.
-- **A sandbox is made from a template** as the template is at the
-  sandbox's creation; a field the sandbox states wins. A later change
-  of the template changes no sandbox.
+- **A sandbox states its whole spec.** Templates are the client's
+  business: a client that makes sandboxes of one purpose keeps what
+  they share itself and writes it into each sandbox. The control plane
+  adds the installation's defaults, the size and the idle times, to
+  what a sandbox leaves out, and keeps the result in the status as the
+  sandbox is made.
 - **The spec** says the image and its pull secrets, the microVM's
   vCPUs, memory and disk, the workdir, environment and command, egress,
   HTTP credentials, idle times and ports. Image, size, workdir,
@@ -230,9 +232,8 @@ service mesh is ADR 0071.
   `Allowed` by default or `Denied`. Where it is denied, the door offers
   no tool to expose, refuses the route, and serves no port a call
   exposed before; the ports of the spec are served either way. A
-  template that names its ports and denies exposing by call makes
-  sandboxes whose reach from outside is what the template says,
-  whatever token calls them.
+  sandbox whose spec names its ports and denies exposing by call is
+  reached from outside as its spec says, whatever token calls it.
 - A port whose spec names its clients is served to them alone, inside
   the cluster (ADR 0071).
 
@@ -287,8 +288,8 @@ service mesh is ADR 0071.
   its `host`, or by its name where it has none; two credentials of one
   sandbox with one host keep it from starting, and its status says
   why.
-- **Using a credential is a right**: a sandbox or a template that names
-  one is admitted only if its writer may `use` that `HTTPCredential`.
+- **Using a credential is a right**: a sandbox that names one is
+  admitted only if its writer may `use` that `HTTPCredential`.
   Who writes credentials decides where a Secret's value is sent; the
   shipped roles give writing credentials and reading Secrets apart.
 - **The control plane reads Secrets by the namespace's leave**, a
@@ -374,8 +375,15 @@ service mesh is ADR 0071.
   signing requests**: a client of the cluster's API on the node.
 - **The Kubernetes project's agent-sandbox API as it is**, with a pod
   template: tools written against it would work. Most of a pod template
-  means nothing for a microVM; the kinds keep its names and its split
-  into sandbox and template, so that an adapter stays thin.
+  means nothing for a microVM; the sandbox keeps its name, so that an
+  adapter stays thin.
+- **A template kind**, whose fields fill those a sandbox leaves out:
+  what the sandboxes of one purpose share, written once in the cluster.
+  A second kind with rules of its own for the merge and for changes, a
+  sandbox that reads differently from what it is, and credentials a
+  template names, which admission cannot check against the sandbox's
+  maker. A client keeps its templates as it keeps the rest of its
+  configuration.
 - **A desired phase in the spec**: declarative to read, and it fights
   the idle policy, pinning memory or lying.
 - **A token per sandbox**, kept in a Secret: one header for any client.
@@ -394,8 +402,8 @@ service mesh is ADR 0071.
   what the cluster has. **Records as objects**: traffic in a store for
   transitions.
 - **RBAC alone to keep calls from exposing ports**: nothing new. The
-  right follows the caller, and a template's author does not choose its
-  sandboxes' callers. **`Denied` as the default**: the safer start;
+  right follows the caller, and a sandbox's maker does not choose its
+  callers. **`Denied` as the default**: the safer start;
   every installation would lose showing what an agent built.
 - **A repository of its own**, as ADR 0069 left it: the two release
   apart. The pin to one commit is kept by hand, and a change of the
@@ -457,3 +465,6 @@ service mesh is ADR 0071.
   mesh, built there on 2026-12-03, is ADR 0071. Where the prototype
   built less than its own ADRs said, this ADR says what is built, and
   the rest is in BACKLOG with the prototype's open questions.
+- 2026-12-10: the kind `SandboxTemplate` is gone. Templates are the
+  client's business: a sandbox states its whole spec, and its status
+  keeps that spec with the installation's defaults.

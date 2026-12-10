@@ -10,8 +10,8 @@ import { isSystem, useNamespaces } from '../namespaces.jsx';
 import { NAME, PHASES, phaseCounts } from '../sandboxes.js';
 import { AGENT_ROLES, createTenant } from '../access.js';
 
-// Namespaces are the tenants: each one's sandboxes, templates, HTTP
-// credentials and access. Who may create namespaces makes a tenant here: the
+// Namespaces are the tenants: each one's sandboxes, HTTP credentials and
+// access. Who may create namespaces makes a tenant here: the
 // namespace, its agent's service account with the sandbox roles, and the
 // control plane's right to its Secrets.
 export function Namespaces({ navigate }) {
@@ -40,7 +40,7 @@ export function Namespaces({ navigate }) {
 
   return (
     <div className="page">
-      <PageHead title="Namespaces" sub="the tenants: each holds its sandboxes, templates, HTTP credentials and who may use them" />
+      <PageHead title="Namespaces" sub="the tenants: each holds its sandboxes, HTTP credentials and who may use them" />
       <ErrBox err={nss.err} />
       {canCreate && <NewTenant navigate={navigate} onDone={nss.reload} />}
       {nss.canList === false && (

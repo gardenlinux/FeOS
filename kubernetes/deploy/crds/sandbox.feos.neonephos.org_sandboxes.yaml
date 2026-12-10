@@ -64,7 +64,8 @@ spec:
           spec:
             description: |-
               SandboxSpec is what a sandbox is made of and how long it may idle. A
-              field it states wins over its template's (ADR 0070).
+              client that makes sandboxes of one purpose keeps their spec itself and
+              writes it whole into each (ADR 0070).
             properties:
               command:
                 description: |-
@@ -234,12 +235,6 @@ spec:
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
                 type: object
-              template:
-                description: |-
-                  Template names a SandboxTemplate of the sandbox's namespace, whose
-                  fields fill those the sandbox leaves out, as the template is when
-                  the sandbox is made.
-                type: string
               workdir:
                 description: Workdir is where commands run and relative paths start.
                 type: string
@@ -442,8 +437,8 @@ spec:
                 type: string
               resolved:
                 description: |-
-                  Resolved is the sandbox's spec merged with its template's, fixed
-                  when the sandbox is made.
+                  Resolved is the sandbox's spec with the installation's defaults,
+                  fixed when the sandbox is made.
                 properties:
                   command:
                     description: |-

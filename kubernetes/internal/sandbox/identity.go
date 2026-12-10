@@ -59,17 +59,17 @@ func keyTypeOf(s *sandboxv1.Sandbox) podv1.IdentityKeyType {
 	return podv1.IdentityKeyType_IDENTITY_KEY_TYPE_ED25519
 }
 
-// withIdentity gives resolved parameters the sandbox's name for an
-// identity when neither the sandbox nor its template states one.
-func withIdentity(p *sandboxv1.SandboxParameters, name string) {
+// withIdentity gives a resolved spec the sandbox's name for an identity
+// when the sandbox states none.
+func withIdentity(p *sandboxv1.SandboxSpec, name string) {
 	if p.Identity == "" {
 		p.Identity = name
 	}
 }
 
 // identityOf is the identity the sandbox was made with: the one resolved
-// from it and its template, or its name, for a sandbox resolved before
-// sandboxes had one.
+// from its spec, or its name, for a sandbox resolved before sandboxes had
+// one.
 func identityOf(s *sandboxv1.Sandbox) string {
 	if s.Status.Resolved != nil && s.Status.Resolved.Identity != "" {
 		return s.Status.Resolved.Identity

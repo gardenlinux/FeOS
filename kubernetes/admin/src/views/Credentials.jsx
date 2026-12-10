@@ -4,11 +4,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { core, kube, res } from '../api.js';
 import { Icon } from '../Icon.jsx';
-import { Ago, ArmButton, Conditions, Dot, Empty, ErrBox, KV, Link, PageHead, useCan, useNow, usePoll } from '../components.jsx';
+import { Ago, ArmButton, Conditions, Dot, Empty, ErrBox, KV, Link, PageHead, PickNamespace, useCan, useNow, usePoll } from '../components.jsx';
 import { ALL, nsPath, sandboxPath } from '../routes.js';
 import { NAME, params } from '../sandboxes.js';
 import { b64, credentialToForm, emptyCredentialForm, formToCredential, refsOf, whereCalled } from '../secrets.js';
-import { PickNamespace } from './Templates.jsx';
 import { Yaml } from './SandboxPage.jsx';
 
 // The HTTP credentials of a namespace (ADR 0070): an API and the Secret

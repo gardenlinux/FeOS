@@ -15,7 +15,7 @@ spec:
       - apiGroups: [sandbox.feos.neonephos.org]
         apiVersions: ["*"]
         operations: [CREATE, UPDATE]
-        resources: [sandboxes, sandboxtemplates]
+        resources: [sandboxes]
   variables:
     - name: params
       expression: "has(object.spec) ? object.spec : {}"
@@ -57,21 +57,13 @@ spec:
     # Sandboxes are not changed into others (ADR 0070): what they are made
     # of is fixed when they are made.
     - expression: >-
-        oldObject == null || object.kind != 'Sandbox' ||
-        ((has(object.spec.template) ? object.spec.template : '') == (has(oldObject.spec.template) ? oldObject.spec.template : '') &&
-         (has(object.spec.image) ? object.spec.image : '') == (has(oldObject.spec.image) ? oldObject.spec.image : ''))
-      message: a sandbox's template and image are fixed when it is made
-    # Its maker stays its maker.
-    - expression: >-
-        oldObject == null || object.kind != 'Sandbox' ||
-        ['sandbox.feos.neonephos.org/made-by', 'sandbox.feos.neonephos.org/made-by-groups'].all(k,
-          (has(object.metadata.annotations) && k in object.metadata.annotations ? object.metadata.annotations[k] : '') ==
-          (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations ? oldObject.metadata.annotations[k] : ''))
-      message: a sandbox's maker, in its annotations, is not changed
+        oldObject == null ||
+        (has(object.spec.image) ? object.spec.image : '') == (has(oldObject.spec.image) ? oldObject.spec.image : '')
+      message: a sandbox's image is fixed when it is made
     # So are its size, workdir, environment, command, egress and identity:
     # a sandbox with others is another sandbox (ADR 0070, ADR 0071).
     - expression: >-
-        oldObject == null || object.kind != 'Sandbox' ||
+        oldObject == null ||
         ((has(object.spec.resources) ? object.spec.resources : {}) == (has(oldObject.spec.resources) ? oldObject.spec.resources : {}) &&
          (has(object.spec.workdir) ? object.spec.workdir : '') == (has(oldObject.spec.workdir) ? oldObject.spec.workdir : '') &&
          (has(object.spec.env) ? object.spec.env : []) == (has(oldObject.spec.env) ? oldObject.spec.env : []) &&
@@ -87,39 +79,3 @@ metadata:
 spec:
   policyName: sandboxes.sandbox.feos.neonephos.org
   validationActions: [Deny]
----
-# Who made a sandbox, written on it when it is made, so that the control
-# plane can check the HTTP credentials its template names against its maker's
-# rights, which no admission rule can read (ADR 0070).
-apiVersion: admissionregistration.k8s.io/v1
-kind: MutatingAdmissionPolicy
-metadata:
-  name: sandboxes.sandbox.feos.neonephos.org
-spec:
-  failurePolicy: Fail
-  reinvocationPolicy: Never
-  matchConstraints:
-    resourceRules:
-      - apiGroups: [sandbox.feos.neonephos.org]
-        apiVersions: ["*"]
-        operations: [CREATE]
-        resources: [sandboxes]
-  mutations:
-    - patchType: ApplyConfiguration
-      applyConfiguration:
-        expression: >-
-          Object{
-            metadata: Object.metadata{
-              annotations: {
-                "sandbox.feos.neonephos.org/made-by": request.userInfo.username,
-                "sandbox.feos.neonephos.org/made-by-groups": has(request.userInfo.groups) ? request.userInfo.groups.join(",") : ""
-              }
-            }
-          }
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: MutatingAdmissionPolicyBinding
-metadata:
-  name: sandboxes.sandbox.feos.neonephos.org
-spec:
-  policyName: sandboxes.sandbox.feos.neonephos.org

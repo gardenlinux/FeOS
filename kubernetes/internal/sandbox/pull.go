@@ -25,7 +25,7 @@ import (
 // registryAuth is the credential the sandbox's imagePullSecrets hold for
 // the image's registry, or anonymous (ADR 0070). The Secrets are read like
 // the HTTP credentials' (ADR 0070).
-func (r *Reconciler) registryAuth(ctx context.Context, ns string, p *sandboxv1.SandboxParameters) (authn.Authenticator, error) {
+func (r *Reconciler) registryAuth(ctx context.Context, ns string, p *sandboxv1.SandboxSpec) (authn.Authenticator, error) {
 	if len(p.ImagePullSecrets) == 0 {
 		return authn.Anonymous, nil
 	}

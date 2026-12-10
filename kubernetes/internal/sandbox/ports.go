@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,13 +30,13 @@ func portLabel(port int32, name, namespace string) (string, bool) {
 	return l, len(l) <= 63
 }
 
-// portEndpoints are the served ports of a sandbox with the parameters p:
+// portEndpoints are the served ports of a sandbox with the resolved spec p:
 // the spec's and those a call exposed. A port of the spec that names its
 // clients is served at the entrance alone (ADR 0071), and the spec wins
 // over a call that exposed the same port. long are the ports whose name
 // is too long for a DNS label; unserved those that name their clients
 // where there is no entrance.
-func (r *Reconciler) portEndpoints(s *sandboxv1.Sandbox, p *sandboxv1.SandboxParameters, exposed []int32) (out []sandboxv1.PortEndpoint, long, unserved []string) {
+func (r *Reconciler) portEndpoints(s *sandboxv1.Sandbox, p *sandboxv1.SandboxSpec, exposed []int32) (out []sandboxv1.PortEndpoint, long, unserved []string) {
 	if p == nil {
 		return nil, nil, nil
 	}
@@ -82,7 +81,7 @@ func (r *Reconciler) portEndpoints(s *sandboxv1.Sandbox, p *sandboxv1.SandboxPar
 // setEndpoints writes the sandbox's endpoints for p into st. Where p
 // denies exposing by call, the ports a call exposed leave the status and
 // are no longer served (ADR 0070).
-func (r *Reconciler) setEndpoints(s *sandboxv1.Sandbox, st *sandboxv1.SandboxStatus, p *sandboxv1.SandboxParameters) {
+func (r *Reconciler) setEndpoints(s *sandboxv1.Sandbox, st *sandboxv1.SandboxStatus, p *sandboxv1.SandboxSpec) {
 	if p != nil && p.ExposeByCall == sandboxv1.ExposeByCallDenied {
 		st.ExposedPorts = nil
 	}
@@ -151,13 +150,11 @@ var ErrExposeDenied = errors.New("the sandbox's spec denies exposing ports by ca
 
 // callsMayExpose reports whether calls may expose the sandbox's ports
 // (ADR 0070): its own exposeByCall, which changes in place, else what it
-// was resolved to, else, before it is made, its template's t.
-func callsMayExpose(s *sandboxv1.Sandbox, t *sandboxv1.SandboxParameters) bool {
+// was resolved to.
+func callsMayExpose(s *sandboxv1.Sandbox) bool {
 	v := s.Spec.ExposeByCall
 	if v == "" && s.Status.Resolved != nil {
 		v = s.Status.Resolved.ExposeByCall
-	} else if v == "" && t != nil {
-		v = t.ExposeByCall
 	}
 	return v != sandboxv1.ExposeByCallDenied
 }
@@ -169,16 +166,7 @@ func (r *Reconciler) ExposeByCall(ctx context.Context, key types.NamespacedName)
 	if err := r.C.Get(ctx, key, &s); err != nil {
 		return err
 	}
-	var t *sandboxv1.SandboxParameters
-	if s.Spec.ExposeByCall == "" && s.Status.Resolved == nil && s.Spec.Template != "" {
-		var o sandboxv1.SandboxTemplate
-		if err := r.C.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: s.Spec.Template}, &o); err == nil {
-			t = &o.Spec
-		} else if !apierrors.IsNotFound(err) {
-			return err
-		}
-	}
-	if !callsMayExpose(&s, t) {
+	if !callsMayExpose(&s) {
 		return ErrExposeDenied
 	}
 	return nil
@@ -201,7 +189,7 @@ func (r *Reconciler) Expose(ctx context.Context, key types.NamespacedName, port 
 		if err := r.API.Get(ctx, key, &s); err != nil {
 			return err
 		}
-		if !callsMayExpose(&s, nil) {
+		if !callsMayExpose(&s) {
 			return ErrExposeDenied
 		}
 		if s.Status.Resolved == nil {

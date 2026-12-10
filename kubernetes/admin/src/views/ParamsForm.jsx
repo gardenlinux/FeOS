@@ -3,40 +3,38 @@
 
 import React from 'react';
 
-// ParamsForm edits SandboxParameters, a sandbox's or a template's
-// (sandboxes.js, emptyForm). credentials are the namespace's HTTP credentials
-// to offer; inherited are the template's values, shown as placeholders.
-export function ParamsForm({ form, set, credentials = [], inherited = {}, imageRequired = false }) {
+// ParamsForm edits a sandbox's spec (sandboxes.js, emptyForm). credentials
+// are the namespace's HTTP credentials to offer.
+export function ParamsForm({ form, set, credentials = [] }) {
   const field = (k) => ({ value: form[k], onChange: (e) => set({ ...form, [k]: e.target.value }) });
-  const ph = (k, d = '') => inherited[k] || d;
   return (
     <div className="form-grid">
       <Section title="Image">
         <label className="field span2">
-          <span>Image {imageRequired && <em>required</em>}</span>
-          <input className="mono" {...field('image')} placeholder={ph('image', 'python:3.13-slim')} />
+          <span>Image <em>required</em></span>
+          <input className="mono" {...field('image')} placeholder="python:3.13-slim" />
           <small>By tag or digest; a tag is resolved to its digest when the sandbox is made.</small>
         </label>
         <label className="field span2">
           <span>Pull secrets</span>
-          <input className="mono" {...field('pullSecrets')} placeholder={ph('pullSecrets', 'ghcr-pull, …')} />
+          <input className="mono" {...field('pullSecrets')} placeholder="ghcr-pull, …" />
           <small>Secrets of the namespace that admit to the image's registry.</small>
         </label>
       </Section>
       <Section title="Size">
-        <label className="field"><span>vCPUs</span><input className="mono" inputMode="numeric" {...field('cpu')} placeholder={ph('cpu', 'default')} /></label>
-        <label className="field"><span>Memory</span><input className="mono" {...field('memory')} placeholder={ph('memory', 'e.g. 2Gi')} /></label>
-        <label className="field"><span>Disk</span><input className="mono" {...field('disk')} placeholder={ph('disk', 'e.g. 10Gi')} /></label>
-        <label className="field"><span>Workdir</span><input className="mono" {...field('workdir')} placeholder={ph('workdir', '/')} /></label>
+        <label className="field"><span>vCPUs</span><input className="mono" inputMode="numeric" {...field('cpu')} placeholder="default" /></label>
+        <label className="field"><span>Memory</span><input className="mono" {...field('memory')} placeholder="e.g. 2Gi" /></label>
+        <label className="field"><span>Disk</span><input className="mono" {...field('disk')} placeholder="e.g. 10Gi" /></label>
+        <label className="field"><span>Workdir</span><input className="mono" {...field('workdir')} placeholder="/" /></label>
       </Section>
       <Section title="Process">
         <label className="field span2">
           <span>Environment</span>
-          <textarea className="mono" rows={3} {...field('env')} placeholder={ph('env', 'NAME=value, one per line')} />
+          <textarea className="mono" rows={3} {...field('env')} placeholder="NAME=value, one per line" />
         </label>
         <label className="field span2">
           <span>Command</span>
-          <textarea className="mono" rows={2} {...field('command')} placeholder={ph('command', 'one argument per line; empty: the container sleeps and is used by calls')} />
+          <textarea className="mono" rows={2} {...field('command')} placeholder="one argument per line; empty: the container sleeps and is used by calls" />
         </label>
       </Section>
       <Section title="Egress">
@@ -48,7 +46,6 @@ export function ParamsForm({ form, set, credentials = [], inherited = {}, imageR
               </label>
             ))}
           </div>
-          {inherited.egressWords && <small>The template's: {inherited.egressWords}. A choice here replaces it.</small>}
         </div>
         {form.egress === 'some' && <>
           <label className="field span2">
@@ -78,9 +75,9 @@ export function ParamsForm({ form, set, credentials = [], inherited = {}, imageR
         </div>
       </Section>
       <Section title="Idle">
-        <label className="field"><span>Pause after</span><input className="mono" {...field('pauseAfter')} placeholder={ph('pauseAfter', 'e.g. 5m')} /></label>
-        <label className="field"><span>Hibernate after</span><input className="mono" {...field('hibernateAfter')} placeholder={ph('hibernateAfter', 'e.g. 30m')} /></label>
-        <label className="field"><span>Expire after</span><input className="mono" {...field('expireAfter')} placeholder={ph('expireAfter', 'e.g. 168h')} /></label>
+        <label className="field"><span>Pause after</span><input className="mono" {...field('pauseAfter')} placeholder="e.g. 5m" /></label>
+        <label className="field"><span>Hibernate after</span><input className="mono" {...field('hibernateAfter')} placeholder="e.g. 30m" /></label>
+        <label className="field"><span>Expire after</span><input className="mono" {...field('expireAfter')} placeholder="e.g. 168h" /></label>
       </Section>
     </div>
   );

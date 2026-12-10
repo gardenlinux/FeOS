@@ -10,19 +10,9 @@ import (
 )
 
 // SandboxSpec is what a sandbox is made of and how long it may idle. A
-// field it states wins over its template's (ADR 0070).
+// client that makes sandboxes of one purpose keeps their spec itself and
+// writes it whole into each (ADR 0070).
 type SandboxSpec struct {
-	// Template names a SandboxTemplate of the sandbox's namespace, whose
-	// fields fill those the sandbox leaves out, as the template is when
-	// the sandbox is made.
-	// +optional
-	Template string `json:"template,omitempty"`
-
-	SandboxParameters `json:",inline"`
-}
-
-// SandboxParameters are the fields a sandbox and a template share.
-type SandboxParameters struct {
 	// Image is the container image, by tag or digest. A tag is resolved to
 	// its digest when the sandbox is made (ADR 0070).
 	// +optional
@@ -206,10 +196,10 @@ type SandboxStatus struct {
 	// Image is the image by digest.
 	// +optional
 	Image string `json:"image,omitempty"`
-	// Resolved is the sandbox's spec merged with its template's, fixed
-	// when the sandbox is made.
+	// Resolved is the sandbox's spec with the installation's defaults,
+	// fixed when the sandbox is made.
 	// +optional
-	Resolved *SandboxParameters `json:"resolved,omitempty"`
+	Resolved *SandboxSpec `json:"resolved,omitempty"`
 	// Checkpoint is the sandbox's last checkpoint in the object store.
 	// +optional
 	Checkpoint *Checkpoint `json:"checkpoint,omitempty"`
@@ -323,28 +313,6 @@ type SandboxList struct {
 	Items           []Sandbox `json:"items"`
 }
 
-// SandboxTemplate is what the sandboxes of one purpose share.
-//
-// +kubebuilder:object:root=true
-// +kubebuilder:resource:shortName=sbxt,categories=feos
-// +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.spec.image`
-// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
-type SandboxTemplate struct {
-	metav1.TypeMeta   `json:",inline"`
-	metav1.ObjectMeta `json:"metadata,omitempty"`
-
-	Spec SandboxParameters `json:"spec,omitempty"`
-}
-
-// SandboxTemplateList is a list of templates.
-//
-// +kubebuilder:object:root=true
-type SandboxTemplateList struct {
-	metav1.TypeMeta `json:",inline"`
-	metav1.ListMeta `json:"metadata,omitempty"`
-	Items           []SandboxTemplate `json:"items"`
-}
-
 func init() {
-	SchemeBuilder.Register(&Sandbox{}, &SandboxList{}, &SandboxTemplate{}, &SandboxTemplateList{})
+	SchemeBuilder.Register(&Sandbox{}, &SandboxList{})
 }

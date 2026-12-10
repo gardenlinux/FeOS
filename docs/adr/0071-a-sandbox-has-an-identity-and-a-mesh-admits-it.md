@@ -5,8 +5,8 @@
 Every sandbox of the Kubernetes control plane (ADR 0070) has one SPIFFE
 ID, `spiffe://<trust domain>/ns/<namespace>/sandbox/<identity>`, in a
 certificate of the installation's CA whose key its process on the node
-holds (ADR 0014). The identity is a name its spec or template states, so
-that sandboxes made at run time from one template are one caller. A
+holds (ADR 0014). The identity is a name its spec states, so that
+sandboxes made at run time for one purpose are one caller. A
 service mesh admits sandboxes once its owner has made the
 installation's root an anchor of the mesh, and the installation verifies
 the mesh's workloads by the mesh's roots, which it is given: two trust
@@ -60,9 +60,9 @@ X.509-SVIDs and nothing of a mesh's own.
 - **The control plane issues a sandbox's certificate** at every start,
   resume and restore, for a pod that the sandbox's status places on the
   asking node. It has this one URI and carries no right.
-- **`identity`** is a field of a sandbox's and a template's spec, a DNS
-  label, fixed when the sandbox is made; left out, it is the sandbox's
-  name. Sandboxes that state the same identity are the same caller.
+- **`identity`** is a field of a sandbox's spec, a DNS label, fixed
+  when the sandbox is made; left out, it is the sandbox's name.
+  Sandboxes that state the same identity are the same caller.
 - **The namespace is the boundary.** Whoever may make sandboxes in a
   namespace may give them any identity of it, as whoever makes pods may
   run them as any of its service accounts. No spec reaches another
@@ -261,3 +261,5 @@ spec:
   one whose ID the port did not name was refused. The tests take meshes
   of Istio's RSA 2048 keys and of P-256 (dcf75824), and the entrance
   serves HTTP/2 under the mesh's names on any Go release.
+- 2026-12-10: the identity is a name a sandbox's spec states, since
+  there are no templates (ADR 0070).

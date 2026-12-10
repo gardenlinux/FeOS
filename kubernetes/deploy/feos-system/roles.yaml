@@ -6,7 +6,7 @@ metadata:
   name: sandbox-editor
 rules:
   - apiGroups: [sandbox.feos.neonephos.org]
-    resources: [sandboxes, sandboxtemplates]
+    resources: [sandboxes]
     verbs: [get, list, watch, create, update, patch, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -86,7 +86,7 @@ metadata:
   name: sandbox-operator
 rules:
   - apiGroups: [sandbox.feos.neonephos.org]
-    resources: [sandboxes, sandboxtemplates, httpcredentials]
+    resources: [sandboxes, httpcredentials]
     verbs: [get, list, watch, create, update, patch, delete, deletecollection]
   - apiGroups: [sandbox.feos.neonephos.org]
     resources: [httpcredentials]

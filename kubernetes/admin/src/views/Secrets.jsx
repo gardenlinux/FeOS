@@ -4,11 +4,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { core, kube, res } from '../api.js';
 import { Icon } from '../Icon.jsx';
-import { Ago, ArmButton, CopyBtn, Empty, ErrBox, KV, Link, PageHead, useCan, useNow, usePoll } from '../components.jsx';
+import { Ago, ArmButton, CopyBtn, Empty, ErrBox, KV, Link, PageHead, PickNamespace, useCan, useNow, usePoll } from '../components.jsx';
 import { ALL, nsPath, sandboxPath } from '../routes.js';
 import { NAME } from '../sandboxes.js';
 import { DOCKER_KEY, PULL, emptySecretForm, formToData, secretToForm, typeWords, unb64, usesOf } from '../secrets.js';
-import { PickNamespace } from './Templates.jsx';
 
 // The Secrets of a namespace: the pull secrets of its images and the
 // Secrets of its HTTP credentials. A list has their keys, not their
@@ -24,23 +23,21 @@ export function Secrets({ route, navigate }) {
 
 // useUsers loads what may name a namespace's Secrets.
 function useUsers(ns) {
-  const [users, setUsers] = useState({ credentials: [], templates: [], sandboxes: [] });
+  const [users, setUsers] = useState({ credentials: [], sandboxes: [] });
   const load = useCallback(async () => {
     const opt = (p) => kube.list(p).catch(() => []);
-    const [credentials, templates, sandboxes] = await Promise.all([
-      opt(res('httpcredentials', ns)), opt(res('sandboxtemplates', ns)), opt(res('sandboxes', ns))]);
-    setUsers({ credentials, templates, sandboxes });
+    const [credentials, sandboxes] = await Promise.all([opt(res('httpcredentials', ns)), opt(res('sandboxes', ns))]);
+    setUsers({ credentials, sandboxes });
   }, [ns]);
   return [users, load];
 }
 
 function UsedBy({ ns, uses, navigate, empty = '—' }) {
-  const n = uses.credentials.length + uses.templates.length + uses.sandboxes.length;
+  const n = uses.credentials.length + uses.sandboxes.length;
   if (n === 0) return <span className="muted">{empty}</span>;
   return (
     <span onClick={(e) => e.stopPropagation()}>
       {uses.credentials.map((b) => <Link key={'b' + b} to={nsPath(ns, 'credentials', b)} navigate={navigate} className="chip chip-link"><Icon name="key" size={11} /> {b}</Link>)}
-      {uses.templates.map((t) => <Link key={'t' + t} to={nsPath(ns, 'templates', t)} navigate={navigate} className="chip chip-link"><Icon name="layers" size={11} /> {t}</Link>)}
       {uses.sandboxes.length > 0 && <span className="chip"><Icon name="box" size={11} /> {uses.sandboxes.length} sandbox{uses.sandboxes.length > 1 ? 'es' : ''}</span>}
     </span>
   );
@@ -145,7 +142,7 @@ function SecretPage({ ns, name, edit, navigate }) {
         actions={<>
           <Link to={nsPath(ns, 'secrets')} navigate={navigate} className="button ghost"><Icon name="arrowLeft" size={14} /> Secrets</Link>
           {s && canUpdate !== false && <Link to={nsPath(ns, 'secrets', name, 'edit')} navigate={navigate} className="button"><Icon name="settings" size={14} /> Edit</Link>}
-          {s && canDelete !== false && <ArmButton className="danger" armedText={uses && (uses.credentials.length || uses.templates.length || uses.sandboxes.length) ? 'In use. Delete it?' : 'Delete it?'} onClick={del}><Icon name="trash" size={14} /> Delete</ArmButton>}
+          {s && canDelete !== false && <ArmButton className="danger" armedText={uses && (uses.credentials.length || uses.sandboxes.length) ? 'In use. Delete it?' : 'Delete it?'} onClick={del}><Icon name="trash" size={14} /> Delete</ArmButton>}
         </>} />
       <ErrBox err={err} onClose={() => setErr('')} />
       {s && (

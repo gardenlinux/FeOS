@@ -13,7 +13,6 @@ import { SignIn } from './views/SignIn.jsx';
 import { Overview } from './views/Overview.jsx';
 import { Namespaces } from './views/Namespaces.jsx';
 import { Sandboxes } from './views/Sandboxes.jsx';
-import { Templates } from './views/Templates.jsx';
 import { Credentials } from './views/Credentials.jsx';
 import { Secrets } from './views/Secrets.jsx';
 import { Nodes } from './views/Nodes.jsx';
@@ -119,7 +118,6 @@ export default function App() {
         {route.view === 'overview' && <Overview navigate={navigate} session={session} />}
         {route.view === 'namespaces' && <Namespaces navigate={navigate} />}
         {route.view === 'sandboxes' && <Sandboxes key={route.ns} route={route} navigate={navigate} session={session} />}
-        {route.view === 'templates' && <Templates key={route.ns} route={route} navigate={navigate} />}
         {route.view === 'credentials' && <Credentials key={route.ns} route={route} navigate={navigate} />}
         {route.view === 'secrets' && <Secrets key={route.ns} route={route} navigate={navigate} />}
         {route.view === 'access' && <Access key={route.ns} route={route} navigate={navigate} session={session} />}
@@ -165,7 +163,6 @@ function Shell({ route, navigate, session, onSignOut, onSwitch, onAdd, children 
           Namespace <span className="nav-ns mono" title={ns === ALL ? 'all namespaces' : ns}>{ns === ALL ? 'all' : ns}</span>
         </div>
         {nav(nsPath(ns, 'sandboxes'), 'box', 'Sandboxes', kindOn('sandboxes'))}
-        {nav(nsPath(ns === ALL ? lastNs || ALL : ns, 'templates'), 'layers', 'Templates', kindOn('templates'))}
         {nav(nsPath(ns === ALL ? lastNs || ALL : ns, 'credentials'), 'key', 'HTTP credentials', kindOn('credentials'))}
         {nav(nsPath(ns === ALL ? lastNs || ALL : ns, 'secrets'), 'lock', 'Secrets', kindOn('secrets'))}
         {nav(nsPath(ns === ALL ? lastNs || ALL : ns, 'access'), 'users', 'Access', kindOn('access'))}
@@ -201,7 +198,7 @@ function NsSwitcher({ route, navigate, current, nss }) {
     document.addEventListener('mousedown', close);
     return () => document.removeEventListener('mousedown', close);
   }, [open]);
-  const kind = ['sandboxes', 'templates', 'credentials', 'secrets', 'access'].includes(route.view) ? route.view : 'sandboxes';
+  const kind = ['sandboxes', 'credentials', 'secrets', 'access'].includes(route.view) ? route.view : 'sandboxes';
   const go = (ns) => {
     setOpen(false);
     setQ('');

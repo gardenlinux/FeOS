@@ -38,7 +38,7 @@ func testDoor(t *testing.T, mayExpose bool) *httptest.Server {
 		s := &sandboxv1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"}}
 		s.Spec.ExposeByCall = v
 		s.Status.Phase = sandboxv1.PhaseRunning
-		s.Status.Resolved = &sandboxv1.SandboxParameters{ExposeByCall: v}
+		s.Status.Resolved = &sandboxv1.SandboxSpec{ExposeByCall: v}
 		b = b.WithObjects(s)
 	}
 	c := b.Build()

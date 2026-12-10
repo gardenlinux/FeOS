@@ -28,72 +28,30 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
 
-// merge fills the fields the sandbox leaves out with the template's.
-func merge(p, t *sandboxv1.SandboxParameters) *sandboxv1.SandboxParameters {
-	t = t.DeepCopy()
-	if p.Image != "" {
-		t.Image = p.Image
+// overIdle is the idle times own states over base's: each one own
+// states wins.
+func overIdle(own, base *sandboxv1.Idle) *sandboxv1.Idle {
+	if own == nil {
+		return base
 	}
-	if p.ImagePullSecrets != nil {
-		t.ImagePullSecrets = p.ImagePullSecrets
+	i := &sandboxv1.Idle{}
+	if base != nil {
+		*i = *base
 	}
-	if p.Resources != nil {
-		if t.Resources == nil {
-			t.Resources = &sandboxv1.Resources{}
-		}
-		if p.Resources.CPU != 0 {
-			t.Resources.CPU = p.Resources.CPU
-		}
-		if p.Resources.Memory != nil {
-			t.Resources.Memory = p.Resources.Memory
-		}
-		if p.Resources.Disk != nil {
-			t.Resources.Disk = p.Resources.Disk
-		}
+	if own.PauseAfter != nil {
+		i.PauseAfter = own.PauseAfter
 	}
-	if p.Workdir != "" {
-		t.Workdir = p.Workdir
+	if own.HibernateAfter != nil {
+		i.HibernateAfter = own.HibernateAfter
 	}
-	if p.Env != nil {
-		t.Env = p.Env
+	if own.ExpireAfter != nil {
+		i.ExpireAfter = own.ExpireAfter
 	}
-	if p.Command != nil {
-		t.Command = p.Command
-	}
-	if p.Egress != nil {
-		t.Egress = p.Egress
-	}
-	if p.Credentials != nil {
-		t.Credentials = p.Credentials
-	}
-	if p.Identity != "" {
-		t.Identity = p.Identity
-	}
-	if p.Ports != nil {
-		t.Ports = p.Ports
-	}
-	if p.ExposeByCall != "" {
-		t.ExposeByCall = p.ExposeByCall
-	}
-	if p.Idle != nil {
-		if t.Idle == nil {
-			t.Idle = &sandboxv1.Idle{}
-		}
-		if p.Idle.PauseAfter != nil {
-			t.Idle.PauseAfter = p.Idle.PauseAfter
-		}
-		if p.Idle.HibernateAfter != nil {
-			t.Idle.HibernateAfter = p.Idle.HibernateAfter
-		}
-		if p.Idle.ExpireAfter != nil {
-			t.Idle.ExpireAfter = p.Idle.ExpireAfter
-		}
-	}
-	return t
+	return i
 }
 
 // defaults: 2 vCPUs, 2 GiB, the guest's own disk size.
-func defaults(p *sandboxv1.SandboxParameters) {
+func defaults(p *sandboxv1.SandboxSpec) {
 	if p.Resources == nil {
 		p.Resources = &sandboxv1.Resources{}
 	}

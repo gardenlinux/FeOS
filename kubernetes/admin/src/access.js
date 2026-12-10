@@ -6,7 +6,7 @@ import { RBAC, core, kube, rbac } from './api.js';
 // The sandboxes' ClusterRoles (deploy/feos-system/roles.yaml) that a role
 // binding made here may name; the backend refuses any other.
 export const ROLES = [
-  { name: 'sandbox-editor', what: 'makes and deletes sandboxes and templates' },
+  { name: 'sandbox-editor', what: 'makes and deletes sandboxes' },
   { name: 'sandbox-user', what: 'works in sandboxes: commands, files, port forwards (the door)' },
   { name: 'sandbox-reader', what: 'reads sandboxes and their files' },
   { name: 'sandbox-credential-user', what: 'may name HTTP credentials in a sandbox' },

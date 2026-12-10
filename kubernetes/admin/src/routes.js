@@ -1,15 +1,14 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// The UI's routes. A namespace is a tenant: its sandboxes, templates, HTTP
-// credentials and Secrets are under /ns/:ns; ALL is every namespace the
-// person can list.
+// The UI's routes. A namespace is a tenant: its sandboxes, HTTP credentials
+// and Secrets are under /ns/:ns; ALL is every namespace the person can
+// list.
 //
 //   /                               the overview
 //   /namespaces                     the tenants
 //   /nodes[/:name]                  the cluster's sandbox nodes
 //   /ns/:ns/sandboxes[/new | /:name[/:tab]]
-//   /ns/:ns/templates[/new | /:name]
 //   /ns/:ns/credentials[/new | /:name[/edit]]
 //   /ns/:ns/secrets[/new | /:name[/edit]]
 //   /ns/:ns/access                 service accounts and role bindings
@@ -25,7 +24,7 @@ export function parsePath(path) {
   if (segs[0] === 'nodes') return { ...r, view: 'nodes', name: segs[1] || '' };
   if (segs[0] === 'ns' && segs[1]) {
     const kind = segs[2] || 'sandboxes';
-    const view = { sandboxes: 'sandboxes', templates: 'templates', credentials: 'credentials', secrets: 'secrets', access: 'access' }[kind] || 'sandboxes';
+    const view = { sandboxes: 'sandboxes', credentials: 'credentials', secrets: 'secrets', access: 'access' }[kind] || 'sandboxes';
     return { ...r, view, ns: segs[1], name: segs[3] || '', tab: segs[4] || '' };
   }
   return r;

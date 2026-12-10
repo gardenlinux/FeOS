@@ -51,7 +51,7 @@ func testSandbox() *sandboxv1.Sandbox {
 }
 
 func TestPortEndpoints(t *testing.T) {
-	p := &sandboxv1.SandboxParameters{Ports: []sandboxv1.PortSpec{
+	p := &sandboxv1.SandboxSpec{Ports: []sandboxv1.PortSpec{
 		{Port: 3000},
 		{Port: 8080, Clients: []string{"spiffe://cluster.local/ns/shop/sa/frontend"}},
 	}}
@@ -79,7 +79,7 @@ func TestPortEndpoints(t *testing.T) {
 // With --port-scheme=http the ports at the port domain are http://; a
 // port that names its clients stays https://, the entrance's only way in.
 func TestPortEndpointsHTTP(t *testing.T) {
-	p := &sandboxv1.SandboxParameters{Ports: []sandboxv1.PortSpec{
+	p := &sandboxv1.SandboxSpec{Ports: []sandboxv1.PortSpec{
 		{Port: 3000},
 		{Port: 8080, Clients: []string{"spiffe://cluster.local/ns/shop/sa/frontend"}},
 	}}
@@ -97,7 +97,7 @@ func TestPortEndpointsHTTP(t *testing.T) {
 }
 
 func TestPortWithClientsWithoutEntrance(t *testing.T) {
-	p := &sandboxv1.SandboxParameters{Ports: []sandboxv1.PortSpec{
+	p := &sandboxv1.SandboxSpec{Ports: []sandboxv1.PortSpec{
 		{Port: 3000},
 		{Port: 8080, Clients: []string{"spiffe://cluster.local/ns/shop/sa/frontend"}},
 	}}
@@ -126,7 +126,7 @@ func hostClient(t *testing.T, objs ...client.Object) client.Client {
 
 func TestByHostKeepsTheScopes(t *testing.T) {
 	s := testSandbox()
-	s.Status.Resolved = &sandboxv1.SandboxParameters{Ports: []sandboxv1.PortSpec{
+	s.Status.Resolved = &sandboxv1.SandboxSpec{Ports: []sandboxv1.PortSpec{
 		{Port: 8080, Clients: []string{"spiffe://cluster.local/ns/shop/sa/frontend"}},
 		{Port: 3000},
 	}}
@@ -157,7 +157,7 @@ func TestByHostKeepsTheScopes(t *testing.T) {
 
 func TestExposeRefusesAPortThatNamesClients(t *testing.T) {
 	s := testSandbox()
-	s.Status.Resolved = &sandboxv1.SandboxParameters{Ports: []sandboxv1.PortSpec{
+	s.Status.Resolved = &sandboxv1.SandboxSpec{Ports: []sandboxv1.PortSpec{
 		{Port: 8080, Clients: []string{"spiffe://cluster.local/ns/shop/sa/frontend"}},
 	}}
 	c := hostClient(t, s)

@@ -11,7 +11,7 @@ metadata:
   name: feos-controller-manager
 rules:
   - apiGroups: [sandbox.feos.neonephos.org]
-    resources: [sandboxes, sandboxes/status, sandboxes/finalizers, sandboxtemplates, sandboxnodes, sandboxnodes/status]
+    resources: [sandboxes, sandboxes/status, sandboxes/finalizers, sandboxnodes, sandboxnodes/status]
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [sandbox.feos.neonephos.org]
     resources: [httpcredentials]

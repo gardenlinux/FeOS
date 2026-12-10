@@ -333,8 +333,8 @@ names; a line that is given up is deleted. Nothing here is a decision.
 
 - ADR 0070: FeChat for the Kubernetes control plane as a backend of `fechat/`: a chat's sandbox an object of a namespace, its calls through the control plane's door, in place of a fork of the client.
 - ADR 0070: an installer that takes the cluster's pod, service and node ranges from the cluster's own description and gives them to FeOS as denied prefixes, so that no person copies a range.
-- ADR 0070: a warm pool: sandboxes of a template booted ahead of use, a claim that takes one, and the template's image baked when the template is written.
-- ADR 0070: a checkpoint on a schedule while a sandbox runs, per template, so that a lost node costs at most the interval.
+- ADR 0070: a warm pool: sandboxes of one spec booted ahead of use, a claim that takes one, and the spec's image baked when the pool is made.
+- ADR 0070: a checkpoint on a schedule while a sandbox runs, per sandbox, so that a lost node costs at most the interval.
 - ADR 0070: a snapshot that loads across a kernel update of the host, or a pool updated in place; until then an operating system update is announced to the sandboxes' owners as a restart.
 - ADR 0070: a copy of a sandbox, a new one from another's checkpoint, for agents that branch their work.
 - ADR 0070: a keyed call that outlives its caller (ADR 0023), with a record readable from any replica, which the cluster's API is no place for.
@@ -371,7 +371,7 @@ names; a line that is given up is deleted. Nothing here is a decision.
 
 ## ADR 0072
 
-- ADR 0072: a template whose sandboxes' output is not shipped, or goes to a sink of its own, for teams that share a cluster and not its logging.
+- ADR 0072: a sandbox whose output is not shipped, or goes to a sink of its own, for teams that share a cluster and not its logging.
 - ADR 0072: the sink's lines readable per namespace by whoever may read the namespace's sandboxes, where the cluster's logging has no rules per namespace.
 
 ## ADR 0073

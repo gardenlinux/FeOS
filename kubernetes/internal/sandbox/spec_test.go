@@ -7,39 +7,29 @@ import (
 	"slices"
 	"testing"
 
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	fleetv1 "github.com/gardenlinux/feos/go/gen/feos/fleet/v1"
 	sandboxv1 "github.com/gardenlinux/feos/kubernetes/api/v1alpha1"
 )
 
-func TestMergeTheSandboxWins(t *testing.T) {
-	mem := resource.MustParse("4Gi")
-	tmpl := &sandboxv1.SandboxParameters{
-		Image: "python:3.13", Workdir: "/workspace",
-		Resources:   &sandboxv1.Resources{CPU: 2, Memory: &mem},
-		Idle:        &sandboxv1.Idle{PauseAfter: &metav1.Duration{Duration: 5e9}},
-		Credentials: []string{"github"},
+func TestOverIdle(t *testing.T) {
+	five, hour := &metav1.Duration{Duration: 5e9}, &metav1.Duration{Duration: 36e11}
+	base := &sandboxv1.Idle{PauseAfter: five, ExpireAfter: hour}
+	got := overIdle(&sandboxv1.Idle{PauseAfter: hour}, base)
+	if got.PauseAfter != hour || got.ExpireAfter != hour || got.HibernateAfter != nil {
+		t.Fatalf("%+v", got)
 	}
-	own := &sandboxv1.SandboxParameters{Resources: &sandboxv1.Resources{CPU: 4}, Credentials: []string{}}
-	got := merge(own, tmpl)
-	if got.Image != "python:3.13" || got.Workdir != "/workspace" {
-		t.Fatalf("the template's fields are lost: %+v", got)
+	if base.PauseAfter != five {
+		t.Fatal("overIdle changed the idle times it went over")
 	}
-	if got.Resources.CPU != 4 || got.Resources.Memory.String() != "4Gi" {
-		t.Fatalf("resources: %+v", got.Resources)
-	}
-	if len(got.Credentials) != 0 {
-		t.Fatalf("an empty list of the sandbox's is its choice: %v", got.Credentials)
-	}
-	if tmpl.Resources.CPU != 2 {
-		t.Fatal("merge changed the template")
+	if got := overIdle(nil, base); got != base {
+		t.Fatalf("none stated: %+v", got)
 	}
 }
 
 func TestDefaults(t *testing.T) {
-	p := &sandboxv1.SandboxParameters{}
+	p := &sandboxv1.SandboxSpec{}
 	defaults(p)
 	if p.Resources.CPU != 2 || p.Resources.Memory.String() != "2Gi" || p.Resources.Disk != nil {
 		t.Fatalf("%+v", p.Resources)

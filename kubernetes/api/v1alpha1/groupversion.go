@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package v1alpha1 is the integration's API: sandboxes, their templates,
-// and the control plane's record of a node (ADR 0070).
+// Package v1alpha1 is the integration's API: sandboxes, HTTP credentials,
+// and the control plane's records of nodes and image bakes (ADR 0070).
 //
 // +kubebuilder:object:generate=true
 // +groupName=sandbox.feos.neonephos.org

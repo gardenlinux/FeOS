@@ -11,7 +11,7 @@ import { shortImage, until } from '../format.js';
 import { ALL, nodePath, nsPath, sandboxPath } from '../routes.js';
 import { useNamespaces } from '../namespaces.jsx';
 import {
-  NAME, PHASES, egressWords, emptyForm, formToParams, idleWords, key, paramsToForm, phaseCounts, phaseOf, params, problem, sizeWords,
+  NAME, PHASES, emptyForm, formToParams, key, phaseCounts, phaseOf, params, problem, sizeWords,
 } from '../sandboxes.js';
 import { ParamsForm } from './ParamsForm.jsx';
 import { SandboxPage } from './SandboxPage.jsx';
@@ -69,7 +69,7 @@ function SandboxList({ ns, navigate, search }) {
       const t = q.trim().toLowerCase();
       if (!t) return true;
       const p = params(s);
-      return [s.metadata.name, s.metadata.namespace, p.image, s.status && s.status.node, s.spec.template]
+      return [s.metadata.name, s.metadata.namespace, p.image, s.status && s.status.node]
         .some((x) => x && x.toLowerCase().includes(t));
     })
     .sort((a, b) => (a.metadata.namespace + a.metadata.name).localeCompare(b.metadata.namespace + b.metadata.name)), [items, phase, q]);
@@ -104,7 +104,7 @@ function SandboxList({ ns, navigate, search }) {
         <section className="pane">
           <div className="pane-toolbar">
             <div className="search"><Icon name="search" size={14} />
-              <input placeholder="Filter by name, image, node, template…" value={q} onChange={(e) => setQ(e.target.value)} />
+              <input placeholder="Filter by name, image, node…" value={q} onChange={(e) => setQ(e.target.value)} />
             </div>
             {phase && <button className="ghost small" onClick={() => setPhase('')}><Icon name="x" size={12} /> {phase}</button>}
             <span className="spacer" />
@@ -130,7 +130,6 @@ function SandboxList({ ns, navigate, search }) {
                       {all && <td><Link to={nsPath(s.metadata.namespace)} navigate={navigate} className="mono">{s.metadata.namespace}</Link></td>}
                       <td>
                         <Link to={sandboxPath(s.metadata.namespace, s.metadata.name)} navigate={navigate} className="mono strong">{s.metadata.name}</Link>
-                        {s.spec.template && <span className="chip" title="template">{s.spec.template}</span>}
                         {s.metadata.deletionTimestamp && <span className="chip warn">deleting</span>}
                       </td>
                       <td><Phase phase={phaseOf(s)} />{why && <div className="small bad trunc" title={why}>{why}</div>}</td>
@@ -160,12 +159,9 @@ function SandboxList({ ns, navigate, search }) {
   );
 }
 
-// NewSandbox makes a sandbox: a template of the namespace, or none, and
-// the fields that override it.
+// NewSandbox makes a sandbox with the spec its form says.
 function NewSandbox({ ns, navigate }) {
   const [name, setName] = useState('');
-  const [template, setTemplate] = useState('');
-  const [templates, setTemplates] = useState([]);
   const [credentials, setCredentials] = useState([]);
   const [form, setForm] = useState(emptyForm);
   const [err, setErr] = useState('');
@@ -173,25 +169,17 @@ function NewSandbox({ ns, navigate }) {
   const [showYaml, setShowYaml] = useState(false);
 
   useEffect(() => {
-    kube.list(res('sandboxtemplates', ns)).then(setTemplates).catch(() => setTemplates([]));
     kube.list(res('httpcredentials', ns)).then(setCredentials).catch(() => setCredentials([]));
   }, [ns]);
-
-  const tpl = templates.find((t) => t.metadata.name === template);
-  const inherited = useMemo(() => {
-    if (!tpl) return {};
-    const f = paramsToForm(tpl.spec);
-    return { ...f, egressWords: egressWords(tpl.spec.egress) };
-  }, [tpl]);
 
   const { params: p, errs } = formToParams(form);
   const nameOk = !name || NAME.test(name);
   const obj = {
     apiVersion: 'sandbox.feos.neonephos.org/v1alpha1', kind: 'Sandbox',
-    metadata: name ? { name, namespace: ns } : { generateName: (template || 'sandbox') + '-', namespace: ns },
-    spec: { ...(template ? { template } : {}), ...p },
+    metadata: name ? { name, namespace: ns } : { generateName: 'sandbox-', namespace: ns },
+    spec: p,
   };
-  const missingImage = !template && !p.image;
+  const missingImage = !p.image;
 
   const create = async (e) => {
     e.preventDefault();
@@ -215,26 +203,18 @@ function NewSandbox({ ns, navigate }) {
         <div className="form-row">
           <label className="field span2">
             <span>Name</span>
-            <input className="mono" value={name} onChange={(e) => setName(e.target.value.trim())} placeholder={`empty: ${(template || 'sandbox')}-xxxxx`} />
+            <input className="mono" value={name} onChange={(e) => setName(e.target.value.trim())} placeholder="empty: sandbox-xxxxx" />
             {!nameOk && <small className="bad">lower-case letters, digits and dashes</small>}
           </label>
-          <label className="field span2">
-            <span>Template</span>
-            <select value={template} onChange={(e) => setTemplate(e.target.value)}>
-              <option value="">none — every field here</option>
-              {templates.map((t) => <option key={t.metadata.name} value={t.metadata.name}>{t.metadata.name} ({shortImage(t.spec.image) || 'no image'})</option>)}
-            </select>
-            {tpl && <small>{sizeWords(tpl.spec)} · egress {egressWords(tpl.spec.egress)} · idle {idleWords(tpl.spec.idle)}. Fields set below win.</small>}
-          </label>
         </div>
-        <ParamsForm form={form} set={setForm} credentials={credentials} inherited={inherited} imageRequired={!template} />
+        <ParamsForm form={form} set={setForm} credentials={credentials} />
         {errs.length > 0 && <ErrBox err={errs.join('; ')} />}
         <ErrBox err={err} onClose={() => setErr('')} />
         <div className="row">
           <button type="button" className="ghost" onClick={() => setShowYaml(!showYaml)}><Icon name="file" size={14} /> {showYaml ? 'Hide' : 'Show'} manifest</button>
           <span className="spacer" />
           <button className="primary" disabled={busy || errs.length > 0 || !nameOk || missingImage}
-            title={missingImage ? 'Name an image or a template' : ''}>
+            title={missingImage ? 'Name an image' : ''}>
             <Icon name="plus" size={14} /> {busy ? 'Creating…' : 'Create sandbox'}
           </button>
         </div>

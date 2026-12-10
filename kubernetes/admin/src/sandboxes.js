@@ -1,15 +1,15 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// What the views know of sandboxes and templates, apart from React.
+// What the views know of sandboxes, apart from React.
 
 export const PHASES = ['Running', 'Pending', 'Paused', 'Hibernated', 'Failed', 'Lost', 'Expired'];
 
 // key is a sandbox's namespace and name.
 export const key = (o) => o.metadata.namespace + '/' + o.metadata.name;
 
-// params is what a sandbox is: its resolved parameters once the control
-// plane fixed them, its spec before.
+// params is what a sandbox is: its resolved spec once the control plane
+// fixed it, its spec before.
 export function params(s) {
   return (s.status && s.status.resolved) || s.spec || {};
 }
@@ -69,8 +69,7 @@ export function idleWords(i) {
 
 // ------------------------------------------------------------- the form --
 
-// emptyForm is the form of SandboxParameters (a sandbox's or a
-// template's), as strings.
+// emptyForm is the form of a sandbox's spec, as strings.
 export function emptyForm() {
   return {
     image: '', pullSecrets: '', cpu: '', memory: '', disk: '', workdir: '', env: '', command: '',
@@ -81,7 +80,7 @@ export function emptyForm() {
 const lines = (s) => s.split('\n').map((l) => l.trim()).filter(Boolean);
 const words = (s) => s.split(/[\s,]+/).map((l) => l.trim()).filter(Boolean);
 
-// formToParams makes SandboxParameters of a form, leaving out what is
+// formToParams makes a sandbox's spec of a form, leaving out what is
 // empty, and returns the problems it found.
 export function formToParams(f) {
   const p = {};
@@ -135,32 +134,6 @@ export function formToParams(f) {
   }
   if (Object.keys(idle).length) p.idle = idle;
   return { params: p, errs };
-}
-
-// paramsToForm is the form of SandboxParameters.
-export function paramsToForm(p = {}) {
-  const f = emptyForm();
-  f.image = p.image || '';
-  f.pullSecrets = (p.imagePullSecrets || []).map((s) => s.name).join(', ');
-  const r = p.resources || {};
-  f.cpu = r.cpu ? String(r.cpu) : '';
-  f.memory = r.memory || '';
-  f.disk = r.disk || '';
-  f.workdir = p.workdir || '';
-  f.env = (p.env || []).map((e) => `${e.name}=${e.value || ''}`).join('\n');
-  f.command = (p.command || []).join('\n');
-  if (p.egress && p.egress.none) f.egress = 'none';
-  else if (p.egress && ((p.egress.domains || []).length || (p.egress.blocks || []).length)) {
-    f.egress = 'some';
-    f.domains = (p.egress.domains || []).join('\n');
-    f.blocks = (p.egress.blocks || []).map((b) => b.cidr + (b.except && b.except.length ? ' except ' + b.except.join(', ') : '')).join('\n');
-  }
-  f.credentials = [...(p.credentials || [])];
-  const i = p.idle || {};
-  f.pauseAfter = i.pauseAfter || '';
-  f.hibernateAfter = i.hibernateAfter || '';
-  f.expireAfter = i.expireAfter || '';
-  return f;
 }
 
 // NAME is a valid object name.

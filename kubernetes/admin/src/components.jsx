@@ -201,6 +201,17 @@ export function Empty({ icon = 'inbox', title, children }) {
   );
 }
 
+// PickNamespace stands for a view of one namespace's objects while the
+// switcher is on all namespaces.
+export function PickNamespace({ title }) {
+  return (
+    <div className="page">
+      <PageHead title={title} />
+      <Empty icon="building" title="Choose a namespace">{title} belong to a namespace: pick one in the switcher above.</Empty>
+    </div>
+  );
+}
+
 // Link is an anchor that navigates in the app.
 export function Link({ to, navigate, children, className, title }) {
   return (

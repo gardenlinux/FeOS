@@ -1,6 +1,6 @@
 #!/bin/bash
 # An end-to-end check on a cluster with the integration: a namespace with
-# an agent's service account, a sandbox made from a template, calls at
+# an agent's service account, a sandbox made with its full spec, calls at
 # the door over REST and MCP, and the sandbox paused, hibernated and
 # restored. Needs kubectl (KUBECONFIG), curl and python3.
 #
@@ -17,21 +17,15 @@ for role in sandbox-editor sandbox-user; do
   k -n "$ns" create rolebinding "agent-$role" --clusterrole="$role" --serviceaccount="$ns:agent" \
     --dry-run=client -o yaml | k apply -f - >/dev/null
 done
-k apply -f - >/dev/null <<YAML
+name=$(k -n "$ns" create -o jsonpath='{.metadata.name}' -f - <<YAML
 apiVersion: sandbox.feos.neonephos.org/v1alpha1
-kind: SandboxTemplate
-metadata: {name: python, namespace: $ns}
+kind: Sandbox
+metadata: {generateName: review-, namespace: $ns}
 spec:
   image: python:3.13-slim
   resources: {cpu: 2, memory: 2Gi}
   workdir: /workspace
   idle: {pauseAfter: 1m, hibernateAfter: 2m, expireAfter: 24h}
-YAML
-name=$(k -n "$ns" create -o jsonpath='{.metadata.name}' -f - <<YAML
-apiVersion: sandbox.feos.neonephos.org/v1alpha1
-kind: Sandbox
-metadata: {generateName: review-, namespace: $ns}
-spec: {template: python}
 YAML
 )
 say "sandbox $name"

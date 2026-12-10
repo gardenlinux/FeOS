@@ -36,10 +36,9 @@ describe('a Secret', () => {
     const u = usesOf('tok', {
       credentials: [{ metadata: { name: 'gh' }, spec: { auth: { bearer: { name: 'tok', key: 'token' } } } },
         { metadata: { name: 'other' }, spec: { auth: { basic: { user: 'u', passwordRef: { name: 'x', key: 'p' } } } } }],
-      templates: [{ metadata: { name: 't' }, spec: { imagePullSecrets: [{ name: 'tok' }] } }],
       sandboxes: [{ metadata: { name: 's' }, spec: {}, status: { resolved: { imagePullSecrets: [{ name: 'tok' }] } } }],
     });
-    expect(u).toEqual({ credentials: ['gh'], templates: ['t'], sandboxes: ['s'] });
+    expect(u).toEqual({ credentials: ['gh'], sandboxes: ['s'] });
   });
 });
 

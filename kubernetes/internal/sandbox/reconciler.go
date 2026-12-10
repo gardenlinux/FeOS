@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -22,7 +21,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	authzv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -105,7 +103,7 @@ type Reconciler struct {
 	// empty: there is no entrance, and such ports are not served.
 	EntranceDomain string
 	// DefaultIdle are the installation's idle times for a sandbox that
-	// neither it nor its template states (ADR 0070).
+	// states none (ADR 0070).
 	DefaultIdle sandboxv1.Idle
 	// ClusterDomain is the cluster's DNS domain, such as cluster.local,
 	// whose names a sandbox with restricted egress resolves too (ADR
@@ -311,37 +309,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	return ctrl.Result{}, nil
 }
 
-// mayUse asks the cluster whether the sandbox's maker may use the
-// HTTP credentials, and says which one it may not; the maker is what the
-// admission policy wrote on the sandbox when it was made.
-func (r *Reconciler) mayUse(ctx context.Context, s *sandboxv1.Sandbox, credentials []string) (string, error) {
-	user := s.Annotations["sandbox.feos.neonephos.org/made-by"]
-	if user == "" {
-		return "the sandbox does not say who made it", nil
-	}
-	var groups []string
-	if g := s.Annotations["sandbox.feos.neonephos.org/made-by-groups"]; g != "" {
-		groups = strings.Split(g, ",")
-	}
-	for _, b := range credentials {
-		sar := &authzv1.SubjectAccessReview{Spec: authzv1.SubjectAccessReviewSpec{
-			User: user, Groups: groups,
-			ResourceAttributes: &authzv1.ResourceAttributes{Namespace: s.Namespace, Verb: "use",
-				Group: "sandbox.feos.neonephos.org", Resource: "httpcredentials", Name: b},
-		}}
-		if err := r.C.Create(ctx, sar); err != nil {
-			return "", err
-		}
-		if !sar.Status.Allowed {
-			return fmt.Sprintf("%s, who made the sandbox, may not use credential %s of its template", user, b), nil
-		}
-	}
-	return "", nil
-}
-
 // idleDefaults fills the idle times a sandbox leaves out with the
 // installation's.
-func (r *Reconciler) idleDefaults(p *sandboxv1.SandboxParameters) {
+func (r *Reconciler) idleDefaults(p *sandboxv1.SandboxSpec) {
 	d := r.DefaultIdle
 	if d.PauseAfter == nil && d.HibernateAfter == nil && d.ExpireAfter == nil {
 		return
@@ -372,7 +342,7 @@ func (r *Reconciler) changeInPlace(ctx context.Context, s *sandboxv1.Sandbox) er
 		res.Credentials = s.Spec.Credentials
 	}
 	if s.Spec.Idle != nil {
-		res.Idle = merge(&sandboxv1.SandboxParameters{Idle: s.Spec.Idle}, &sandboxv1.SandboxParameters{Idle: res.Idle}).Idle
+		res.Idle = overIdle(s.Spec.Idle, res.Idle)
 	}
 	if s.Spec.Ports != nil {
 		res.Ports = s.Spec.Ports
@@ -563,34 +533,16 @@ func pods(c grpc.ClientConnInterface) podv1.PodServiceClient { return podv1.NewP
 
 func notFound(err error) bool { return status.Code(err) == codes.NotFound }
 
-// resolve fixes the sandbox's spec at its creation: the template's fields
-// under its own, the image by digest, a pod ID (ADR 0070).
+// resolve fixes the sandbox's spec at its creation: the installation's
+// defaults where it leaves fields out, the image by digest, a pod ID (ADR
+// 0070).
 func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
-	p := s.Spec.SandboxParameters.DeepCopy()
-	if s.Spec.Template != "" {
-		var t sandboxv1.SandboxTemplate
-		if err := r.C.Get(ctx, client.ObjectKey{Namespace: s.Namespace, Name: s.Spec.Template}, &t); err != nil {
-			if apierrors.IsNotFound(err) {
-				return r.waiting(ctx, s, "TemplateNotFound", fmt.Sprintf("no template %q in the namespace", s.Spec.Template), resync)
-			}
-			return ctrl.Result{}, err
-		}
-		if len(p.Credentials) == 0 && len(t.Spec.Credentials) > 0 {
-			// The template's credentials are used by the sandbox's maker, who
-			// must be allowed to, as for those a sandbox names itself.
-			if denied, err := r.mayUse(ctx, s, t.Spec.Credentials); err != nil {
-				return r.waiting(ctx, s, "AccessReviewFailed", err.Error(), resync)
-			} else if denied != "" {
-				return r.fail(ctx, s, "CredentialForbidden", denied)
-			}
-		}
-		p = merge(p, &t.Spec)
-	}
+	p := s.Spec.DeepCopy()
 	defaults(p)
 	r.idleDefaults(p)
 	withIdentity(p, s.Name)
 	if p.Image == "" {
-		return r.fail(ctx, s, "NoImage", "neither the sandbox nor its template names an image")
+		return r.fail(ctx, s, "NoImage", "the sandbox names no image")
 	}
 	auth, err := r.registryAuth(ctx, s.Namespace, p)
 	if err != nil {

@@ -20,7 +20,6 @@ The API group is `sandbox.feos.neonephos.org`, version `v1alpha1`:
 | Kind | Scope | What |
 |---|---|---|
 | `Sandbox` | namespace | one microVM with one container, and its state |
-| `SandboxTemplate` | namespace | what the sandboxes of one purpose share |
 | `HTTPCredential` | namespace | an API paired with the Secret that admits to it |
 | `SandboxNode` | cluster | a worker's record, the control plane's own |
 | `ImageBake` | cluster | an image's bake in the object store, the control plane's own |
@@ -85,8 +84,8 @@ kubectl finds it (`kubectl sandbox exec <sandbox> -- <command>`).
 
 ## Install
 
-The cluster must serve `ValidatingAdmissionPolicy` and
-`MutatingAdmissionPolicy` in `admissionregistration.k8s.io/v1`.
+The cluster must serve `ValidatingAdmissionPolicy` in
+`admissionregistration.k8s.io/v1`.
 
     kubectl apply -k kubernetes/deploy/crds
     kubectl apply -k <an overlay of kubernetes/deploy/feos-system>

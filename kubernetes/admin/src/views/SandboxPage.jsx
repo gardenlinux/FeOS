@@ -126,8 +126,7 @@ function SandboxBody({ s, ns, name, tab, navigate, session, now, lastOk, canDele
           {back}
           {canDelete !== false && <ArmButton className="danger" armedText="Delete it?" onClick={del}><Icon name="trash" size={14} /> Delete</ArmButton>}
         </>}
-        sub={<span className="muted">{p.image} · {sizeWords(p)}{s.spec.template && <> · template{' '}
-          <Link to={nsPath(ns, 'templates', s.spec.template)} navigate={navigate} className="mono">{s.spec.template}</Link></>}</span>} />
+        sub={<span className="muted">{p.image} · {sizeWords(p)}</span>} />
       <ErrBox err={err} />
       {problem(s) && <div className="errbox"><Icon name="alert" size={15} /> {problem(s)}</div>}
       <Tabs tabs={tabs} active={tab} onSelect={(t) => navigate(sandboxPath(ns, name, t === 'overview' ? '' : t), { replace: true })} />

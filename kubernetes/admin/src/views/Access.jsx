@@ -4,14 +4,13 @@
 import React, { useCallback, useState } from 'react';
 import { RBAC, core, issueKubeconfig, kube, rbac } from '../api.js';
 import { Icon } from '../Icon.jsx';
-import { Ago, ArmButton, CopyBtn, Empty, ErrBox, PageHead, useCan, useNow, usePoll } from '../components.jsx';
+import { Ago, ArmButton, CopyBtn, Empty, ErrBox, PageHead, PickNamespace, useCan, useNow, usePoll } from '../components.jsx';
 import { fmtDate, until } from '../format.js';
 import { ALL } from '../routes.js';
 import { NAME } from '../sandboxes.js';
 import {
   AGENT_ROLES, CONTROL_PLANE, LIFETIMES, ROLES, SECRET_READER, createServiceAccount, grant, isSandboxRole, rolesOf, subjectIs,
 } from '../access.js';
-import { PickNamespace } from './Templates.jsx';
 
 // Access is who may do what with a namespace's sandboxes: its service
 // accounts (an agent's identity) with their roles and kubeconfigs, the

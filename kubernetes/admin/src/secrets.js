@@ -47,13 +47,12 @@ export function refsOf(c) {
   return (c.headers || []).map((h) => h.secretRef);
 }
 
-// usesOf says which HTTP credentials, templates and sandboxes name a
-// Secret: in a credential's auth or as a pull secret.
-export function usesOf(name, { credentials = [], templates = [], sandboxes = [] }) {
+// usesOf says which HTTP credentials and sandboxes name a Secret: in a
+// credential's auth or as a pull secret.
+export function usesOf(name, { credentials = [], sandboxes = [] }) {
   const pulls = (p) => ((p && p.imagePullSecrets) || []).some((x) => x.name === name);
   return {
     credentials: credentials.filter((b) => refsOf(b.spec && b.spec.auth).some((r) => r.name === name)).map((b) => b.metadata.name),
-    templates: templates.filter((t) => pulls(t.spec)).map((t) => t.metadata.name),
     sandboxes: sandboxes.filter((s) => pulls(params(s))).map((s) => s.metadata.name),
   };
 }
