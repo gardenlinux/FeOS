@@ -138,6 +138,22 @@ type activity struct {
 	// and hibernateDisk what the node said it uploaded.
 	hibernateSince                 time.Time
 	hibernateMemory, hibernateDisk uint64
+	// suspended: the reconciler paused the pod and wrote Paused. Until the
+	// cache shows a phase other than Running, its Running is stale, and a
+	// call waits rather than reach a suspended pod.
+	suspended bool
+}
+
+// observe notes the phase the cache shows: once it is no longer Running,
+// a pause the reconciler made has reached the cache.
+func (r *Reconciler) observe(s *sandboxv1.Sandbox) {
+	if s.Status.Phase == sandboxv1.PhaseRunning {
+		return
+	}
+	a := r.act(client.ObjectKeyFromObject(s))
+	r.mu.Lock()
+	a.suspended = false
+	r.mu.Unlock()
 }
 
 // SetupWithManager registers the controller and its index.
@@ -263,6 +279,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		return ctrl.Result{}, err
 	}
+	r.observe(&s)
 	if !s.DeletionTimestamp.IsZero() {
 		return r.finalize(ctx, &s)
 	}
@@ -779,6 +796,10 @@ func (r *Reconciler) running(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 			r.warn(s, ReasonPauseFailed, err)
 			return ctrl.Result{RequeueAfter: resync}, nil
 		}
+		a := r.act(client.ObjectKeyFromObject(s))
+		r.mu.Lock()
+		a.suspended = true
+		r.mu.Unlock()
 		r.Log.Info("sandbox paused", "namespace", s.Namespace, "name", s.Name, "idle", r.idle(s).Round(time.Second).String(), "drain", drain)
 		why := "idle for " + roundDuration(idleFor).String()
 		if drain {
@@ -1003,8 +1024,19 @@ func (r *Reconciler) wakeStep(ctx context.Context, key types.NamespacedName) (*s
 	if err := r.C.Get(ctx, key, &s); err != nil {
 		return nil, false, err
 	}
+	r.observe(&s)
 	switch s.Status.Phase {
 	case sandboxv1.PhaseRunning:
+		// A pause the reconciler made a moment ago, before the call
+		// counted, may not be in the cache yet: the call waits for it and
+		// resumes the sandbox then, rather than reach a suspended pod.
+		a := r.act(key)
+		r.mu.Lock()
+		stale := a.suspended
+		r.mu.Unlock()
+		if stale {
+			return &s, false, nil
+		}
 		return &s, true, nil
 	case sandboxv1.PhaseExpired, sandboxv1.PhaseFailed, sandboxv1.PhaseLost:
 		msg := string(s.Status.Phase)

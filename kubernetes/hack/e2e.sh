@@ -31,12 +31,17 @@ YAML
 say "sandbox $name"
 
 token=$(k -n "$ns" create token agent --audience sandbox.feos.neonephos.org --duration 2h)
-k -n feos-system get configmap feos-sandboxes-ca -o jsonpath='{.data.ca\.crt}' > /tmp/e2e-ca.crt
+# A directory of its own: runs side by side do not share files.
+tmp=$(mktemp -d)
+k -n feos-system get configmap feos-sandboxes-ca -o jsonpath='{.data.ca\.crt}' > "$tmp/ca.crt"
 port=$((20000 + RANDOM % 10000))
-k -n feos-system port-forward svc/feos-sandbox-api $port:443 >/tmp/e2e-pf.log 2>&1 &
-pf=$!; trap 'kill $pf' EXIT; sleep 3
+k -n feos-system port-forward svc/feos-sandbox-api $port:443 >"$tmp/port-forward.log" 2>&1 &
+pf=$!
+# On a failure the port forward's log says whether it was the cause.
+trap 'rc=$?; kill $pf 2>/dev/null; [ $rc -eq 0 ] || sed "s/^/port-forward: /" "$tmp/port-forward.log" >&2; rm -rf "$tmp"' EXIT
+sleep 3
 sbx="https://feos-sandbox-api.feos-system.svc:$port/v1/namespaces/$ns/sandboxes/$name"
-c() { curl -sS --resolve feos-sandbox-api.feos-system.svc:$port:127.0.0.1 --cacert /tmp/e2e-ca.crt \
+c() { curl -sS --resolve feos-sandbox-api.feos-system.svc:$port:127.0.0.1 --cacert "$tmp/ca.crt" \
   -H "Authorization: Bearer $token" "$@"; echo; }
 
 say "first call, at once: it waits for the sandbox"
@@ -58,7 +63,7 @@ m '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","argume
 
 say "a caller without the right"
 other=$(k -n "$ns" create serviceaccount stranger --dry-run=client -o yaml | k apply -f - >/dev/null; k -n "$ns" create token stranger --audience sandbox.feos.neonephos.org)
-curl -sS -o /dev/null -w '%{http_code}\n' --resolve feos-sandbox-api.feos-system.svc:$port:127.0.0.1 --cacert /tmp/e2e-ca.crt \
+curl -sS -o /dev/null -w '%{http_code}\n' --resolve feos-sandbox-api.feos-system.svc:$port:127.0.0.1 --cacert "$tmp/ca.crt" \
   -H "Authorization: Bearer $other" -X POST "$sbx/exec" -d '{"command":"id"}'
 
 say "idle: paused after 1m, hibernated after 2m"
