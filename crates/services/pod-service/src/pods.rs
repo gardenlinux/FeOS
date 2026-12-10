@@ -5314,6 +5314,20 @@ mod tests {
         state: Option<GuestContainerState>,
         booted: bool,
     ) -> (Vec<&'static str>, Option<GuestContainerState>) {
+        let (ran, calls, state) = try_run_on(state, booted).await;
+        ran.unwrap();
+        (calls, state)
+    }
+
+    /// `run_on`, with what the run returned.
+    async fn try_run_on(
+        state: Option<GuestContainerState>,
+        booted: bool,
+    ) -> (
+        Result<(), Status>,
+        Vec<&'static str>,
+        Option<GuestContainerState>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("guest.sock");
         let guest = FakeGuest {
@@ -5349,13 +5363,11 @@ mod tests {
             ..Default::default()
         };
         let mut client = ContainerServiceClient::new(channel);
-        run_container(&mut client, &container, HashMap::new(), booted, None)
-            .await
-            .unwrap();
+        let ran = run_container(&mut client, &container, HashMap::new(), booted, None).await;
         server.abort();
         let calls = guest.calls.lock().unwrap().clone();
         let state = *guest.state.lock().unwrap();
-        (calls, state)
+        (ran, calls, state)
     }
 
     #[tokio::test]
@@ -5388,5 +5400,19 @@ mod tests {
             run_on(Some(Stopped), false).await,
             (vec!["get"], Some(Stopped))
         );
+    }
+
+    /// A guest that booted and still refuses the create, as one that holds
+    /// the container of this boot would: the run ends with its answer,
+    /// after the create alone, and starts nothing.
+    #[tokio::test]
+    async fn a_create_refused_after_a_boot_starts_nothing() {
+        use GuestContainerState::*;
+        for there in [Created, Running] {
+            let (ran, calls, state) = try_run_on(Some(there), true).await;
+            assert_eq!(ran.unwrap_err().code(), Code::AlreadyExists, "{there:?}");
+            assert_eq!(calls, ["create"], "{there:?}");
+            assert_eq!(state, Some(there));
+        }
     }
 }
