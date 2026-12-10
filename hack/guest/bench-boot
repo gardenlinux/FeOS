@@ -13,8 +13,9 @@
 #
 # Per run it reports the time from spawning Firecracker to the init's
 # line on its console, and the kernel's uptime when the init ran; the
-# difference is Firecracker's setup, the bzImage's decompression and the
-# kernel's start before its clock. Without the jailer, as test-guest.
+# difference is Firecracker's setup, loading the kernel and the kernel's
+# start before its clock (a bzImage's decompression too). Without the
+# jailer, as test-guest.
 #
 # Needs target/guest/{vmlinuz,initramfs.cpio} (make guest), Firecracker
 # (make firecracker), musl-gcc and /dev/kvm. KERNEL, INITRD, FC, VCPUS
@@ -91,7 +92,7 @@ cat > "${RUN_DIR}/config.json" <<JSON
 }
 JSON
 
-log "kernel ${KERNEL} ($(du -h "${KERNEL}" | cut -f1)), initramfs $(du -h "${RUN_DIR}/initramfs.cpio" | cut -f1)"
+log "kernel ${KERNEL} ($(du -h --apparent-size "${KERNEL}" | cut -f1)), initramfs $(du -h "${RUN_DIR}/initramfs.cpio" | cut -f1)"
 log "${VCPUS} vCPU, ${MEM_MIB} MiB, boot args: ${BOOT_ARGS} rdinit=/bench-init"
 log "Firecracker $("${FC}" --version | head -1), ${RUNS} runs after one to warm up"
 # Builds and other load on this machine show up in the numbers.

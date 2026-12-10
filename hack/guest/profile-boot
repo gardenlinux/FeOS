@@ -1,0 +1,143 @@
+#!/bin/bash
+# Show where the guest kernel's boot goes: one boot with initcall_debug,
+# and the slowest of the kernel's initcalls.
+#
+#   hack/guest/profile-boot [count]
+#
+# Boots as bench-boot does (the BOOT_ARGS feosd gives a pod, the guest's
+# initramfs with an init appended), with initcall_debug and
+# initramfs_async=0 on top: unpacking the initramfs is then an initcall of
+# its own, populate_rootfs, instead of running beside the others and
+# inflating their times on one vCPU. The init reads the kernel's log back
+# (syslog(2), which needs no mount), writes it to the console and reboots.
+#
+# Prints the kernel's uptime at PID 1, the time of all initcalls, and the
+# <count> (25) slowest. Initcalls before the kernel switches to its
+# clocksource (an fs_initcall) are timed in jiffies, 4 ms steps, and a
+# boot varies by a few ms: profile twice before believing a small one.
+# The log is kept in target/guest/profile/dmesg.txt.
+#
+# Needs what bench-boot needs; KERNEL, INITRD, FC, VCPUS (1) and MEM_MIB
+# (512) override the defaults.
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+GUEST_DIR="${REPO_ROOT}/target/guest"
+RUN_DIR="${GUEST_DIR}/profile"
+FC="${FC:-${REPO_ROOT}/target/firecracker/firecracker}"
+KERNEL="${KERNEL:-${GUEST_DIR}/vmlinuz}"
+INITRD="${INITRD:-${GUEST_DIR}/initramfs.cpio}"
+VCPUS="${VCPUS:-1}"
+MEM_MIB="${MEM_MIB:-512}"
+COUNT="${1:-25}"
+
+log() { printf '[profile-boot] %s\n' "$*"; }
+
+for f in "${FC}" "${KERNEL}" "${INITRD}"; do
+  [ -e "$f" ] || { log "missing $f"; exit 1; }
+done
+[ -w /dev/kvm ] || { log "/dev/kvm is not writable"; exit 1; }
+
+BOOT_ARGS="$(sed -n '/const BOOT_ARGS/,/;/p' \
+  "${REPO_ROOT}/crates/services/microvm-service/src/vmm/firecracker.rs" \
+  | grep -o '"[^"]*"' | tr -d '"')"
+[ -n "${BOOT_ARGS}" ] || { log "no BOOT_ARGS in firecracker.rs"; exit 1; }
+
+rm -rf "${RUN_DIR}"
+mkdir -p "${RUN_DIR}/root"
+
+# The init: the kernel's uptime, then the kernel's log, then a reboot,
+# which with reboot=k ends Firecracker.
+cat > "${RUN_DIR}/profile-init.c" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/klog.h>
+#include <sys/reboot.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+static void out(const char *s, size_t n)
+{
+	ssize_t w;
+
+	while (n && (w = write(1, s, n)) > 0) {
+		s += w;
+		n -= w;
+	}
+}
+
+int main(void)
+{
+	struct timespec ts;
+	char line[64], *buf;
+	int len, size;
+
+	clock_gettime(CLOCK_BOOTTIME, &ts);
+	len = snprintf(line, sizeof(line), "FEOS-PROFILE-PID1 %lld\n",
+		       (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec);
+	out(line, len);
+	/* SYSLOG_ACTION_SIZE_BUFFER, then SYSLOG_ACTION_READ_ALL */
+	size = klogctl(10, NULL, 0);
+	if (size > 0 && (buf = malloc(size)) && (len = klogctl(3, buf, size)) > 0) {
+		out("FEOS-PROFILE-LOG\n", 17);
+		out(buf, len);
+		out("FEOS-PROFILE-END\n", 17);
+	}
+	tcdrain(1);
+	reboot(RB_AUTOBOOT);
+	for (;;)
+		pause();
+}
+C
+musl-gcc -static -O2 -o "${RUN_DIR}/root/profile-init" "${RUN_DIR}/profile-init.c"
+(cd "${RUN_DIR}/root" && echo profile-init | cpio -o --format=newc --quiet) \
+  | cat "${INITRD}" - > "${RUN_DIR}/initramfs.cpio"
+
+# 1 MiB of log holds a profiled boot; the default (128 KiB) may not, and
+# a much larger one costs milliseconds before the first initcall.
+cat > "${RUN_DIR}/config.json" <<JSON
+{
+  "boot-source": {
+    "kernel_image_path": "${KERNEL}",
+    "initrd_path": "${RUN_DIR}/initramfs.cpio",
+    "boot_args": "${BOOT_ARGS} initcall_debug initramfs_async=0 log_buf_len=1M rdinit=/profile-init"
+  },
+  "drives": [],
+  "machine-config": {"vcpu_count": ${VCPUS}, "mem_size_mib": ${MEM_MIB}},
+  "vsock": {"guest_cid": 3, "uds_path": "${RUN_DIR}/v.sock"}
+}
+JSON
+
+log "kernel ${KERNEL} ($(du -h --apparent-size "${KERNEL}" | cut -f1)), initramfs $(du -h "${RUN_DIR}/initramfs.cpio" | cut -f1)"
+: > "${RUN_DIR}/firecracker.log"
+# Not the terminal as stdin: Firecracker would switch it to raw mode from
+# timeout's background process group, and stop.
+timeout 30 "${FC}" --no-api --config-file "${RUN_DIR}/config.json" \
+  --log-path "${RUN_DIR}/firecracker.log" < /dev/null > "${RUN_DIR}/console.txt" 2>&1 || true
+
+python3 -I - "${RUN_DIR}" "${COUNT}" <<'PY'
+import os, re, sys
+
+run_dir, count = sys.argv[1], int(sys.argv[2])
+console = open(os.path.join(run_dir, "console.txt"), errors="replace").read()
+pid1 = re.search(r"FEOS-PROFILE-PID1 (\d+)", console)
+dmesg = re.search(r"FEOS-PROFILE-LOG\n(.*)FEOS-PROFILE-END", console, re.S)
+if not pid1 or not dmesg:
+    sys.stderr.write(console[-2000:])
+    sys.exit("[profile-boot] FAIL: no kernel log from the init")
+with open(os.path.join(run_dir, "dmesg.txt"), "w") as f:
+    f.write(dmesg[1])
+
+calls = [(int(m[3]), m[1], int(m[2])) for m in re.finditer(
+    r"initcall (\S+?)\+0x\S+ returned (-?\d+) after (\d+) usecs", dmesg[1])]
+total = sum(us for us, _, _ in calls)
+unpack = sum(us for us, name, _ in calls if name == "populate_rootfs")
+print(f"kernel uptime at PID 1      {int(pid1[1]) / 1e6:8.2f} ms")
+print(f"initcalls, {len(calls):4} of them     {total / 1e3:8.2f} ms")
+print(f"  of which the initramfs    {unpack / 1e3:8.2f} ms (populate_rootfs)")
+print()
+print(f"{'ms':>8}  initcall")
+for us, name, ret in sorted(calls, reverse=True)[:count]:
+    print(f"{us / 1e3:8.2f}  {name}" + (f" (returned {ret})" if ret else ""))
+PY

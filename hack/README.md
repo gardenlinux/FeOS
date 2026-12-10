@@ -73,9 +73,12 @@ and machine (1 vCPU, 512 MiB, vsock), but `rdinit=` runs a small init
 appended to the initramfs instead of feos-guest: it writes the kernel's
 uptime to the console and reboots. Per run, and as min, median, mean,
 p90 and max, it reports the time until that line arrives, the kernel's
-uptime then, and their difference: Firecracker's setup, the bzImage's
-decompression and the kernel's start before its clock. `KERNEL`,
-`INITRD`, `VCPUS` and `MEM_MIB` compare others.
+uptime then, and their difference: Firecracker's setup, loading the
+kernel and the kernel's start before its clock (a bzImage's
+decompression too). `KERNEL`, `INITRD`, `VCPUS` and `MEM_MIB` compare
+others. `hack/guest/profile-boot` shows where a boot goes: it boots once
+with `initcall_debug` and lists the kernel's slowest initcalls, unpacking
+the initramfs among them.
 
 ## Packages
 
