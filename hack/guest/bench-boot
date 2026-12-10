@@ -1,0 +1,191 @@
+#!/bin/bash
+# Measure how fast the guest kernel boots: from the start of Firecracker
+# to PID 1 running in the microVM.
+#
+#   hack/guest/bench-boot [runs]
+#
+# Boots target/guest/vmlinuz with target/guest/initramfs.cpio, the
+# machine and the kernel command line feosd gives a pod (BOOT_ARGS of
+# crates/services/microvm-service/src/vmm/firecracker.rs), with
+# rdinit=/bench-init on top: a static init, appended to the initramfs,
+# that writes the kernel's uptime to the console and reboots, which ends
+# Firecracker. feos-guest itself does not run.
+#
+# Per run it reports the time from spawning Firecracker to the init's
+# line on its console, and the kernel's uptime when the init ran; the
+# difference is Firecracker's setup, the bzImage's decompression and the
+# kernel's start before its clock. Without the jailer, as test-guest.
+#
+# Needs target/guest/{vmlinuz,initramfs.cpio} (make guest), Firecracker
+# (make firecracker), musl-gcc and /dev/kvm. KERNEL, INITRD, FC, VCPUS
+# (1) and MEM_MIB (512) override the defaults.
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+GUEST_DIR="${REPO_ROOT}/target/guest"
+RUN_DIR="${GUEST_DIR}/bench"
+FC="${FC:-${REPO_ROOT}/target/firecracker/firecracker}"
+KERNEL="${KERNEL:-${GUEST_DIR}/vmlinuz}"
+INITRD="${INITRD:-${GUEST_DIR}/initramfs.cpio}"
+VCPUS="${VCPUS:-1}"
+MEM_MIB="${MEM_MIB:-512}"
+RUNS="${1:-20}"
+
+log() { printf '[bench-boot] %s\n' "$*"; }
+
+for f in "${FC}" "${KERNEL}" "${INITRD}"; do
+  [ -e "$f" ] || { log "missing $f"; exit 1; }
+done
+[ -w /dev/kvm ] || { log "/dev/kvm is not writable"; exit 1; }
+
+BOOT_ARGS="$(sed -n '/const BOOT_ARGS/,/;/p' \
+  "${REPO_ROOT}/crates/services/microvm-service/src/vmm/firecracker.rs" \
+  | grep -o '"[^"]*"' | tr -d '"')"
+[ -n "${BOOT_ARGS}" ] || { log "no BOOT_ARGS in firecracker.rs"; exit 1; }
+
+rm -rf "${RUN_DIR}"
+mkdir -p "${RUN_DIR}/root"
+
+# The init: the kernel's uptime on the console as soon as it runs, then a
+# reboot, which with reboot=k ends Firecracker.
+cat > "${RUN_DIR}/bench-init.c" <<'C'
+#include <stdio.h>
+#include <sys/reboot.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+int main(void)
+{
+	struct timespec ts;
+	char line[64];
+	int len;
+
+	clock_gettime(CLOCK_BOOTTIME, &ts);
+	len = snprintf(line, sizeof(line), "FEOS-BENCH-PID1 %lld\n",
+		       (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec);
+	if (write(1, line, len) == len)
+		tcdrain(1);
+	reboot(RB_AUTOBOOT);
+	for (;;)
+		pause();
+}
+C
+musl-gcc -static -O2 -o "${RUN_DIR}/root/bench-init" "${RUN_DIR}/bench-init.c"
+
+# The guest's initramfs with the init appended: the kernel unpacks both
+# archives, so the boot unpacks as much as a pod's.
+(cd "${RUN_DIR}/root" && echo bench-init | cpio -o --format=newc --quiet) \
+  | cat "${INITRD}" - > "${RUN_DIR}/initramfs.cpio"
+
+cat > "${RUN_DIR}/config.json" <<JSON
+{
+  "boot-source": {
+    "kernel_image_path": "${KERNEL}",
+    "initrd_path": "${RUN_DIR}/initramfs.cpio",
+    "boot_args": "${BOOT_ARGS} rdinit=/bench-init"
+  },
+  "drives": [],
+  "machine-config": {"vcpu_count": ${VCPUS}, "mem_size_mib": ${MEM_MIB}},
+  "vsock": {"guest_cid": 3, "uds_path": "${RUN_DIR}/v.sock"}
+}
+JSON
+
+log "kernel ${KERNEL} ($(du -h "${KERNEL}" | cut -f1)), initramfs $(du -h "${RUN_DIR}/initramfs.cpio" | cut -f1)"
+log "${VCPUS} vCPU, ${MEM_MIB} MiB, boot args: ${BOOT_ARGS} rdinit=/bench-init"
+log "Firecracker $("${FC}" --version | head -1), ${RUNS} runs after one to warm up"
+# Builds and other load on this machine show up in the numbers.
+read -r load1 _ < /proc/loadavg
+log "load average ${load1} on $(nproc) CPUs"
+awk -v l="${load1}" -v n="$(nproc)" 'BEGIN { exit !(l >= n / 4) }' \
+  && log "WARNING: this machine is not idle; the numbers include its load"
+
+python3 -I - "${FC}" "${RUN_DIR}" "${RUNS}" <<'PY'
+import os, select, statistics, subprocess, sys, time
+
+fc, run_dir, runs = sys.argv[1], sys.argv[2], int(sys.argv[3])
+config = os.path.join(run_dir, "config.json")
+serial_log = os.path.join(run_dir, "serial.log")
+fc_log = os.path.join(run_dir, "firecracker.log")
+vsock = os.path.join(run_dir, "v.sock")
+MARK = b"FEOS-BENCH-PID1 "
+TIMEOUT_NS = 10 * 10**9
+
+
+def fail(why, console=b""):
+    print(f"[bench-boot] FAIL: {why}", file=sys.stderr)
+    with open(serial_log, "wb") as f:
+        f.write(console)
+    sys.stderr.write(console.decode(errors="replace")[-2000:])
+    with open(fc_log, errors="replace") as f:
+        sys.stderr.write("".join(f.readlines()[-10:]))
+    sys.exit(1)
+
+
+def boot():
+    """One boot: ns from spawning Firecracker to the init's line on its
+    console, and the kernel's uptime in ns when the init ran."""
+    for path in (vsock, fc_log):
+        if os.path.exists(path):
+            os.unlink(path)
+    open(fc_log, "w").close()
+    r, w = os.pipe()
+    start = time.monotonic_ns()
+    proc = subprocess.Popen(
+        [fc, "--no-api", "--config-file", config, "--log-path", fc_log],
+        stdin=subprocess.DEVNULL, stdout=w, stderr=w)
+    os.close(w)
+    # When each byte of the console arrived: the end of every read with
+    # the time it returned.
+    console, reads, found = bytearray(), [], None
+    while found is None:
+        left = start + TIMEOUT_NS - time.monotonic_ns()
+        if left <= 0 or not select.select([r], [], [], left / 1e9)[0]:
+            proc.kill()
+            fail("no PID 1 within 10 s", bytes(console))
+        data = os.read(r, 65536)
+        now = time.monotonic_ns()
+        if not data:
+            fail(f"Firecracker exited {proc.wait()} before PID 1", bytes(console))
+        console += data
+        reads.append((len(console), now))
+        at = console.find(MARK)
+        end = console.find(b"\n", at)
+        if at >= 0 and end >= 0:
+            arrived = next(t for n, t in reads if n > at)
+            found = (arrived - start, int(console[at + len(MARK):end]))
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    os.close(r)
+    return found
+
+
+def ms(ns):
+    return ns / 1e6
+
+
+boot()
+totals, uptimes = [], []
+for i in range(1, runs + 1):
+    total, uptime = boot()
+    totals.append(total)
+    uptimes.append(uptime)
+    print(f"run {i:3}: PID 1 after {ms(total):8.2f} ms, kernel uptime {ms(uptime):8.2f} ms")
+
+
+def row(name, values):
+    v = sorted(values)
+    p90 = v[min(len(v) - 1, round(0.9 * (len(v) - 1)))]
+    cols = [v[0], statistics.median(v), statistics.fmean(v), p90, v[-1]]
+    print(f"{name:<28}" + "".join(f"{ms(x):9.2f}" for x in cols))
+
+
+print()
+print(f"{'ms':<28}{'min':>9}{'median':>9}{'mean':>9}{'p90':>9}{'max':>9}")
+row("spawn -> PID 1", totals)
+row("kernel uptime at PID 1", uptimes)
+row("before the kernel's clock", [t - u for t, u in zip(totals, uptimes)])
+PY

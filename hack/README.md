@@ -66,6 +66,17 @@ in the guest and runs a container: exec, the tools, watches, port
 forwarding, kube and SSH offloading, the network pushes of both families,
 and the adoption of the container after a reboot.
 
+`make bench-guest-boot` measures how fast the guest kernel boots: from
+the start of Firecracker to PID 1 running, `BENCH_RUNS` times (20). It
+boots the guest's kernel and initramfs with feosd's kernel command line
+and machine (1 vCPU, 512 MiB, vsock), but `rdinit=` runs a small init
+appended to the initramfs instead of feos-guest: it writes the kernel's
+uptime to the console and reboots. Per run, and as min, median, mean,
+p90 and max, it reports the time until that line arrives, the kernel's
+uptime then, and their difference: Firecracker's setup, the bzImage's
+decompression and the kernel's start before its clock. `KERNEL`,
+`INITRD`, `VCPUS` and `MEM_MIB` compare others.
+
 ## Packages
 
 The `.deb` packages of ADR 0009 build with nfpm, which `make packages`

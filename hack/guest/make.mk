@@ -2,7 +2,7 @@ GUEST_KERNEL_VERSION = $(shell sed -n 's/^export KERNEL_VERSION=//p' hack/guest/
 # The guest's version, where it is installed: /usr/lib/feos/guest/<version>/.
 GUEST_VERSION ?= $(FEOS_VERSION)
 
-.PHONY: guest guest-kernel guest-kernel-config guest-rootfs guest-data test-guest test-guest-container test-pods
+.PHONY: guest guest-kernel guest-kernel-config guest-rootfs guest-data test-guest test-guest-container test-pods bench-guest-boot
 
 guest: guest-kernel guest-rootfs guest-data ## Build the guest kernel, initramfs and blank data volume into target/guest/.
 
@@ -29,3 +29,9 @@ test-guest-container: firecracker ## Run containers in the guest; needs sudo for
 
 test-pods: firecracker ## Run pods against Firecracker, with the guest installed; needs docker.
 	hack/guest/test-pods
+
+# Boots measured by bench-guest-boot.
+BENCH_RUNS ?= 20
+
+bench-guest-boot: firecracker ## Measure the guest kernel's boot: from Firecracker's start to PID 1.
+	hack/guest/bench-boot $(BENCH_RUNS)
