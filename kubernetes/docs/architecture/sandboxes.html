@@ -159,7 +159,8 @@ first; they go on under the new pod (ADR 0020).</figcaption>
 <h2>A call's path</h2>
 <p class="prose">A sandbox's address follows from its namespace and name alone:
 <code>/v1/namespaces/{namespace}/sandboxes/{name}</code> at the sandbox API. A client that has just created the object calls at
-once, without a watch or a poll: the call waits while the sandbox comes up, three minutes at most. The sandbox API asks the
+once, without a watch or a poll: the call waits while the sandbox comes up, three minutes at most, and goes on the
+moment the control plane's cache shows it running. The sandbox API asks the
 cluster who the token is and whether they may, and keeps each answer for seconds; it then wakes the sandbox if it
 sleeps and runs the call over the node's connection. From the moment a call is admitted until it ends, the sandbox
 is not paused.</p>

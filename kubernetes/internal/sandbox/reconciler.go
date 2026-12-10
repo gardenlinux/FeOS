@@ -114,6 +114,7 @@ type Reconciler struct {
 	locks   keyed
 	pullers pullers
 	answers answers
+	changes changes
 
 	mu       sync.Mutex
 	activity map[types.NamespacedName]*activity
@@ -171,6 +172,16 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &sandboxv1.Sandbox{}, HostIndex, hostsOf); err != nil {
+		return err
+	}
+	// The calls that wait for a sandbox hear of its changes from the
+	// informer, whose cache runs on every replica; the controller runs at
+	// the leader alone.
+	inf, err := mgr.GetCache().GetInformer(context.Background(), &sandboxv1.Sandbox{})
+	if err != nil {
+		return err
+	}
+	if _, err := inf.AddEventHandler(r.changes.handler()); err != nil {
 		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).
@@ -997,12 +1008,20 @@ func (r *Reconciler) finalize(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.R
 // ErrGone is a sandbox that cannot be woken: expired, failed or lost.
 var ErrGone = errors.New("the sandbox cannot be called")
 
+// wakeTick is how often a call that waits for its sandbox looks again
+// without news of it. The cache's change of the sandbox wakes it at once;
+// what it waits for is not always the sandbox's own, as its node's
+// connection or drain.
+var wakeTick = 500 * time.Millisecond
+
 // Wake brings a sandbox to running for a call and returns it then: a
 // paused one is resumed here, a hibernated one restored by its
 // reconciler, a pending one waited for (ADR 0070).
 func (r *Reconciler) Wake(ctx context.Context, key types.NamespacedName) (*sandboxv1.Sandbox, error) {
 	start := time.Now()
 	for {
+		// Subscribed before the look: a change between the two is not lost.
+		changed, stop := r.changes.next(key)
 		s, done, err := r.wakeStep(ctx, key)
 		// A sandbox made a moment ago may not be in the cache yet: the API
 		// is asked before the call is refused.
@@ -1013,14 +1032,29 @@ func (r *Reconciler) Wake(ctx context.Context, key types.NamespacedName) (*sandb
 			}
 		}
 		if done || err != nil {
+			stop()
 			return s, err
 		}
-		select {
-		case <-ctx.Done():
+		ok := awaitChange(ctx, changed)
+		stop()
+		if !ok {
 			return nil, fmt.Errorf("the sandbox did not come up in time: %w", ctx.Err())
-		case <-time.After(500 * time.Millisecond):
 		}
 	}
+}
+
+// awaitChange waits for the sandbox's change, the tick or the caller's
+// end, whichever comes first; false: the caller's end.
+func awaitChange(ctx context.Context, changed <-chan struct{}) bool {
+	tick := time.NewTimer(wakeTick)
+	defer tick.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-changed:
+	case <-tick.C:
+	}
+	return true
 }
 
 func (r *Reconciler) wakeStep(ctx context.Context, key types.NamespacedName) (*sandboxv1.Sandbox, bool, error) {
