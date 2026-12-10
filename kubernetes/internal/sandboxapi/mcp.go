@@ -55,19 +55,30 @@ func (srv *Server) mcp() http.Handler {
 		key := types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
 		c, err := srv.auth.authenticate(ctx, bearer(r))
 		if err != nil {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="sandbox.feos.neonephos.org"`)
-			writeError(w, http.StatusUnauthorized, err)
+			unauthorized(w, err)
 			return
 		}
+		// A review the cluster does not answer fails the request: the
+		// list of tools would be short for no reason the caller sees.
 		mc := &mcpCall{key: key, caller: c}
 		for _, sp := range baseline.Specs() {
 			sub, verb := srv.need(sp.Name)
-			if ok, err := srv.auth.may(ctx, c, key.Namespace, key.Name, sub, verb); err == nil && ok {
+			ok, err := srv.auth.may(ctx, c, key.Namespace, key.Name, sub, verb)
+			if err != nil {
+				writeError(w, http.StatusBadGateway, err)
+				return
+			}
+			if ok {
 				mc.tools = append(mc.tools, sp)
 			}
 		}
 		if srv.PortDomain != "" {
-			if ok, err := srv.auth.may(ctx, c, key.Namespace, key.Name, subExpose, "create"); err == nil && ok {
+			ok, err := srv.auth.may(ctx, c, key.Namespace, key.Name, subExpose, "create")
+			if err != nil {
+				writeError(w, http.StatusBadGateway, err)
+				return
+			}
+			if ok {
 				mc.expose = srv.Sandboxes.ExposeByCall(ctx, key) == nil
 			}
 		}
@@ -81,7 +92,9 @@ func (srv *Server) mcp() http.Handler {
 
 func (srv *Server) mcpCall(ctx context.Context, mc *mcpCall, tool string, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	sub, verb := srv.need(tool)
-	if ok, err := srv.auth.may(ctx, mc.caller, mc.key.Namespace, mc.key.Name, sub, verb); err != nil || !ok {
+	if ok, err := srv.auth.may(ctx, mc.caller, mc.key.Namespace, mc.key.Name, sub, verb); err != nil {
+		return errorResult("error: " + err.Error()), nil
+	} else if !ok {
 		return errorResult(mc.caller.name() + " may not use " + tool + " any more"), nil
 	}
 	srv.Sandboxes.Begin(mc.key)
@@ -167,7 +180,9 @@ func (srv *Server) addExposeTools(s *mcp.Server, mc *mcpCall) {
 				if err := json.Unmarshal(req.Params.Arguments, &p); err != nil {
 					return errorResult("error: " + err.Error()), nil
 				}
-				if ok, err := srv.auth.may(ctx, mc.caller, mc.key.Namespace, mc.key.Name, subExpose, "create"); err != nil || !ok {
+				if ok, err := srv.auth.may(ctx, mc.caller, mc.key.Namespace, mc.key.Name, subExpose, "create"); err != nil {
+					return errorResult("error: " + err.Error()), nil
+				} else if !ok {
 					return errorResult(mc.caller.name() + " may not expose ports any more"), nil
 				}
 				url, err := srv.Sandboxes.Expose(ctx, mc.key, p.Port, t.on)

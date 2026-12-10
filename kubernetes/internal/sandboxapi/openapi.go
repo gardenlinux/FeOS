@@ -178,8 +178,10 @@ func document() (*oaDocument, error) {
 				"and needs a right on the sandbox, which its x-feos-access names: a subresource of sandboxes and a verb, " +
 				"as a SubjectAccessReview asks. " +
 				fmt.Sprintf("A call to a paused or hibernated sandbox wakes it first and waits up to %d minutes. ", int(defaultWakeTimeout.Minutes())) +
-				`A tool that ran answers 200 whatever its exit code; an error is {"error": "…"} with one of the codes the operation names. ` +
-				"A JSON body is taken whatever its Content-Type. A path the API does not serve answers 404, a method a path does not take 405, as text.\n\n" +
+				`A tool that ran answers 200 whatever its exit code; an error is {"error": "…"} with one of the codes the operation names, ` +
+				"and so are a path the API does not serve (404) and a method a path does not take (405, with Allow). " +
+				"The one exception is MCP's transport at /mcp, whose own refusals are the MCP SDK's plain text. " +
+				"A JSON body is taken whatever its Content-Type.\n\n" +
 				"This document is made from the sandbox API's code (kubernetes/internal/sandboxapi); docs/architecture/api.html explains the API.",
 			License: oaLicense{Name: "Apache-2.0", Identifier: "Apache-2.0"},
 			// The API's version, the first segment of its paths.
@@ -383,7 +385,8 @@ func mcpText(rights map[string]right) []string {
 			"Accept names both application/json and text/event-stream, Content-Type is application/json. " +
 			"GET and DELETE answer 405 (Allow: POST): there is no session to listen on or to end.",
 		"tools/list answers the tools the caller's rights admit, and every call is checked again. " + strings.Join(each, "; ") +
-			". A caller with none of them gets 403.",
+			". A caller with none of them gets 403. An access review the cluster does not answer fails the request with 502; " +
+			"at a tools/call, the call's result is an error that says so.",
 		"A tool's result is a text rendered for a model (line numbers, a truncation marker, the exit code), and an image when read returned one; " +
 			"isError when the tool failed. A request with a progressToken gets a progress notification every 10 s and for every chunk of output; " +
 			"a cancelled request cancels the call. kubectl sandbox mcp serves the same server on standard input and output.",
@@ -564,14 +567,17 @@ func requestBody(rt *route, tools map[string]schema) (*oaRequestBody, error) {
 	switch rt.in {
 	case inBytes:
 		return &oaRequestBody{Required: true, Content: map[string]oaMedia{"application/octet-stream": {}},
-			Description: fmt.Sprintf("The file's bytes, at most %d MiB; one write carries at most %d KiB into the sandbox. "+
-				"Any Content-Type is taken.", maxBody>>20, baseline.MaxGuestRequest>>10)}, nil
+			Description: fmt.Sprintf("The file's bytes, at most %d KiB (less a few bytes for the path): what one write carries into the sandbox. "+
+				"A larger body is refused with 413 before it is read whole, by its Content-Length when it has one; "+
+				"the sandbox has no append, so a larger file is not written in parts that a call could see half done. "+
+				"Any Content-Type is taken.", baseline.MaxGuestRequest>>10)}, nil
 	case inPort:
 		var s schema
 		if err := json.Unmarshal(exposeSchema, &s); err != nil {
 			return nil, fmt.Errorf("the expose tools' schema: %w", err)
 		}
-		return &oaRequestBody{Required: true, Content: jsonBody(s), Description: "The port, as the MCP tool takes it."}, nil
+		return &oaRequestBody{Required: true, Content: jsonBody(s),
+			Description: fmt.Sprintf("The port, as the MCP tool takes it; at most %d KiB.", maxExposeBody>>10)}, nil
 	case inMCP:
 		return &oaRequestBody{Required: true, Content: jsonBody(schema{"type": []any{"object", "array"}}),
 			Description: "A JSON-RPC 2.0 message of MCP, or a batch of them."}, nil
@@ -680,29 +686,28 @@ func errorDocs() map[int]errorDoc {
 		return map[string]oaHeader{"Retry-After": {Description: desc, Schema: schema{"type": "integer"}}}
 	}
 	return map[int]errorDoc{
-		400: e("BadRequest", fmt.Sprintf("The request is not one the route takes, and nothing ran: arguments the tool does not take "+
-			"or cannot carry (a command or edits larger than one call carries into the sandbox, %d KiB), a count that is negative, "+
-			"a body that is no JSON, a port that is none, or none the installation serves.", baseline.MaxGuestRequest>>10), nil),
+		400: e("BadRequest", "The request is not one the route takes, and nothing ran: arguments the tool does not take, "+
+			"a count that is negative, a body that is no JSON, a port that is none, or none the installation serves.", nil),
 		401: e("Unauthorized", fmt.Sprintf("No token, or one the cluster does not take for the route's audience: %s, "+
 			"or %s at the sink's route.", Audience, sink.Audience),
-			map[string]oaHeader{"WWW-Authenticate": {Description: `Bearer realm="sandbox.feos.neonephos.org", ` +
-				"from the routes that wake a sandbox and from /mcp.", Schema: schema{"type": "string"}}}),
+			map[string]oaHeader{"WWW-Authenticate": {Required: true, Schema: schema{"type": "string"},
+				Description: fmt.Sprintf(`The challenge, whose realm is the route's audience: %s; at the sink's route Bearer realm="%s".`, realm, sink.Audience)}}),
 		403: e("Forbidden", "The caller does not have the right the operation names (x-feos-access) on the sandbox; "+
 			"at /mcp, the right of any tool. At the sink's route: the token is not the sink's.", nil),
 		404: e("NotFound", "No sandbox of that name in the namespace.", nil),
 		409: e("Conflict", fmt.Sprintf("The sandbox is %s, %s or %s, and is not woken; its conditions say why. "+
 			"At the expose routes: the sandbox's exposeByCall is %s.", sandboxv1.PhaseExpired, sandboxv1.PhaseFailed,
 			sandboxv1.PhaseLost, sandboxv1.ExposeByCallDenied), nil),
-		413: e("PayloadTooLarge", fmt.Sprintf("The body is larger than the route takes: a file's write %d MiB, of which one write "+
-			"carries %d KiB into the sandbox; the sink's route %d KiB.", maxBody>>20, baseline.MaxGuestRequest>>10, sink.MaxRequest>>10), nil),
+		413: e("PayloadTooLarge", fmt.Sprintf("The request is larger than the route takes, and nothing ran: a JSON body over %d MiB "+
+			"(at the expose route %d KiB, at the sink's %d KiB); a file over %d KiB, the most one write carries into the sandbox; "+
+			"a command or edits over that too.", maxBody>>20, maxExposeBody>>10, sink.MaxRequest>>10, baseline.MaxGuestRequest>>10), nil),
 		426: e("UpgradeRequired", "A port forward that is not an HTTP/1.1 request with Upgrade: "+upgradeProtocol+".", nil),
 		429: e("TooManyRequests", "Too many certificates of the sink.", retry("Seconds until the sink may ask again.")),
-		502: e("BadGateway", "The access review failed, or the call failed on the sandbox's node or in its guest, "+
-			"or the port forward found nothing listening. At the expose routes: the sandbox's status could not be written, "+
-			"or there is no such sandbox.", retry("5 when the node was unavailable or busy: call again.")),
+		502: e("BadGateway", "The cluster did not answer the token review or the access review, so whether the caller may is unknown; "+
+			"or the call failed on the sandbox's node or in its guest, or the port forward found nothing listening; "+
+			"at the expose routes, the sandbox's status could not be written.", retry("5 when the node was unavailable or busy: call again.")),
 		503: e("ServiceUnavailable", fmt.Sprintf("The sandbox did not come up within %d minutes, or its node is not connected: "+
-			"call again; the sandbox's Ready condition says why. At the sink's route: the cluster did not review the token.",
-			int(defaultWakeTimeout.Minutes())), nil),
+			"call again; the sandbox's Ready condition says why.", int(defaultWakeTimeout.Minutes())), nil),
 		504: e("GatewayTimeout", fmt.Sprintf("The tool ran past its timeout, %d s or bash's own: give a larger timeout, "+
 			"or start the command with process_start.", int(baseline.DefaultTimeout.Seconds())), nil),
 	}

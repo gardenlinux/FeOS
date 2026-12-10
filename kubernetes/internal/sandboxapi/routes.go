@@ -4,9 +4,10 @@
 package sandboxapi
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -142,15 +143,15 @@ var (
 	// callErrs: a tool's call: its arguments, the token, the right, the
 	// sandbox's waking, the node, the tool's timeout.
 	callErrs = []int{400, 401, 403, 404, 409, 502, 503, 504}
-	// writeErrs: a file's write, which may be too large too.
-	writeErrs = []int{400, 401, 403, 404, 409, 413, 502, 503, 504}
+	// bodyErrs: a tool's call with a body, which may be too large too.
+	bodyErrs = []int{400, 401, 403, 404, 409, 413, 502, 503, 504}
 	// portErrs: a port forward, which is an upgrade.
 	portErrs = []int{400, 401, 403, 404, 409, 426, 502, 503}
 	// exposeErrs: exposing changes the sandbox's status and wakes nothing.
-	exposeErrs = []int{400, 401, 403, 409, 502}
+	exposeErrs = []int{400, 401, 403, 404, 409, 413, 502}
 	// mcpErrs: those of MCP's handler itself are text (openapi.go).
-	mcpErrs  = []int{401, 403}
-	sinkErrs = []int{400, 401, 403, 413, 429, 503}
+	mcpErrs  = []int{401, 403, 502}
+	sinkErrs = []int{400, 401, 403, 413, 429, 502}
 )
 
 // routes is the sandbox API's table of routes, in the order the
@@ -158,7 +159,7 @@ var (
 func routes() []route {
 	return []route{
 		{method: "POST", path: sandboxPath + "/exec", tag: tagCommands, sub: subExec, verb: "create",
-			calls: []call{{tool: baseline.ToolBash, body: true}}, errs: callErrs,
+			calls: []call{{tool: baseline.ToolBash, body: true}}, errs: bodyErrs,
 			note: "A command that ran answers 200 whatever its exit code: exitCode is the command's."},
 		{method: "GET", path: sandboxPath + "/files/{path...}", tag: tagFiles, sub: subFiles, verb: "get",
 			calls: []call{{tool: baseline.ToolRead, query: same("offset", "limit"), path: same("path"),
@@ -166,11 +167,11 @@ func routes() []route {
 			note: "Here output is the file's text as it is: no line numbers, no line that says where the file goes on; " +
 				"MCP adds them for a model. An image comes as image, with a line in output that names it."},
 		{method: "PUT", path: sandboxPath + "/files/{path...}", tag: tagFiles, sub: subFiles, verb: "update",
-			calls: []call{{tool: baseline.ToolWrite}}, serve: handle((*Server).write), in: inBytes, errs: writeErrs,
+			calls: []call{{tool: baseline.ToolWrite}}, serve: handle((*Server).write), in: inBytes, errs: bodyErrs,
 			note: "The body is the file's bytes, whatever they hold."},
 		{method: "PATCH", path: sandboxPath + "/files/{path...}", tag: tagFiles, sub: subFiles, verb: "update",
 			calls: []call{{tool: baseline.ToolEdit, body: true, path: same("path"),
-				params: func() any { return new(baseline.EditParams) }}}, errs: callErrs,
+				params: func() any { return new(baseline.EditParams) }}}, errs: bodyErrs,
 			note: "The file is the route's path; a path in the body is not taken."},
 		{method: "GET", path: sandboxPath + "/dirs/{path...}", tag: tagFiles, sub: subFiles, verb: "get",
 			calls: []call{{tool: baseline.ToolLs, query: same("limit"), path: same("path"),
@@ -187,14 +188,14 @@ func routes() []route {
 			}, errs: callErrs,
 			summary: "Search file contents (rg) or file names (fd)"},
 		{method: "POST", path: sandboxPath + "/fetch", tag: tagNetwork, sub: subExec, verb: "create",
-			calls: []call{{tool: baseline.ToolWebfetch, body: true}}, errs: callErrs,
+			calls: []call{{tool: baseline.ToolWebfetch, body: true}}, errs: bodyErrs,
 			note: "The sandbox fetches the page, through its own network and egress."},
 		{method: "GET", path: sandboxPath + "/processes", tag: tagProcesses, sub: subExec, verb: "create",
 			calls: []call{{tool: baseline.ToolProcessList}}, errs: callErrs,
 			note: `output is a JSON array of the processes, each {"id", "name", "command", "running", "started_at", "timeout"} ` +
 				`and, where they apply, "exit_code", "uid" and "seconds_left"; or the text "no background processes".`},
 		{method: "POST", path: sandboxPath + "/processes", tag: tagProcesses, sub: subExec, verb: "create",
-			calls: []call{{tool: baseline.ToolProcessStart, body: true}}, errs: callErrs,
+			calls: []call{{tool: baseline.ToolProcessStart, body: true}}, errs: bodyErrs,
 			note: `output is the process's handle, one JSON line {"id", "pgid", "log", "timeout", "name"}; ` +
 				`its id is the {id} of …/processes/{id}.`},
 		{method: "GET", path: sandboxPath + "/processes/{id}/logs", tag: tagProcesses, sub: subExec, verb: "create",
@@ -279,8 +280,45 @@ func (rt *route) pattern() string {
 // Handler is the sandbox API's HTTP handler.
 func (srv *Server) Handler() http.Handler {
 	mux, _ := srv.mux()
-	return mux
+	return jsonErrors(mux)
 }
+
+// jsonErrors answers a request that no route takes as the routes answer
+// their errors, {"error": "…"}: 404, or 405 with Allow, instead of
+// net/http's text.
+func jsonErrors(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h, pattern := mux.Handler(r)
+		if pattern != "" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		// The mux's own answer, of which the code and Allow are taken.
+		own := &headerOnly{header: http.Header{}, code: http.StatusOK}
+		h.ServeHTTP(own, r)
+		switch own.code {
+		case http.StatusNotFound:
+			writeError(w, own.code, fmt.Errorf("no route %s %s", r.Method, r.URL.Path))
+		case http.StatusMethodNotAllowed:
+			allow := own.header.Get("Allow")
+			w.Header().Set("Allow", allow)
+			writeError(w, own.code, fmt.Errorf("%s takes %s, not %s", r.URL.Path, allow, r.Method))
+		default:
+			writeError(w, own.code, errors.New(http.StatusText(own.code)))
+		}
+	})
+}
+
+// headerOnly is a ResponseWriter that keeps the header and the code, and
+// drops the body.
+type headerOnly struct {
+	header http.Header
+	code   int
+}
+
+func (h *headerOnly) Header() http.Header         { return h.header }
+func (h *headerOnly) Write(b []byte) (int, error) { return len(b), nil }
+func (h *headerOnly) WriteHeader(code int)        { h.code = code }
 
 // mux registers the routes, and returns the patterns it registered.
 func (srv *Server) mux() (*http.ServeMux, []string) {
@@ -344,7 +382,11 @@ func (c *call) args(r *http.Request) (json.RawMessage, error) {
 	if c.params != nil {
 		p = c.params()
 		if c.body {
-			if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(p); err != nil {
+			b, err := readBody(r, maxBody)
+			if err != nil {
+				return nil, err
+			}
+			if err := json.NewDecoder(bytes.NewReader(b)).Decode(p); err != nil {
 				return nil, err
 			}
 		}

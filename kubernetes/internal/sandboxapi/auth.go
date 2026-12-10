@@ -55,6 +55,38 @@ const Audience = "sandbox.feos.neonephos.org"
 
 var errUnauthenticated = errors.New("no valid token: send a service account's token for the audience " + Audience)
 
+// realm is the challenge of every 401 (unauthorized).
+const realm = `Bearer realm="` + Audience + `"`
+
+// reviewError is a TokenReview or SubjectAccessReview that the cluster did
+// not answer: whether the caller may is unknown, which is no 401 or 403
+// but a 502.
+type reviewError struct {
+	review string
+	err    error
+}
+
+func (e *reviewError) Error() string { return "the " + e.review + " failed: " + e.err.Error() }
+func (e *reviewError) Unwrap() error { return e.err }
+
+// isReviewError reports whether err is a review the cluster did not
+// answer.
+func isReviewError(err error) bool {
+	var re *reviewError
+	return errors.As(err, &re)
+}
+
+// unauthorized answers a call whose token authenticate did not take: 502
+// when the cluster did not review it, 401 with the challenge otherwise.
+func unauthorized(w http.ResponseWriter, err error) {
+	if isReviewError(err) {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	w.Header().Set("WWW-Authenticate", realm)
+	writeError(w, http.StatusUnauthorized, err)
+}
+
 const (
 	callerTTL = 30 * time.Second
 	rightTTL  = 10 * time.Second
@@ -85,7 +117,7 @@ func (a *auth) authenticate(ctx context.Context, token string) (caller, error) {
 		Spec: authnv1.TokenReviewSpec{Token: token, Audiences: []string{a.audience}},
 	}, metav1.CreateOptions{})
 	if err != nil {
-		return caller{}, err
+		return caller{}, &reviewError{"token review", err}
 	}
 	if !rev.Status.Authenticated {
 		return caller{}, errUnauthenticated
@@ -123,7 +155,7 @@ func (a *auth) may(ctx context.Context, c caller, namespace, name, sub, verb str
 		},
 	}, metav1.CreateOptions{})
 	if err != nil {
-		return false, err
+		return false, &reviewError{"access review", err}
 	}
 	a.mu.Lock()
 	if len(a.rights) > 10000 {

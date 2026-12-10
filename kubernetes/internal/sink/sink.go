@@ -140,7 +140,7 @@ func (c *Certs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	token = strings.TrimSpace(token)
 	if !ok || token == "" {
-		fail(w, http.StatusUnauthorized, "send the sink's service account token for the audience "+Audience)
+		unauthorized(w, "send the sink's service account token for the audience "+Audience)
 		return
 	}
 	var req Request
@@ -167,11 +167,11 @@ func (c *Certs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}, metav1.CreateOptions{})
 	if err != nil {
 		c.Log.Warn("review a sink's token", "err", err)
-		fail(w, http.StatusServiceUnavailable, "the cluster did not review the token")
+		fail(w, http.StatusBadGateway, "the token review failed: "+err.Error())
 		return
 	}
 	if !rev.Status.Authenticated || !slices.Contains(rev.Status.Audiences, Audience) {
-		fail(w, http.StatusUnauthorized, "the cluster does not accept the token for the audience "+Audience)
+		unauthorized(w, "the cluster does not accept the token for the audience "+Audience)
 		return
 	}
 	if got := rev.Status.User.Username; got != c.user() {
@@ -205,6 +205,12 @@ func pemOf(ders [][]byte) string {
 		b.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: d}))
 	}
 	return b.String()
+}
+
+// unauthorized is a 401 with its challenge, whose realm is the audience.
+func unauthorized(w http.ResponseWriter, msg string) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="`+Audience+`"`)
+	fail(w, http.StatusUnauthorized, msg)
 }
 
 func fail(w http.ResponseWriter, code int, msg string) {

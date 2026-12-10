@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -251,5 +252,38 @@ func TestCheckEndpoint(t *testing.T) {
 		if err := CheckEndpoint(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+func TestA401ChallengesAndAFailedTokenReviewIs502(t *testing.T) {
+	srv, _, _ := testCerts(t, map[string]authnv1.TokenReviewStatus{})
+	_, csr := csrPEM(t)
+	body, _ := json.Marshal(map[string]string{"csr": csr})
+	for _, token := range []string{"", "unknown"} {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+Path, strings.NewReader(string(body)))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("WWW-Authenticate") != `Bearer realm="feos-sink"` {
+			t.Errorf("token %q: %d, WWW-Authenticate %q", token, resp.StatusCode, resp.Header.Get("WWW-Authenticate"))
+		}
+	}
+
+	kc := kubefake.NewClientset()
+	kc.PrependReactor("create", "tokenreviews", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("the API server is away")
+	})
+	c := NewCerts(kc, testIssuer(t), "infra", "log-shipper", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, Path, strings.NewReader(string(body)))
+	req.Header.Set("Authorization", "Bearer good")
+	c.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "the token review failed") {
+		t.Fatalf("a token review that fails: %d %s", rec.Code, rec.Body)
 	}
 }

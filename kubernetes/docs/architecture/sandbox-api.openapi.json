@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "FeOS sandbox API",
-    "description": "FeOS's tools in a sandbox of a Kubernetes cluster, at the control plane's sandbox API (ADR 0070). A sandbox's address is /v1/namespaces/{namespace}/sandboxes/{name}: its tools are REST routes below it, and it is an MCP server at /mcp. The sandbox itself is an object of the cluster's API, sandboxes.sandbox.feos.neonephos.org; the kinds' schemas are the CRDs' own (kubectl explain sandbox.spec).\n\nEvery operation on a sandbox takes a service account's token for the audience sandbox.feos.neonephos.org (sandboxToken) and needs a right on the sandbox, which its x-feos-access names: a subresource of sandboxes and a verb, as a SubjectAccessReview asks. A call to a paused or hibernated sandbox wakes it first and waits up to 3 minutes. A tool that ran answers 200 whatever its exit code; an error is {\"error\": \"…\"} with one of the codes the operation names. A JSON body is taken whatever its Content-Type. A path the API does not serve answers 404, a method a path does not take 405, as text.\n\nThis document is made from the sandbox API's code (kubernetes/internal/sandboxapi); docs/architecture/api.html explains the API.",
+    "description": "FeOS's tools in a sandbox of a Kubernetes cluster, at the control plane's sandbox API (ADR 0070). A sandbox's address is /v1/namespaces/{namespace}/sandboxes/{name}: its tools are REST routes below it, and it is an MCP server at /mcp. The sandbox itself is an object of the cluster's API, sandboxes.sandbox.feos.neonephos.org; the kinds' schemas are the CRDs' own (kubectl explain sandbox.spec).\n\nEvery operation on a sandbox takes a service account's token for the audience sandbox.feos.neonephos.org (sandboxToken) and needs a right on the sandbox, which its x-feos-access names: a subresource of sandboxes and a verb, as a SubjectAccessReview asks. A call to a paused or hibernated sandbox wakes it first and waits up to 3 minutes. A tool that ran answers 200 whatever its exit code; an error is {\"error\": \"…\"} with one of the codes the operation names, and so are a path the API does not serve (404) and a method a path does not take (405, with Allow). The one exception is MCP's transport at /mcp, whose own refusals are the MCP SDK's plain text. A JSON body is taken whatever its Content-Type.\n\nThis document is made from the sandbox API's code (kubernetes/internal/sandboxapi); docs/architecture/api.html explains the API.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -247,6 +247,9 @@
           "409": {
             "$ref": "#/components/responses/Conflict"
           },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
           "502": {
             "$ref": "#/components/responses/BadGateway"
           },
@@ -292,7 +295,7 @@
           }
         ],
         "requestBody": {
-          "description": "The port, as the MCP tool takes it.",
+          "description": "The port, as the MCP tool takes it; at most 4 KiB.",
           "required": true,
           "content": {
             "application/json": {
@@ -331,8 +334,14 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -403,8 +412,14 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -489,6 +504,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -639,7 +657,7 @@
           }
         ],
         "requestBody": {
-          "description": "The file's bytes, at most 32 MiB; one write carries at most 4032 KiB into the sandbox. Any Content-Type is taken.",
+          "description": "The file's bytes, at most 4032 KiB (less a few bytes for the path): what one write carries into the sandbox. A larger body is refused with 413 before it is read whole, by its Content-Length when it has one; the sandbox has no append, so a larger file is not written in parts that a call could see half done. Any Content-Type is taken.",
           "required": true,
           "content": {
             "application/octet-stream": {}
@@ -788,6 +806,9 @@
           "409": {
             "$ref": "#/components/responses/Conflict"
           },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
           "502": {
             "$ref": "#/components/responses/BadGateway"
           },
@@ -810,7 +831,7 @@
           "mcp"
         ],
         "summary": "The sandbox as an MCP server",
-        "description": "Every sandbox is an MCP server of its own, over MCP's Streamable HTTP transport, stateless: no session outlives a request, so a client reconnects freely. The body is a JSON-RPC message of MCP; the answer is its responses as server-sent events. Accept names both application/json and text/event-stream, Content-Type is application/json. GET and DELETE answer 405 (Allow: POST): there is no session to listen on or to end.\n\ntools/list answers the tools the caller's rights admit, and every call is checked again. bash, process_start, process_list, process_logs, process_stop and webfetch: create on sandboxes/exec; read, ls, rg and fd: get on sandboxes/files; write and edit: update on sandboxes/files; expose_port and unexpose_port: create on sandboxes/expose, when the installation serves ports and the sandbox's exposeByCall is not Denied. A caller with none of them gets 403.\n\nA tool's result is a text rendered for a model (line numbers, a truncation marker, the exit code), and an image when read returned one; isError when the tool failed. A request with a progressToken gets a progress notification every 10 s and for every chunk of output; a cancelled request cancels the call. kubectl sandbox mcp serves the same server on standard input and output.",
+        "description": "Every sandbox is an MCP server of its own, over MCP's Streamable HTTP transport, stateless: no session outlives a request, so a client reconnects freely. The body is a JSON-RPC message of MCP; the answer is its responses as server-sent events. Accept names both application/json and text/event-stream, Content-Type is application/json. GET and DELETE answer 405 (Allow: POST): there is no session to listen on or to end.\n\ntools/list answers the tools the caller's rights admit, and every call is checked again. bash, process_start, process_list, process_logs, process_stop and webfetch: create on sandboxes/exec; read, ls, rg and fd: get on sandboxes/files; write and edit: update on sandboxes/files; expose_port and unexpose_port: create on sandboxes/expose, when the installation serves ports and the sandbox's exposeByCall is not Denied. A caller with none of them gets 403. An access review the cluster does not answer fails the request with 502; at a tools/call, the call's result is an error that says so.\n\nA tool's result is a text rendered for a model (line numbers, a truncation marker, the exit code), and an image when read returned one; isError when the tool failed. A request with a progressToken gets a progress notification every 10 s and for every chunk of output; a cancelled request cancels the call. kubectl sandbox mcp serves the same server on standard input and output.",
         "operationId": "mcp",
         "parameters": [
           {
@@ -895,6 +916,9 @@
                 }
               }
             }
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
           }
         }
       }
@@ -1170,6 +1194,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           },
           "502": {
             "$ref": "#/components/responses/BadGateway"
@@ -1569,8 +1596,8 @@
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
           },
-          "503": {
-            "$ref": "#/components/responses/ServiceUnavailable"
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
           }
         },
         "security": [
@@ -1766,7 +1793,7 @@
     },
     "responses": {
       "BadGateway": {
-        "description": "The access review failed, or the call failed on the sandbox's node or in its guest, or the port forward found nothing listening. At the expose routes: the sandbox's status could not be written, or there is no such sandbox.",
+        "description": "The cluster did not answer the token review or the access review, so whether the caller may is unknown; or the call failed on the sandbox's node or in its guest, or the port forward found nothing listening; at the expose routes, the sandbox's status could not be written.",
         "headers": {
           "Retry-After": {
             "description": "5 when the node was unavailable or busy: call again.",
@@ -1784,7 +1811,7 @@
         }
       },
       "BadRequest": {
-        "description": "The request is not one the route takes, and nothing ran: arguments the tool does not take or cannot carry (a command or edits larger than one call carries into the sandbox, 4032 KiB), a count that is negative, a body that is no JSON, a port that is none, or none the installation serves.",
+        "description": "The request is not one the route takes, and nothing ran: arguments the tool does not take, a count that is negative, a body that is no JSON, a port that is none, or none the installation serves.",
         "content": {
           "application/json": {
             "schema": {
@@ -1834,7 +1861,7 @@
         }
       },
       "PayloadTooLarge": {
-        "description": "The body is larger than the route takes: a file's write 32 MiB, of which one write carries 4032 KiB into the sandbox; the sink's route 64 KiB.",
+        "description": "The request is larger than the route takes, and nothing ran: a JSON body over 32 MiB (at the expose route 4 KiB, at the sink's 64 KiB); a file over 4032 KiB, the most one write carries into the sandbox; a command or edits over that too.",
         "content": {
           "application/json": {
             "schema": {
@@ -1844,7 +1871,7 @@
         }
       },
       "ServiceUnavailable": {
-        "description": "The sandbox did not come up within 3 minutes, or its node is not connected: call again; the sandbox's Ready condition says why. At the sink's route: the cluster did not review the token.",
+        "description": "The sandbox did not come up within 3 minutes, or its node is not connected: call again; the sandbox's Ready condition says why.",
         "content": {
           "application/json": {
             "schema": {
@@ -1875,7 +1902,8 @@
         "description": "No token, or one the cluster does not take for the route's audience: sandbox.feos.neonephos.org, or feos-sink at the sink's route.",
         "headers": {
           "WWW-Authenticate": {
-            "description": "Bearer realm=\"sandbox.feos.neonephos.org\", from the routes that wake a sandbox and from /mcp.",
+            "description": "The challenge, whose realm is the route's audience: Bearer realm=\"sandbox.feos.neonephos.org\"; at the sink's route Bearer realm=\"feos-sink\".",
+            "required": true,
             "schema": {
               "type": "string"
             }

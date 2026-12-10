@@ -4,6 +4,7 @@
 package sandboxapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 
 	portforwardv1 "github.com/gardenlinux/feos/go/gen/feos/portforward/v1"
@@ -198,14 +200,21 @@ func (c *streamConn) SetDeadline(time.Time) error      { return nil }
 func (c *streamConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *streamConn) SetWriteDeadline(time.Time) error { return nil }
 
+// maxExposeBody bounds expose's body, {"port": n}.
+const maxExposeBody = 4 << 10
+
 // expose is POST .../expose {"port": n}: the port is served, and the
 // answer is its URL.
 func (srv *Server) expose(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Port int32 `json:"port"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	b, err := readBody(r, maxExposeBody)
+	if err == nil {
+		err = json.NewDecoder(bytes.NewReader(b)).Decode(&body)
+	}
+	if err != nil {
+		writeError(w, refusal(err), err)
 		return
 	}
 	srv.exposeRoute(w, r, body.Port, true)
@@ -225,10 +234,13 @@ func (srv *Server) exposeRoute(w http.ResponseWriter, r *http.Request, port int3
 	key := types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
 	c, err := srv.auth.authenticate(r.Context(), bearer(r))
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, err)
+		unauthorized(w, err)
 		return
 	}
-	if ok, err := srv.auth.may(r.Context(), c, key.Namespace, key.Name, subExpose, "create"); err != nil || !ok {
+	if ok, err := srv.auth.may(r.Context(), c, key.Namespace, key.Name, subExpose, "create"); err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	} else if !ok {
 		writeError(w, http.StatusForbidden, fmt.Errorf("%s may not expose ports of sandbox %s in %s", c.name(), key.Name, key.Namespace))
 		return
 	}
@@ -236,6 +248,8 @@ func (srv *Server) exposeRoute(w http.ResponseWriter, r *http.Request, port int3
 	if err != nil {
 		code := http.StatusBadGateway
 		switch {
+		case apierrors.IsNotFound(err):
+			code, err = http.StatusNotFound, fmt.Errorf("no sandbox %s in %s", key.Name, key.Namespace)
 		case errors.Is(err, sandbox.ErrExposeDenied):
 			code = http.StatusConflict
 		case errors.Is(err, sandbox.ErrPort):

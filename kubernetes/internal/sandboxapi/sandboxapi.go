@@ -59,11 +59,50 @@ type Server struct {
 // defaultWakeTimeout is WakeTimeout when it is not set.
 const defaultWakeTimeout = 3 * time.Minute
 
-// maxBody is the largest body the sandbox API reads.
+// maxBody is the largest JSON body the sandbox API reads.
 const maxBody = 32 << 20
 
+// tooLarge is a body larger than its route reads.
+type tooLarge struct{ limit int64 }
+
+func (e *tooLarge) Error() string {
+	if e.limit >= 1<<20 {
+		return fmt.Sprintf("the body is larger than %d MiB", e.limit>>20)
+	}
+	return fmt.Sprintf("the body is larger than %d KiB", e.limit>>10)
+}
+
+// readBody reads a request's body of at most limit bytes. A larger one is
+// a *tooLarge: by its Content-Length before a byte is read, or as soon as
+// it passes the limit.
+func readBody(r *http.Request, limit int64) ([]byte, error) {
+	if r.ContentLength > limit {
+		return nil, &tooLarge{limit}
+	}
+	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, &tooLarge{limit}
+	}
+	return b, nil
+}
+
+// refusal is the code of a request refused before anything ran: 413 for
+// one too large, a body or arguments larger than one call carries into the
+// sandbox; 400 for any other.
+func refusal(err error) int {
+	var tl *tooLarge
+	var gl *baseline.TooLargeError
+	if errors.As(err, &tl) || errors.As(err, &gl) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
+}
+
 func bodyArgs(r *http.Request) (json.RawMessage, error) {
-	b, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
+	b, err := readBody(r, maxBody)
 	if err != nil {
 		return nil, err
 	}
@@ -104,13 +143,12 @@ func (srv *Server) admit(w http.ResponseWriter, r *http.Request, sub, verb strin
 	key := types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
 	c, err := srv.auth.authenticate(ctx, bearer(r))
 	if err != nil {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="sandbox.feos.neonephos.org"`)
-		writeError(w, http.StatusUnauthorized, err)
+		unauthorized(w, err)
 		return nil, false
 	}
 	ok, err := srv.auth.may(ctx, c, key.Namespace, key.Name, sub, verb)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, fmt.Errorf("access review: %w", err))
+		writeError(w, http.StatusBadGateway, err)
 		return nil, false
 	}
 	if !ok {
@@ -159,7 +197,7 @@ func (srv *Server) callRoute(rt *route) http.HandlerFunc {
 		c := rt.choose(r)
 		a, err := c.args(r)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err)
+			writeError(w, refusal(err), err)
 			return
 		}
 		t, ok := srv.admit(w, r, rt.sub, rt.verb)
@@ -174,14 +212,18 @@ func (srv *Server) callRoute(rt *route) http.HandlerFunc {
 	}
 }
 
+// write is PUT files: the body is the file. One write carries at most
+// baseline.MaxGuestRequest into the sandbox, and a larger body is refused
+// before it is read whole: the guest has no append, so a larger file
+// would be written in parts that another call could see half done.
 func (srv *Server) write(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
+	body, err := readBody(r, baseline.MaxGuestRequest)
+	var tl *tooLarge
+	if errors.As(err, &tl) {
+		err = &baseline.TooLargeError{Tool: baseline.ToolWrite}
 	}
-	if len(body) > maxBody {
-		writeError(w, http.StatusRequestEntityTooLarge, errors.New("the body is larger than 32 MiB"))
+	if err != nil {
+		writeError(w, refusal(err), err)
 		return
 	}
 	t, ok := srv.admit(w, r, subFiles, "update")
@@ -224,11 +266,13 @@ func (srv *Server) answer(w http.ResponseWriter, tool string, res baseline.Resul
 	var te *baseline.TimeoutError
 	switch {
 	case err == nil:
-	case errors.As(err, &ae):
-		writeError(w, http.StatusBadRequest, err)
-		return
+	// Before ArgError, which wraps it: arguments too large for the
+	// sandbox are 413, not 400.
 	case errors.As(err, &tl):
 		writeError(w, http.StatusRequestEntityTooLarge, err)
+		return
+	case errors.As(err, &ae):
+		writeError(w, http.StatusBadRequest, err)
 		return
 	case errors.As(err, &te):
 		writeError(w, http.StatusGatewayTimeout, fmt.Errorf("%s: %w", tool, err))

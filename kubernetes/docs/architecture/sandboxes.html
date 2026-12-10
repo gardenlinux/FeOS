@@ -208,9 +208,9 @@ declares them to a model itself.</figcaption>
   <tr><td><code>POST /expose</code> · <code>DELETE /expose/{port}</code></td><td><code>expose_port</code> · <code>unexpose_port</code></td><td><code>sandboxes/expose</code> create</td></tr>
 </table></div>
 <ul class="facts">
-  <li><b>A tool that ran is a 200</b>, whatever its exit code, which is a field of the answer. A token that the cluster does not know is a 401, a missing right a 403, no such sandbox a 404. A sandbox that is expired, failed or lost is a 409 with its phase and reason; one that did not come up in time a 503; a node or tool that failed a 502; a tool past its timeout (120 s unless the call says otherwise) a 504.</li>
+  <li><b>A tool that ran is a 200</b>, whatever its exit code, which is a field of the answer. A token that the cluster does not know is a 401, a missing right a 403, no such sandbox a 404. A sandbox that is expired, failed or lost is a 409 with its phase and reason; one that did not come up in time a 503; a node or tool that failed, or a review the cluster did not answer, a 502; a tool past its timeout (120 s unless the call says otherwise) a 504.</li>
   <li><b>The MCP server is stateless</b>, in the Streamable HTTP transport: one address is one sandbox, the token is reviewed on every request, and there is no session to lose. While a command runs, its output goes to a client that asked for progress, and the connection is kept from idling out.</li>
-  <li><b>A file travels as the request's body</b>, byte for byte and up to 32 MiB, never as a string inside JSON. A relative path starts at the sandbox's <code>workdir</code>.</li>
+  <li><b>A file travels as the request's body</b>, byte for byte and up to 4032 KiB, what one write carries into the sandbox, never as a string inside JSON. A relative path starts at the sandbox's <code>workdir</code>.</li>
 </ul>
 </section>
 

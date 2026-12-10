@@ -657,10 +657,11 @@ the lines to the cluster's logging (ADR 0072). The node is the same.
   half its life. The cluster reviews the token for the audience
   `feos-sink` (the review's audiences must hold it) and its user must be
   `system:serviceaccount:<namespace>:<name>`: 401 for a token the
-  cluster does not take for that audience, 403 for another account's,
-  400 for a bad request, 429 beyond ten certificates at once and one
-  every six minutes, 503 when the review fails. Without the flag the
-  route does not exist (404). The sink trusts the sandbox API by
+  cluster does not take for that audience (`WWW-Authenticate: Bearer
+  realm="feos-sink"`), 403 for another account's, 400 for a bad request,
+  429 beyond ten certificates at once and one every six minutes, 502 when
+  the review's call fails. Without the flag the route does not exist
+  (404). The sink trusts the sandbox API by
   `ca.crt` of the ConfigMap `feos-sandboxes-ca` in its namespace, and
   the nodes' certificates by the answer's `bundle`, as `ferun-sink` does
   (TLS 1.3, a client certificate with the one URI
