@@ -1120,7 +1120,13 @@ below the cgroup `--vms-cgroup` names; in a container with a cgroup
 namespace of its own, `/sys/fs/cgroup/vms/<id>` as the container sees it,
 below the container's cgroup. `feosd` creates the microVM's
 cgroup and enables `cpu` and `memory` in the cgroup they go below and in
-`vms/`, never above; the jailer only moves Firecracker into it. A cgroup
+`vms/`, never above, and starts the jailer in it, with clone3(2) and
+`CLONE_INTO_CGROUP`; the jailer is given no cgroup and changes none.
+Moving a process into a cgroup, by a write of its pid to `cgroup.procs`,
+waits for an RCU grace period, which took ~30 ms of every start. Where the
+kernel (before 5.7) or a seccomp filter refuses clone3, `feosd` logs it
+once and the jailer moves Firecracker into the cgroup, as before
+(`--parent-cgroup`). A cgroup
 whose children use controllers may hold no processes, so `feosd` moves
 into the leaf `feosd` of its cgroup, where systemd starts it already with
 `DelegateSubgroup=feosd`. Only the real root of the hierarchy may hold

@@ -16,7 +16,8 @@
 //! The VM's user also owns its TAP devices, which the VM service creates if
 //! they do not exist. The VM service readies a cgroup of the VM's own,
 //! `vms/<id>` below the cgroup feosd is given or the one `--vms-cgroup`
-//! names, and the jailer moves Firecracker into it. Outside the chroot,
+//! names, and starts the jailer in it (`spawn_in_cgroup`), or, where it
+//! cannot, has the jailer move Firecracker into it. Outside the chroot,
 //! `jail.json` records the user, the VM's share of the CPU, where the files
 //! come from and which TAP devices the VM service created, so that a start
 //! can link them again and a deletion can undo it all.
@@ -27,8 +28,11 @@ use nix::mount::{mount, umount2, MntFlags, MsFlags};
 use nix::sys::stat::{mknod, Mode, SFlag};
 use nix::unistd::{chown, Gid, Uid};
 use serde_json::{json, Value};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -93,9 +97,10 @@ pub fn cgroup(vm_id: &str) -> PathBuf {
     Path::new(CGROUP_ROOT).join(jailer_cgroup(vm_id))
 }
 
-/// Readies the VM's cgroup before a start, for the jailer to move
-/// Firecracker into. VMs share the CPU by `cpu_weight`, and the memory
-/// controller accounts each VM's memory, without a cap: where
+/// Readies the VM's cgroup before a start, for the jailer to start in
+/// (`spawn_in_cgroup`) or move Firecracker into. VMs share the CPU by
+/// `cpu_weight`, and the memory controller accounts each VM's memory,
+/// without a cap: where
 /// /var/lib/feos is a tmpfs, what the VM writes to its disks and its
 /// snapshot in there is charged to it, and a cap would kill the VM when its
 /// guest fills its disk. A VM from before cgroups, `cpu_weight` 0, gets
@@ -120,6 +125,184 @@ pub fn prepare_cgroup(vm_id: &str, cpu_weight: u64) -> io::Result<()> {
         write(parent.join("cgroup.subtree_control"), "+cpu +memory")?;
     }
     write(vm.join("cpu.weight"), &cpu_weight.to_string())
+}
+
+/// clone3(2)'s flags of linux/sched.h that `libc` lacks for musl.
+const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
+const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+
+/// Why `spawn_in_cgroup` started nothing.
+#[derive(Debug)]
+pub enum Spawn {
+    /// No process was made: clone3(2), or its CLONE_INTO_CGROUP, is
+    /// refused here (Linux before 5.7, a seccomp filter that answers
+    /// ENOSYS or EPERM), or what it takes does not open. Starting it as
+    /// before may work.
+    Refused(io::Error),
+    /// The process was made, and its exec failed.
+    Exec(io::Error),
+}
+
+/// Starts `program` with `args` in the cgroup `cgroup`, or in this
+/// process's with None, with `stdio` as its standard streams, in a session
+/// of its own, with SIGPIPE at its default and no signal blocked, as
+/// `std::process::Command` with setsid(2) before its exec starts a child.
+/// Returns the child's pid; the caller waits for it.
+///
+/// clone3(2) with CLONE_INTO_CGROUP makes the process in its cgroup. A
+/// write of its pid to the cgroup's `cgroup.procs` instead, as the jailer's
+/// `--parent-cgroup` does, takes the cgroups' threadgroup lock for writing,
+/// which waits for an RCU grace period: tens of milliseconds of every
+/// start of a microVM.
+pub fn spawn_in_cgroup(
+    program: &Path,
+    args: &[OsString],
+    cgroup: Option<&Path>,
+    stdio: [&File; 3],
+) -> Result<i32, Spawn> {
+    let c_string = |s: &OsStr| {
+        CString::new(s.as_bytes())
+            .map_err(|e| Spawn::Refused(io::Error::new(io::ErrorKind::InvalidInput, e)))
+    };
+    // Everything the child takes is made before it: between clone3 and
+    // exec it may not allocate.
+    let path = c_string(program.as_os_str())?;
+    let argv = std::iter::once(program.as_os_str())
+        .chain(args.iter().map(OsString::as_os_str))
+        .map(c_string)
+        .collect::<Result<Vec<_>, _>>()?;
+    let envp = std::env::vars_os()
+        .map(|(key, value)| {
+            let mut pair = key.into_vec();
+            pair.push(b'=');
+            pair.extend_from_slice(value.as_bytes());
+            c_string(OsStr::from_bytes(&pair))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let pointers = |strings: &[CString]| -> Vec<*const libc::c_char> {
+        strings
+            .iter()
+            .map(|s| s.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect()
+    };
+    let (argv_ptrs, envp_ptrs) = (pointers(&argv), pointers(&envp));
+    // Copies above the standard streams' numbers, so that no dup2 in the
+    // child overwrites the source of another.
+    let streams = stdio
+        .iter()
+        .map(|file| file.try_clone().map(OwnedFd::from))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Spawn::Refused)?;
+    let cgroup = cgroup
+        .map(|dir| {
+            nix::fcntl::open(
+                dir,
+                nix::fcntl::OFlag::O_RDONLY
+                    | nix::fcntl::OFlag::O_DIRECTORY
+                    | nix::fcntl::OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                let kind = io::Error::from(e).kind();
+                Spawn::Refused(io::Error::new(kind, format!("{}: {e}", dir.display())))
+            })
+        })
+        .transpose()?;
+    // A failed exec writes its errno here; a successful one closes it.
+    let (report, reported) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).map_err(|e| Spawn::Refused(e.into()))?;
+
+    // SAFETY: clone_args is plain data; all zeroes is a valid value.
+    let mut clone: libc::clone_args = unsafe { std::mem::zeroed() };
+    // The child runs none of this process's signal handlers before its
+    // exec: they are reset to their defaults.
+    clone.flags = CLONE_CLEAR_SIGHAND;
+    if let Some(cgroup) = &cgroup {
+        clone.flags |= CLONE_INTO_CGROUP;
+        clone.cgroup = cgroup.as_raw_fd() as u64;
+    }
+    clone.exit_signal = libc::SIGCHLD as u64;
+    // SAFETY: clone3 without CLONE_VM is a fork: the child has a copy of
+    // this thread alone and runs only `exec_child` until its exec, which
+    // calls async-signal-safe functions on what was made above.
+    let pid = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            &mut clone as *mut libc::clone_args,
+            std::mem::size_of::<libc::clone_args>(),
+        )
+    };
+    if pid == 0 {
+        // SAFETY: in the child, as above.
+        unsafe {
+            exec_child(
+                &path,
+                &argv_ptrs,
+                &envp_ptrs,
+                &streams,
+                reported.as_raw_fd(),
+            )
+        }
+    }
+    if pid < 0 {
+        return Err(Spawn::Refused(io::Error::last_os_error()));
+    }
+    let pid = pid as i32;
+    drop(reported);
+    let mut errno = [0u8; 4];
+    let read = loop {
+        match nix::unistd::read(&report, &mut errno) {
+            Err(nix::errno::Errno::EINTR) => continue,
+            read => break read,
+        }
+    };
+    if read != Ok(errno.len()) {
+        return Ok(pid);
+    }
+    // The child ended; the reaper, where one runs, takes its exit.
+    if !feos_utils::reaper::is_running() {
+        let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None);
+    }
+    Err(Spawn::Exec(io::Error::from_raw_os_error(
+        i32::from_ne_bytes(errno),
+    )))
+}
+
+/// The child of `spawn_in_cgroup` from clone3 to its exec, on what its
+/// parent made: async-signal-safe calls alone. A failure writes its errno
+/// to `report` and exits with 127.
+///
+/// # Safety
+///
+/// Only in the child of a clone3 without CLONE_VM, with valid
+/// NUL-terminated arrays `argv` and `envp`.
+unsafe fn exec_child(
+    path: &CStr,
+    argv: &[*const libc::c_char],
+    envp: &[*const libc::c_char],
+    stdio: &[OwnedFd],
+    report: RawFd,
+) -> ! {
+    // SAFETY: syscalls on descriptors and pointers that stay valid until
+    // the exec or the exit.
+    unsafe {
+        let mut unblocked: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut unblocked);
+        let ready = libc::setsid() >= 0
+            && libc::pthread_sigmask(libc::SIG_SETMASK, &unblocked, std::ptr::null_mut()) == 0
+            && libc::signal(libc::SIGPIPE, libc::SIG_DFL) != libc::SIG_ERR
+            && stdio
+                .iter()
+                .zip(0..)
+                .all(|(fd, to)| libc::dup2(fd.as_raw_fd(), to) == to);
+        if ready {
+            libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        }
+        let errno = nix::errno::Errno::last_raw().to_ne_bytes();
+        libc::write(report, errno.as_ptr().cast(), errno.len());
+        libc::_exit(127)
+    }
 }
 
 /// What `adopt` did.
@@ -581,6 +764,71 @@ mod tests {
         };
         fresh.write(&path).unwrap();
         assert_eq!(Manifest::read(&path).unwrap(), fresh);
+    }
+
+    /// Without a cgroup: what the child is given, and its failed exec.
+    /// Into a cgroup needs root, which `make test-pods` covers: the pods'
+    /// Firecracker is in its cgroup.
+    #[test]
+    fn a_spawned_child_gets_its_streams_a_session_and_default_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in");
+        fs::write(&input, b"line\n").unwrap();
+        let stdin = File::open(&input).unwrap();
+        let stdout = File::create(dir.path().join("out")).unwrap();
+        let stderr = File::create(dir.path().join("err")).unwrap();
+        // The shell's own /proc entries, by builtins: its session is the
+        // sixth field of its stat, and SIGPIPE is bit 13 of SigIgn, which
+        // this test binary sets, as Rust does.
+        let script = r#"
+            read -r line; echo "$line"
+            read -r stat < /proc/self/stat; set -- $stat; echo "$1 $6"
+            while read -r key value; do
+                [ "$key" = SigIgn: ] && echo "$value"
+            done < /proc/self/status
+            echo oops >&2; exit 3"#;
+        let args = ["-c", script].map(OsString::from);
+        let pid = spawn_in_cgroup(
+            Path::new("/bin/sh"),
+            &args,
+            None,
+            [&stdin, &stdout, &stderr],
+        )
+        .unwrap();
+        let status = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None).unwrap();
+        assert_eq!(
+            status,
+            nix::sys::wait::WaitStatus::Exited(nix::unistd::Pid::from_raw(pid), 3)
+        );
+        let out = fs::read_to_string(dir.path().join("out")).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "line");
+        assert_eq!(lines[1], format!("{pid} {pid}"), "a session of its own");
+        let ignored = u64::from_str_radix(lines[2], 16).unwrap();
+        assert_eq!(ignored & (1 << (libc::SIGPIPE - 1)), 0, "SIGPIPE ignored");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("err")).unwrap(),
+            "oops\n"
+        );
+
+        let missing = spawn_in_cgroup(
+            &dir.path().join("none"),
+            &[],
+            None,
+            [&stdin, &stdout, &stderr],
+        );
+        assert!(
+            matches!(&missing, Err(Spawn::Exec(e)) if e.kind() == io::ErrorKind::NotFound),
+            "{missing:?}"
+        );
+        // A cgroup that is not there makes no process.
+        let nowhere = spawn_in_cgroup(
+            Path::new("/bin/true"),
+            &[],
+            Some(&dir.path().join("cgroup")),
+            [&stdin, &stdout, &stderr],
+        );
+        assert!(matches!(nowhere, Err(Spawn::Refused(_))), "{nowhere:?}");
     }
 
     #[test]

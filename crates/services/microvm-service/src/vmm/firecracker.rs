@@ -57,18 +57,22 @@ use feos_proto::microvm::{
 };
 use feos_utils::pod_id::PodId;
 use log::{error, info, warn};
+use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal};
 use nix::sys::stat::Mode;
+use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::{self, Pid};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, SeekFrom};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -118,6 +122,10 @@ const VMM_LOG: &str = "vmm.log";
 const DATA_DISK: &str = "data";
 /// A volume in the jail, and its drive: `volume<N>`.
 const VOLUME_DISK: &str = "volume";
+
+/// Set once the jailer could not be started in a VM's cgroup, which is
+/// logged once.
+static CLONE_REFUSED: AtomicBool = AtomicBool::new(false);
 
 /// How a VMM process ended: its exit code, 128 + the signal when signalled,
 /// or `None` when it was not this process's child and the code is unknown.
@@ -273,12 +281,11 @@ impl FirecrackerAdapter {
         }
     }
 
-    /// Watches `pid` until it exits; `child` is its handle if this process
-    /// started it.
-    fn watch_process(&self, vm_id: &str, pid: i32, child: Option<Child>) -> ExitWatch {
+    /// Watches `pid` until it exits; `started` if this process started it.
+    fn watch_process(&self, vm_id: &str, pid: i32, started: bool) -> ExitWatch {
         let (tx, rx) = watch::channel(None);
         tokio::spawn(async move {
-            let exit = wait_for_exit(pid, child).await;
+            let exit = wait_for_exit(pid, started).await;
             let _ = tx.send(Some(exit));
         });
         self.exits().insert(vm_id.to_string(), rx.clone());
@@ -293,7 +300,7 @@ impl FirecrackerAdapter {
         }
         match read_pid(vm_id) {
             Some(pid) if self.is_vmm_process(vm_id, pid.into()) => {
-                Ok(self.watch_process(vm_id, pid, None))
+                Ok(self.watch_process(vm_id, pid, false))
             }
             _ => Err(VmmError::VmNotFound(vm_id.to_string())),
         }
@@ -591,17 +598,22 @@ async fn stalled(memory: PathBuf, poll: Duration, stall: Duration) {
     }
 }
 
-async fn wait_for_exit(pid: i32, child: Option<Child>) -> Exit {
+async fn wait_for_exit(pid: i32, started: bool) -> Exit {
     if feos_utils::reaper::is_running() && is_child(pid) {
         // The reaper owns waitpid in this process.
         return Some(feos_utils::reaper::wait_for_exit(pid).await);
     }
-    if let Some(mut child) = child {
-        return tokio::task::spawn_blocking(move || child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .map(exit_code);
+    if started {
+        return tokio::task::spawn_blocking(move || loop {
+            match waitpid(Pid::from_raw(pid), None) {
+                Err(Errno::EINTR) => continue,
+                waited => return waited,
+            }
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(exit_code);
     }
     // Started before this service: not a child it can wait for.
     while process_exists(pid) {
@@ -610,11 +622,12 @@ async fn wait_for_exit(pid: i32, child: Option<Child>) -> Exit {
     None
 }
 
-fn exit_code(status: ExitStatus) -> i32 {
-    status
-        .code()
-        .or_else(|| status.signal().map(|signal| 128 + signal))
-        .unwrap_or(-1)
+fn exit_code(status: WaitStatus) -> i32 {
+    match status {
+        WaitStatus::Exited(_, code) => code,
+        WaitStatus::Signaled(_, signal, _) => 128 + signal as i32,
+        _ => -1,
+    }
 }
 
 fn process_exists(pid: i32) -> bool {
@@ -936,57 +949,89 @@ impl FirecrackerAdapter {
             .open(&vmm_log_path)
             .map_err(internal("open the VMM log"))?;
         let log_offset = vmm_log.metadata().map(|m| m.len()).unwrap_or(0);
-        let stderr = vmm_log.try_clone().map_err(internal("open the VMM log"))?;
 
         // The jailer becomes Firecracker: the same process, with the same
         // standard streams. It passes the ID on.
-        let mut command = Command::new(&vmm.jailer);
-        command
-            .arg("--id")
-            .arg(vm_id)
-            .arg("--exec-file")
-            .arg(&vmm.firecracker)
-            .args(["--uid", &uid, "--gid", &uid])
-            .arg("--chroot-base-dir")
-            .arg(VM_DIR)
-            // With no --cgroup values, the jailer moves into this cgroup
-            // and changes nothing else.
-            .args(["--cgroup-version", "2"])
-            .arg("--parent-cgroup")
-            .arg(jail::jailer_cgroup(vm_id))
-            .arg("--")
-            .args(["--api-sock", &format!("/{API_SOCKET}")]);
+        let mut jailer: Vec<OsString> = ["--id", vm_id, "--exec-file"].map(OsString::from).into();
+        jailer.push(vmm.firecracker.clone().into());
+        jailer.extend(
+            ["--uid", &uid, "--gid", &uid, "--chroot-base-dir", VM_DIR].map(OsString::from),
+        );
+        let mut firecracker: Vec<OsString> =
+            vec!["--api-sock".into(), format!("/{API_SOCKET}").into()];
         if let Some(config) = config {
-            command.arg("--config-file").arg(config);
+            firecracker.extend(["--config-file", config].map(OsString::from));
             // The metadata is in the store before the guest boots.
             if dir.join(METADATA).exists() {
-                command.arg("--metadata").arg(format!("/{METADATA}"));
+                firecracker.extend(["--metadata".into(), format!("/{METADATA}").into()]);
             }
         }
-        command
-            .args(["--log-path", &format!("/{VMM_LOG}")])
-            .stdin(console_in)
-            .stdout(serial)
-            .stderr(stderr);
-        // SAFETY: setsid is async-signal-safe, and so is the closure: nix's
-        // conversion of its Errno into an io::Error allocates nothing, where
-        // io::Error::other would allocate in the forked child, whose
-        // allocator lock another thread may have held. Its own session keeps
-        // the VMM away from signals for this process's terminal.
-        unsafe {
-            command.pre_exec(|| {
-                unistd::setsid()?;
-                Ok(())
-            });
+        firecracker.extend(["--log-path".into(), format!("/{VMM_LOG}").into()]);
+
+        // Made in the VM's cgroup, the jailer is given none: moving into it
+        // again would wait for an RCU grace period, as moving there does.
+        // Where it cannot be made there, it moves.
+        let mut spawned = None;
+        if manifest.cpu_weight > 0 {
+            let args = [jailer.clone(), vec!["--".into()], firecracker.clone()].concat();
+            let cgroup = jail::cgroup(vm_id);
+            match jail::spawn_in_cgroup(
+                &vmm.jailer,
+                &args,
+                Some(&cgroup),
+                [&console_in, &serial, &vmm_log],
+            ) {
+                Ok(pid) => spawned = Some(pid),
+                Err(jail::Spawn::Exec(e)) => {
+                    return Err(VmmError::ProcessSpawnFailed(format!(
+                        "{}: {e}",
+                        vmm.jailer.display()
+                    )))
+                }
+                Err(jail::Spawn::Refused(e)) => {
+                    if !CLONE_REFUSED.swap(true, Ordering::Relaxed) {
+                        warn!("FirecrackerAdapter ({vm_id}): The jailer cannot start in the VM's cgroup, and moves there, which takes longer: {e}");
+                    }
+                }
+            }
         }
-        // A std child: in FeOS the reaper owns waitpid, and a tokio child
-        // would race it.
-        let child = command
-            .spawn()
-            .map_err(|e| VmmError::ProcessSpawnFailed(format!("{}: {e}", vmm.jailer.display())))?;
-        // The jailer records the pid in the jail.
-        let pid = child.id() as i32;
-        let exit = self.watch_process(vm_id, pid, Some(child));
+        let pid = match spawned {
+            Some(pid) => pid,
+            None => {
+                let mut command = Command::new(&vmm.jailer);
+                command
+                    .args(&jailer)
+                    // With no --cgroup values, the jailer moves into this
+                    // cgroup and changes nothing else.
+                    .args(["--cgroup-version", "2"])
+                    .arg("--parent-cgroup")
+                    .arg(jail::jailer_cgroup(vm_id))
+                    .arg("--")
+                    .args(&firecracker)
+                    .stdin(console_in)
+                    .stdout(serial)
+                    .stderr(vmm_log);
+                // SAFETY: setsid is async-signal-safe, and so is the closure: nix's
+                // conversion of its Errno into an io::Error allocates nothing, where
+                // io::Error::other would allocate in the forked child, whose
+                // allocator lock another thread may have held. Its own session keeps
+                // the VMM away from signals for this process's terminal.
+                unsafe {
+                    command.pre_exec(|| {
+                        unistd::setsid()?;
+                        Ok(())
+                    });
+                }
+                // A std child: in FeOS the reaper owns waitpid, and a tokio child
+                // would race it.
+                let child = command.spawn().map_err(|e| {
+                    VmmError::ProcessSpawnFailed(format!("{}: {e}", vmm.jailer.display()))
+                })?;
+                // The jailer records the pid in the jail.
+                child.id() as i32
+            }
+        };
+        let exit = self.watch_process(vm_id, pid, true);
         info!("FirecrackerAdapter ({vm_id}): Started Firecracker (pid {pid})");
         Ok(Spawned {
             pid,
@@ -1084,6 +1129,7 @@ impl Hypervisor for FirecrackerAdapter {
             "FirecrackerAdapter ({vm_id}): Booting with {}",
             booted.firecracker.display()
         );
+        let spawned = Instant::now();
         let mut vmm = self.spawn(vm_id, &booted, Some(&format!("/{CONFIG}")))?;
         let api = api_socket(vm_id);
         let booted = async {
@@ -1097,6 +1143,12 @@ impl Hypervisor for FirecrackerAdapter {
             }
         };
         vmm.wait(booted, "boot the VM").await?;
+        // The jailer's start, Firecracker's configuration and its load of
+        // the kernel, as the next poll saw them.
+        info!(
+            "FirecrackerAdapter ({vm_id}): The VM runs, {} ms after the jailer's start",
+            spawned.elapsed().as_millis()
+        );
         Ok(vmm.pid.into())
     }
 
@@ -1902,8 +1954,9 @@ mod tests {
         let child = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = child.id() as i32;
         let (tx, exit) = watch::channel(None);
+        drop(child);
         tokio::spawn(async move {
-            let _ = tx.send(Some(wait_for_exit(pid, Some(child)).await));
+            let _ = tx.send(Some(wait_for_exit(pid, true).await));
         });
         (pid, exit)
     }
