@@ -646,8 +646,8 @@ the lines to the cluster's logging (ADR 0072). The node is the same.
   `feos-authn`'s requests). There is no `ferun.project`: FeRun's sink
   would refuse these streams.
 - **Identity**: `--sink-service-account=<namespace>/<name>` names the one
-  service account whose pods get the sink's certificate at the door,
-  `POST https://feos-door.<installation namespace>.svc/v1/service-certificates`,
+  service account whose pods get the sink's certificate at the sandbox
+  API, `POST https://feos-sandbox-api.<installation namespace>.svc/v1/service-certificates`,
   with `Authorization: Bearer <a projected token of that account for the
   audience feos-sink>` and `{"csr": "<PEM CERTIFICATE REQUEST>"}` (an
   Ed25519 or ECDSA P-256 key) →
@@ -660,10 +660,11 @@ the lines to the cluster's logging (ADR 0072). The node is the same.
   cluster does not take for that audience, 403 for another account's,
   400 for a bad request, 429 beyond ten certificates at once and one
   every six minutes, 503 when the review fails. Without the flag the
-  route does not exist (404). The sink trusts the door by `ca.crt` of
-  the ConfigMap `feos-sandboxes-ca` in its namespace, and the nodes'
-  certificates by the answer's `bundle`, as `ferun-sink` does (TLS 1.3,
-  a client certificate with the one URI `spiffe://<td>/node/<name>`).
+  route does not exist (404). The sink trusts the sandbox API by
+  `ca.crt` of the ConfigMap `feos-sandboxes-ca` in its namespace, and
+  the nodes' certificates by the answer's `bundle`, as `ferun-sink` does
+  (TLS 1.3, a client certificate with the one URI
+  `spiffe://<td>/node/<name>`).
 - **What the sink owes the node**: an Export answered once its lines
   are kept, `UNAVAILABLE` (or any code but `RESOURCE_EXHAUSTED`) for one
   it cannot keep now, which the node sends again; `RESOURCE_EXHAUSTED`

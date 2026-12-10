@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package door
+package sandboxapi
 
 import (
 	"context"
@@ -19,16 +19,17 @@ import (
 	"github.com/gardenlinux/feos/go/pki"
 )
 
-// ID is the door's SPIFFE ID in the trust domain td (ADR 0071): the URI
-// of the certificate it presents at the entrance, which a client's proxy
-// expects, and the By of ClientCertHeader.
-func ID(td string) string { return "spiffe://" + td + "/feos/door" }
+// ID is the sandbox API's SPIFFE ID in the trust domain td (ADR 0071): the
+// URI of the certificate it presents at the entrance, which a client's
+// proxy expects, and the By of ClientCertHeader.
+func ID(td string) string { return "spiffe://" + td + "/feos/sandbox-api" }
 
-// Cert keeps the door's certificate for the entrance current (ADR 0071):
-// the door's ID, a P-256 key, issued by the installation's issuer as a
-// pod's certificate is, and no DNS name, since the issuer gives a pod
-// none in the control plane's domain, where the entrance's Service is. A
-// client verifies the door by its ID, as a mesh's proxy does.
+// Cert keeps the sandbox API's certificate for the entrance current (ADR
+// 0071): the sandbox API's ID, a P-256 key, issued by the installation's
+// issuer as a pod's certificate is, and no DNS name, since the issuer
+// gives a pod none in the control plane's domain, where the entrance's
+// Service is. A client verifies the sandbox API by its ID, as a mesh's
+// proxy does.
 //
 // The key is made in memory and lives as long as its certificate: every
 // renewal makes a new one. Nothing pins it, it never leaves the process,
@@ -45,8 +46,8 @@ type Cert struct {
 	retry time.Duration
 }
 
-// NewCert issues the door's first certificate, valid for ttl, and fails
-// when the issuer refuses it; Run keeps it current.
+// NewCert issues the sandbox API's first certificate, valid for ttl, and
+// fails when the issuer refuses it; Run keeps it current.
 func NewCert(iss *pki.Issuer, ttl time.Duration, log *slog.Logger) (*Cert, error) {
 	if iss == nil {
 		return nil, errors.New("no issuer")
@@ -61,7 +62,7 @@ func NewCert(iss *pki.Issuer, ttl time.Duration, log *slog.Logger) (*Cert, error
 	return c, nil
 }
 
-// ID is the door's SPIFFE ID, which its certificate carries.
+// ID is the sandbox API's SPIFFE ID, which its certificate carries.
 func (c *Cert) ID() string { return ID(c.iss.TrustDomain()) }
 
 // GetCertificate is tls.Config's GetCertificate: the current certificate,
@@ -69,7 +70,7 @@ func (c *Cert) ID() string { return ID(c.iss.TrustDomain()) }
 func (c *Cert) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	cur := c.cur.Load()
 	if cur == nil {
-		return nil, errors.New("no certificate of the door")
+		return nil, errors.New("no certificate of the sandbox API")
 	}
 	return cur, nil
 }
@@ -87,11 +88,11 @@ func (c *Cert) Run(ctx context.Context) error {
 		case <-t.C:
 		}
 		if err := c.renew(); err != nil {
-			c.log.Error("renew the door's certificate", "err", err, "retry", c.retry)
+			c.log.Error("renew the sandbox API's certificate", "err", err, "retry", c.retry)
 			t.Reset(c.retry)
 			continue
 		}
-		c.log.Info("renewed the door's certificate", "id", c.ID(), "notAfter", c.cur.Load().Leaf.NotAfter)
+		c.log.Info("renewed the sandbox API's certificate", "id", c.ID(), "notAfter", c.cur.Load().Leaf.NotAfter)
 		t.Reset(c.untilRenewal())
 	}
 }
@@ -102,12 +103,12 @@ func (c *Cert) renew() error {
 		return err
 	}
 	td := c.iss.TrustDomain()
-	csr, err := pki.CreateCSR(key, td+"/door")
+	csr, err := pki.CreateCSR(key, td+"/sandbox-api")
 	if err != nil {
 		return err
 	}
 	issued, leaf, err := c.iss.IssuePodOfKeyType(csr, podv1.IdentityKeyType_IDENTITY_KEY_TYPE_ECDSA_P256, ID(td),
-		pkix.Name{CommonName: td + "/door"}, nil, c.ttl)
+		pkix.Name{CommonName: td + "/sandbox-api"}, nil, c.ttl)
 	if err != nil {
 		return err
 	}

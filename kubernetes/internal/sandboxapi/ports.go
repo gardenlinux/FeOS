@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package door
+package sandboxapi
 
 import (
 	"bufio"
@@ -19,14 +19,14 @@ import (
 )
 
 // upgradeProtocol is the Upgrade a port forward asks for: after the
-// door's 101, the connection is a pipe to the port on the sandbox's
-// loopback (FeOS's PortForwardService).
+// sandbox API's 101, the connection is a pipe to the port on the
+// sandbox's loopback (FeOS's PortForwardService).
 const upgradeProtocol = "feos-portforward"
 
 // port forwards one connection to a port in the sandbox, for a person who
 // looks at what an agent built (ADR 0070). The connection keeps the
 // sandbox awake while it is open.
-func (d *Door) port(w http.ResponseWriter, r *http.Request) {
+func (srv *Server) port(w http.ResponseWriter, r *http.Request) {
 	port, err := strconv.ParseUint(r.PathValue("port"), 10, 16)
 	if err != nil || port == 0 {
 		writeError(w, http.StatusBadRequest, errors.New("the port is 1 to 65535"))
@@ -36,11 +36,11 @@ func (d *Door) port(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUpgradeRequired, fmt.Errorf("a port forward is an HTTP/1.1 Upgrade: %s", upgradeProtocol))
 		return
 	}
-	t, ok := d.admit(w, r, subPortForward, "create")
+	t, ok := srv.admit(w, r, subPortForward, "create")
 	if !ok {
 		return
 	}
-	defer d.Sandboxes.End(t.key)
+	defer srv.Sandboxes.End(t.key)
 	ctx := metadata.AppendToOutgoingContext(r.Context(), "feos-pod-id", t.t.PodID)
 	st, err := portforwardv1.NewPortForwardServiceClient(t.t.Conn).Forward(ctx)
 	if err == nil {
@@ -72,7 +72,7 @@ func (d *Door) port(w http.ResponseWriter, r *http.Request) {
 	if err := rw.Flush(); err != nil {
 		return
 	}
-	d.Records.Info("portforward", "kind", "portforward", "caller", t.caller.name(), "namespace", t.key.Namespace,
+	srv.Records.Info("portforward", "kind", "portforward", "caller", t.caller.name(), "namespace", t.key.Namespace,
 		"sandbox", t.key.Name, "pod", t.t.PodID, "port", port)
 	var wg sync.WaitGroup
 	wg.Add(1)

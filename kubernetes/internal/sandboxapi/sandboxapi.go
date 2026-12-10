@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package door is where sandboxes are used (ADR 0070): a
-// sandbox's address under /v1/namespaces/{namespace}/sandboxes/{name},
-// FeOS's tool baseline there as REST routes and as an MCP server, each
-// call admitted by the cluster's token review and access review, carried
-// over the control plane's connection to the sandbox's node.
-package door
+// Package sandboxapi is the sandbox API, where sandboxes are used (ADR
+// 0070): a sandbox's address under
+// /v1/namespaces/{namespace}/sandboxes/{name}, FeOS's tool baseline there
+// as REST routes and as an MCP server, each call admitted by the cluster's
+// token review and access review, carried over the control plane's
+// connection to the sandbox's node.
+package sandboxapi
 
 import (
 	"context"
@@ -33,8 +34,8 @@ import (
 	"github.com/gardenlinux/feos/kubernetes/internal/sink"
 )
 
-// Door serves the calls.
-type Door struct {
+// Server serves the calls.
+type Server struct {
 	Kube      kubernetes.Interface
 	Sandboxes *sandbox.Reconciler
 	// Audience is the audience a caller's token must be for.
@@ -48,39 +49,39 @@ type Door struct {
 	// Records gets a line per call (ADR 0070).
 	Records *slog.Logger
 	// Sink issues the installation's sink its certificate (ADR 0072);
-	// nil: the door issues none.
+	// nil: the sandbox API issues none.
 	Sink http.Handler
 
 	auth *auth
 }
 
-// Handler is the door's HTTP handler.
-func (d *Door) Handler() http.Handler {
-	d.auth = &auth{kube: d.Kube, audience: d.Audience, callers: map[string]caller{}, rights: map[string]rightAnswer{}}
-	if d.WakeTimeout == 0 {
-		d.WakeTimeout = 3 * time.Minute
+// Handler is the sandbox API's HTTP handler.
+func (srv *Server) Handler() http.Handler {
+	srv.auth = &auth{kube: srv.Kube, audience: srv.Audience, callers: map[string]caller{}, rights: map[string]rightAnswer{}}
+	if srv.WakeTimeout == 0 {
+		srv.WakeTimeout = 3 * time.Minute
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	mux.HandleFunc("GET /v1/tools", d.listTools)
+	mux.HandleFunc("GET /v1/tools", srv.listTools)
 	b := "/v1/namespaces/{namespace}/sandboxes/{name}"
-	mux.HandleFunc("POST "+b+"/exec", d.route(subExec, "create", baseline.ToolBash, bodyArgs))
-	mux.HandleFunc("GET "+b+"/files/{path...}", d.route(subFiles, "get", baseline.ToolRead, readArgs))
-	mux.HandleFunc("PUT "+b+"/files/{path...}", d.write)
-	mux.HandleFunc("PATCH "+b+"/files/{path...}", d.route(subFiles, "update", baseline.ToolEdit, editArgs))
-	mux.HandleFunc("GET "+b+"/dirs/{path...}", d.route(subFiles, "get", baseline.ToolLs, dirArgs))
-	mux.HandleFunc("GET "+b+"/search", d.search)
-	mux.HandleFunc("POST "+b+"/fetch", d.route(subExec, "create", baseline.ToolWebfetch, bodyArgs))
-	mux.HandleFunc("GET "+b+"/processes", d.route(subExec, "create", baseline.ToolProcessList, noArgs))
-	mux.HandleFunc("POST "+b+"/processes", d.route(subExec, "create", baseline.ToolProcessStart, bodyArgs))
-	mux.HandleFunc("GET "+b+"/processes/{id}/logs", d.route(subExec, "create", baseline.ToolProcessLogs, logsArgs))
-	mux.HandleFunc("DELETE "+b+"/processes/{id}", d.route(subExec, "create", baseline.ToolProcessStop, idArgs))
-	mux.Handle(b+"/mcp", d.mcp())
-	mux.HandleFunc("GET "+b+"/ports/{port}", d.port)
-	mux.HandleFunc("POST "+b+"/expose", d.expose)
-	mux.HandleFunc("DELETE "+b+"/expose/{port}", d.unexpose)
-	if d.Sink != nil {
-		mux.Handle("POST "+sink.Path, d.Sink)
+	mux.HandleFunc("POST "+b+"/exec", srv.route(subExec, "create", baseline.ToolBash, bodyArgs))
+	mux.HandleFunc("GET "+b+"/files/{path...}", srv.route(subFiles, "get", baseline.ToolRead, readArgs))
+	mux.HandleFunc("PUT "+b+"/files/{path...}", srv.write)
+	mux.HandleFunc("PATCH "+b+"/files/{path...}", srv.route(subFiles, "update", baseline.ToolEdit, editArgs))
+	mux.HandleFunc("GET "+b+"/dirs/{path...}", srv.route(subFiles, "get", baseline.ToolLs, dirArgs))
+	mux.HandleFunc("GET "+b+"/search", srv.search)
+	mux.HandleFunc("POST "+b+"/fetch", srv.route(subExec, "create", baseline.ToolWebfetch, bodyArgs))
+	mux.HandleFunc("GET "+b+"/processes", srv.route(subExec, "create", baseline.ToolProcessList, noArgs))
+	mux.HandleFunc("POST "+b+"/processes", srv.route(subExec, "create", baseline.ToolProcessStart, bodyArgs))
+	mux.HandleFunc("GET "+b+"/processes/{id}/logs", srv.route(subExec, "create", baseline.ToolProcessLogs, logsArgs))
+	mux.HandleFunc("DELETE "+b+"/processes/{id}", srv.route(subExec, "create", baseline.ToolProcessStop, idArgs))
+	mux.Handle(b+"/mcp", srv.mcp())
+	mux.HandleFunc("GET "+b+"/ports/{port}", srv.port)
+	mux.HandleFunc("POST "+b+"/expose", srv.expose)
+	mux.HandleFunc("DELETE "+b+"/expose/{port}", srv.unexpose)
+	if srv.Sink != nil {
+		mux.Handle("POST "+sink.Path, srv.Sink)
 	}
 	return mux
 }
@@ -162,7 +163,7 @@ func idArgs(r *http.Request) (json.RawMessage, error) {
 }
 
 // search is rg for content (the default) and fd for names.
-func (d *Door) search(w http.ResponseWriter, r *http.Request) {
+func (srv *Server) search(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	b := func(n string) bool { v, _ := strconv.ParseBool(q.Get(n)); return v }
 	lim, err := queryInt(r, "limit")
@@ -171,7 +172,7 @@ func (d *Door) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if q.Get("kind") == "name" {
-		d.route(subFiles, "get", baseline.ToolFd, func(*http.Request) (json.RawMessage, error) {
+		srv.route(subFiles, "get", baseline.ToolFd, func(*http.Request) (json.RawMessage, error) {
 			return json.Marshal(baseline.FdParams{Pattern: q.Get("q"), Path: q.Get("path"), Glob: b("glob"), Limit: lim})
 		})(w, r)
 		return
@@ -181,7 +182,7 @@ func (d *Door) search(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	d.route(subFiles, "get", baseline.ToolRg, func(*http.Request) (json.RawMessage, error) {
+	srv.route(subFiles, "get", baseline.ToolRg, func(*http.Request) (json.RawMessage, error) {
 		return json.Marshal(baseline.RgParams{Pattern: q.Get("q"), Path: q.Get("path"), Glob: q.Get("glob"),
 			IgnoreCase: b("ignoreCase"), Literal: b("literal"), Context: ctxLines, Limit: lim})
 	})(w, r)
@@ -196,16 +197,16 @@ type target struct {
 
 // admit authenticates and authorizes a call, and wakes its sandbox. It
 // writes the answer itself when it fails.
-func (d *Door) admit(w http.ResponseWriter, r *http.Request, sub, verb string) (*target, bool) {
+func (srv *Server) admit(w http.ResponseWriter, r *http.Request, sub, verb string) (*target, bool) {
 	ctx := r.Context()
 	key := types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
-	c, err := d.auth.authenticate(ctx, bearer(r))
+	c, err := srv.auth.authenticate(ctx, bearer(r))
 	if err != nil {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="sandbox.feos.neonephos.org"`)
 		writeError(w, http.StatusUnauthorized, err)
 		return nil, false
 	}
-	ok, err := d.auth.may(ctx, c, key.Namespace, key.Name, sub, verb)
+	ok, err := srv.auth.may(ctx, c, key.Namespace, key.Name, sub, verb)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, fmt.Errorf("access review: %w", err))
 		return nil, false
@@ -216,21 +217,21 @@ func (d *Door) admit(w http.ResponseWriter, r *http.Request, sub, verb string) (
 	}
 	// The call counts from here: the sandbox is not paused between its
 	// waking and the call. The caller ends it.
-	d.Sandboxes.Begin(key)
-	t, code, err := d.wake(ctx, key, c)
+	srv.Sandboxes.Begin(key)
+	t, code, err := srv.wake(ctx, key, c)
 	if err != nil {
-		d.Sandboxes.End(key)
+		srv.Sandboxes.End(key)
 		writeError(w, code, err)
 		return nil, false
 	}
 	return t, true
 }
 
-func (d *Door) wake(ctx context.Context, key types.NamespacedName, c caller) (*target, int, error) {
-	wctx, cancel := context.WithTimeout(ctx, d.WakeTimeout)
+func (srv *Server) wake(ctx context.Context, key types.NamespacedName, c caller) (*target, int, error) {
+	wctx, cancel := context.WithTimeout(ctx, srv.WakeTimeout)
 	defer cancel()
 	start := time.Now()
-	s, err := d.Sandboxes.Wake(wctx, key)
+	s, err := srv.Sandboxes.Wake(wctx, key)
 	if s != nil {
 		metrics.WakeSeconds.WithLabelValues(string(s.Status.Phase)).Observe(time.Since(start).Seconds())
 	}
@@ -242,33 +243,33 @@ func (d *Door) wake(ctx context.Context, key types.NamespacedName, c caller) (*t
 	case err != nil:
 		return nil, http.StatusServiceUnavailable, err
 	}
-	conn, err := d.Sandboxes.Target(ctx, s)
+	conn, err := srv.Sandboxes.Target(ctx, s)
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("the sandbox's node: %w", err)
 	}
 	return &target{key: key, caller: c, t: baseline.Target{Conn: conn, PodID: s.Status.PodID, Workdir: s.Status.Resolved.Workdir}}, 0, nil
 }
 
-func (d *Door) route(sub, verb, tool string, args argsFunc) http.HandlerFunc {
+func (srv *Server) route(sub, verb, tool string, args argsFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		a, err := args(r)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		t, ok := d.admit(w, r, sub, verb)
+		t, ok := srv.admit(w, r, sub, verb)
 		if !ok {
 			return
 		}
 		start := time.Now()
 		res, err := baseline.Call(r.Context(), t.t, tool, a, nil)
-		d.Sandboxes.End(t.key)
-		d.record(t, tool, a, res, err, start)
-		d.answer(w, tool, res, err)
+		srv.Sandboxes.End(t.key)
+		srv.record(t, tool, a, res, err, start)
+		srv.answer(w, tool, res, err)
 	}
 }
 
-func (d *Door) write(w http.ResponseWriter, r *http.Request) {
+func (srv *Server) write(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -278,16 +279,16 @@ func (d *Door) write(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, errors.New("the body is larger than 32 MiB"))
 		return
 	}
-	t, ok := d.admit(w, r, subFiles, "update")
+	t, ok := srv.admit(w, r, subFiles, "update")
 	if !ok {
 		return
 	}
 	start := time.Now()
 	res, err := baseline.Write(r.Context(), t.t, filePath(r), body)
-	d.Sandboxes.End(t.key)
+	srv.Sandboxes.End(t.key)
 	a, _ := json.Marshal(map[string]any{"path": filePath(r), "bytes": len(body)})
-	d.record(t, baseline.ToolWrite, a, res, err, start)
-	d.answer(w, baseline.ToolWrite, res, err)
+	srv.record(t, baseline.ToolWrite, a, res, err, start)
+	srv.answer(w, baseline.ToolWrite, res, err)
 }
 
 type answer struct {
@@ -305,7 +306,7 @@ type imageA struct {
 }
 
 // answer: a tool that ran is a 200, whatever its exit code (ADR 0070).
-func (d *Door) answer(w http.ResponseWriter, tool string, res baseline.Result, err error) {
+func (srv *Server) answer(w http.ResponseWriter, tool string, res baseline.Result, err error) {
 	var ae *baseline.ArgError
 	var tl *baseline.TooLargeError
 	var te *baseline.TimeoutError
@@ -334,7 +335,7 @@ func (d *Door) answer(w http.ResponseWriter, tool string, res baseline.Result, e
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (d *Door) listTools(w http.ResponseWriter, _ *http.Request) {
+func (srv *Server) listTools(w http.ResponseWriter, _ *http.Request) {
 	type spec struct {
 		Name        string          `json:"name"`
 		Description string          `json:"description"`
@@ -347,20 +348,20 @@ func (d *Door) listTools(w http.ResponseWriter, _ *http.Request) {
 	// The integration's own: a sandbox's MCP server offers them to callers
 	// with sandboxes/expose (ADR 0070), unless the sandbox's spec denies
 	// exposing by call (ADR 0070).
-	if d.PortDomain != "" {
+	if srv.PortDomain != "" {
 		out = append(out, spec{"expose_port", exposeText, exposeSchema}, spec{"unexpose_port", unexposeText, exposeSchema})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tools": out})
 }
 
-// record is the door's line per call (ADR 0070).
-func (d *Door) record(t *target, tool string, args json.RawMessage, res baseline.Result, err error, start time.Time) {
+// record is the sandbox API's line per call (ADR 0070).
+func (srv *Server) record(t *target, tool string, args json.RawMessage, res baseline.Result, err error, start time.Time) {
 	call := sandbox.Call{Tool: tool, What: callWhat(tool, args), Caller: t.caller.name(),
 		Failed: err != nil, ExitCode: res.ExitCode, Duration: time.Since(start)}
 	if err != nil {
 		call.Err = err.Error()
 	}
-	d.Sandboxes.Called(t.key, call)
+	srv.Sandboxes.Called(t.key, call)
 	outcome := "ok"
 	switch {
 	case err != nil:
@@ -380,7 +381,7 @@ func (d *Door) record(t *target, tool string, args json.RawMessage, res baseline
 	} else {
 		attrs = append(attrs, "exitCode", res.ExitCode)
 	}
-	d.Records.Info("call", attrs...)
+	srv.Records.Info("call", attrs...)
 }
 
 func cut(s string, n int) string {

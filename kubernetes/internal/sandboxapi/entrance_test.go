@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package door
+package sandboxapi
 
 import (
 	"bufio"
@@ -138,7 +138,7 @@ type entrance struct {
 	records *lockedBuffer
 }
 
-// startEntrance serves the entrance with a door's certificate of a
+// startEntrance serves the entrance with a sandbox API's certificate of a
 // throwaway installation CA, for one sandbox whose port 8080 names
 // frontend as its client. The sandbox has expired: a request that wakes
 // it is answered 409, so a refusal (403) shows that it was not woken.
@@ -176,13 +176,13 @@ func startEntrance(t *testing.T, roots *x509.CertPool) *entrance {
 
 	e := &entrance{issuer: iss, by: cert.ID(), records: &lockedBuffer{}}
 	e.roots.Store(roots)
-	d := &Door{Sandboxes: &sandbox.Reconciler{C: c, API: c, Log: slog.New(slog.DiscardHandler)},
+	api := &Server{Sandboxes: &sandbox.Reconciler{C: c, API: c, Log: slog.New(slog.DiscardHandler)},
 		WakeTimeout: 5 * time.Second, Log: slog.New(slog.DiscardHandler), Records: slog.New(slog.NewJSONHandler(e.records, nil))}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := EntranceServer("", d.Entrance("entrance.example", e.by), cert.GetCertificate,
+	srv := EntranceServer("", api.Entrance("entrance.example", e.by), cert.GetCertificate,
 		func(context.Context) (*x509.CertPool, error) { return e.roots.Load(), nil })
 	srv.ErrorLog = log.New(io.Discard, "", 0)
 	go func() { _ = srv.ServeTLS(ln, "", "") }()
@@ -191,17 +191,17 @@ func startEntrance(t *testing.T, roots *x509.CertPool) *entrance {
 	return e
 }
 
-// tlsConfig is a client's TLS for the entrance, which verifies the door
-// as a mesh's proxy does: by the installation's roots and the door's ID,
-// not by a DNS name.
+// tlsConfig is a client's TLS for the entrance, which verifies the sandbox
+// API as a mesh's proxy does: by the installation's roots and the sandbox
+// API's ID, not by a DNS name.
 func (e *entrance) tlsConfig(certs ...tls.Certificate) *tls.Config {
 	return &tls.Config{Certificates: certs, ServerName: "entrance.example",
-		InsecureSkipVerify: true, VerifyConnection: verifyDoor(e.issuer.Bundle(), e.by)}
+		InsecureSkipVerify: true, VerifyConnection: verifyServer(e.issuer.Bundle(), e.by)}
 }
 
-// verifyDoor verifies a server's chain by roots and its leaf's one URI as
+// verifyServer verifies a server's chain by roots and its leaf's one URI as
 // id, and names no DNS name.
-func verifyDoor(roots *x509.CertPool, id string) func(tls.ConnectionState) error {
+func verifyServer(roots *x509.CertPool, id string) func(tls.ConnectionState) error {
 	return func(cs tls.ConnectionState) error {
 		if len(cs.PeerCertificates) == 0 {
 			return errors.New("no server certificate")
@@ -261,7 +261,7 @@ func entranceAdmits(t *testing.T, mesh *meshCA) {
 		t.Fatalf("a stranger: %d %q", code, body)
 	}
 	if rec := e.records.String(); !strings.Contains(rec, `"clientID":"`+stranger+`"`) || !strings.Contains(rec, `"status":403`) {
-		t.Fatalf("the door's line: %s", rec)
+		t.Fatalf("the sandbox API's line: %s", rec)
 	}
 
 	// Admitted: the expired sandbox is woken, and answers so.
@@ -412,12 +412,12 @@ func TestEntranceProtocols(t *testing.T) {
 	}
 }
 
-func TestClientCertHeaderIsTheDoors(t *testing.T) {
+func TestClientCertHeaderIsTheSandboxAPIs(t *testing.T) {
 	h := http.Header{}
 	h.Add("x-forwarded-client-cert", "URI=spiffe://cluster.local/ns/x/sa/forged")
 	h.Add("X-Forwarded-Client-Cert", "By=me")
-	setClientCert(h, "spiffe://sandboxes.test/feos/door", frontend)
-	if got := h.Values(ClientCertHeader); len(got) != 1 || got[0] != "By=spiffe://sandboxes.test/feos/door;URI="+frontend {
+	setClientCert(h, "spiffe://sandboxes.test/feos/sandbox-api", frontend)
+	if got := h.Values(ClientCertHeader); len(got) != 1 || got[0] != "By=spiffe://sandboxes.test/feos/sandbox-api;URI="+frontend {
 		t.Fatalf("header %q", got)
 	}
 	setClientCert(h, "", "spiffe://cluster.local/ns/a;b/sa/c")

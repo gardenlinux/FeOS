@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package door
+package sandboxapi
 
 import (
 	"context"
@@ -31,22 +31,22 @@ func testIssuer(t *testing.T) *pki.Issuer {
 	return iss
 }
 
-// checkDoorChain checks what a mesh's proxy checks of the door: a P-256
+// checkChain checks what a mesh's proxy checks of the sandbox API: a P-256
 // key, a chain of leaf and issuer to the installation's roots for a
-// server, and the door's ID as the one URI, with no other name.
-func checkDoorChain(t *testing.T, iss *pki.Issuer, chain []*x509.Certificate) {
+// server, and the sandbox API's ID as the one URI, with no other name.
+func checkChain(t *testing.T, iss *pki.Issuer, chain []*x509.Certificate) {
 	t.Helper()
 	if len(chain) != 2 {
 		t.Fatalf("chain of %d: want leaf and issuer", len(chain))
 	}
 	leaf := chain[0]
-	if len(leaf.URIs) != 1 || leaf.URIs[0].String() != "spiffe://sandboxes.test/feos/door" {
+	if len(leaf.URIs) != 1 || leaf.URIs[0].String() != "spiffe://sandboxes.test/feos/sandbox-api" {
 		t.Fatalf("URIs %v", leaf.URIs)
 	}
 	if len(leaf.DNSNames) != 0 || len(leaf.IPAddresses) != 0 {
 		t.Fatalf("names %v %v", leaf.DNSNames, leaf.IPAddresses)
 	}
-	if leaf.Subject.CommonName != "sandboxes.test/door" {
+	if leaf.Subject.CommonName != "sandboxes.test/sandbox-api" {
 		t.Fatalf("subject %v", leaf.Subject)
 	}
 	if pub, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P256() {
@@ -60,9 +60,9 @@ func checkDoorChain(t *testing.T, iss *pki.Issuer, chain []*x509.Certificate) {
 	}
 }
 
-// checkDoorCert is checkDoorChain for the certificate the door serves, whose
+// checkCert is checkChain for the certificate the sandbox API serves, whose
 // private key must be its leaf's.
-func checkDoorCert(t *testing.T, iss *pki.Issuer, c *tls.Certificate) {
+func checkCert(t *testing.T, iss *pki.Issuer, c *tls.Certificate) {
 	t.Helper()
 	var chain []*x509.Certificate
 	for _, der := range c.Certificate {
@@ -72,7 +72,7 @@ func checkDoorCert(t *testing.T, iss *pki.Issuer, c *tls.Certificate) {
 		}
 		chain = append(chain, x)
 	}
-	checkDoorChain(t, iss, chain)
+	checkChain(t, iss, chain)
 	if c.Leaf == nil || !c.Leaf.Equal(chain[0]) {
 		t.Fatal("Leaf is not the chain's first")
 	}
@@ -81,17 +81,17 @@ func checkDoorCert(t *testing.T, iss *pki.Issuer, c *tls.Certificate) {
 	}
 }
 
-func TestDoorCert(t *testing.T) {
+func TestCert(t *testing.T) {
 	iss := testIssuer(t)
 	c, err := NewCert(iss, 24*time.Hour, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ID() != "spiffe://sandboxes.test/feos/door" {
+	if c.ID() != "spiffe://sandboxes.test/feos/sandbox-api" {
 		t.Fatalf("ID %s", c.ID())
 	}
 	cur, _ := c.GetCertificate(nil)
-	checkDoorCert(t, iss, cur)
+	checkCert(t, iss, cur)
 	if d := time.Until(cur.Leaf.NotAfter); d < 23*time.Hour || d > 24*time.Hour {
 		t.Fatalf("valid for %v more", d)
 	}
@@ -103,7 +103,7 @@ func TestDoorCert(t *testing.T) {
 	}
 }
 
-func TestDoorCertRenewsWithANewKey(t *testing.T) {
+func TestCertRenewsWithANewKey(t *testing.T) {
 	iss := testIssuer(t)
 	c, err := NewCert(iss, 24*time.Hour, slog.New(slog.DiscardHandler))
 	if err != nil {
@@ -119,7 +119,7 @@ func TestDoorCertRenewsWithANewKey(t *testing.T) {
 	for {
 		cur, _ := c.GetCertificate(nil)
 		if cur != old {
-			checkDoorCert(t, iss, cur)
+			checkCert(t, iss, cur)
 			if cur.Leaf.SerialNumber.Cmp(old.Leaf.SerialNumber) == 0 {
 				t.Fatal("the same serial")
 			}
@@ -138,7 +138,7 @@ func TestDoorCertRenewsWithANewKey(t *testing.T) {
 	}
 }
 
-func TestEntrancePresentsTheDoorsCert(t *testing.T) {
+func TestEntrancePresentsTheSandboxAPIsCert(t *testing.T) {
 	mesh := newMeshCA(t)
 	e := startEntrance(t, mesh.pool())
 	conn, err := tls.Dial("tcp", e.addr, e.tlsConfig(mesh.workload(t, frontend)))
@@ -146,5 +146,5 @@ func TestEntrancePresentsTheDoorsCert(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	checkDoorChain(t, e.issuer, conn.ConnectionState().PeerCertificates)
+	checkChain(t, e.issuer, conn.ConnectionState().PeerCertificates)
 }

@@ -26,28 +26,29 @@ import (
 )
 
 const (
-	doorAudience = "sandbox.feos.neonephos.org"
-	doorPort     = "8443"
-	leaderLabel  = "sandbox.feos.neonephos.org/leader"
-	// tokenLife is how long a token for the door lasts; one is used until
-	// a minute before its end.
+	sandboxAPIAudience = "sandbox.feos.neonephos.org"
+	sandboxAPIPort     = "8443"
+	leaderLabel        = "sandbox.feos.neonephos.org/leader"
+	// tokenLife is how long a token for the sandbox API lasts; one is used
+	// until a minute before its end.
 	tokenLife = 15 * time.Minute
 )
 
-// doorRoutes are the door's routes the UI calls (ADR 0070), the first
-// segment after the sandbox's address.
-var doorRoutes = map[string]bool{"exec": true, "files": true, "dirs": true, "search": true, "processes": true}
+// sandboxAPIRoutes are the sandbox API's routes the UI calls (ADR 0070),
+// the first segment after the sandbox's address.
+var sandboxAPIRoutes = map[string]bool{"exec": true, "files": true, "dirs": true, "search": true, "processes": true}
 
-// doorState is what a session keeps to reach the door: the tokens of
-// service accounts, the CA of each namespace, and its port forward.
-type doorState struct {
+// sandboxAPIState is what a session keeps to reach the sandbox API: the
+// tokens of service accounts, the CA of each namespace, and its port
+// forward.
+type sandboxAPIState struct {
 	mu     sync.Mutex
-	tokens map[string]doorToken
+	tokens map[string]saToken
 	cas    map[string]*x509.CertPool
 	fwd    *forward
 }
 
-type doorToken struct {
+type saToken struct {
 	token   string
 	expires time.Time
 }
@@ -59,25 +60,25 @@ type forward struct {
 	done chan struct{}
 }
 
-func (d *doorState) close() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.fwd != nil {
-		close(d.fwd.stop)
-		d.fwd = nil
+func (a *sandboxAPIState) close() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fwd != nil {
+		close(a.fwd.stop)
+		a.fwd = nil
 	}
 }
 
-// handleDoor passes a call into a sandbox to the door, as the service
-// account the query's "sa" names, of the sandbox's namespace, or as the
-// person's own (selfSA) when they signed in as a service account: the door
-// takes no person's credentials, only a service account's token for its
-// audience (ADR 0070), which the person must be allowed to request.
-func (s *Server) handleDoor(w http.ResponseWriter, r *http.Request, sess *session) {
+// handleSandboxAPI passes a call into a sandbox to the sandbox API, as the
+// service account the query's "sa" names, of the sandbox's namespace, or as
+// the person's own (selfSA) when they signed in as a service account: the
+// sandbox API takes no person's credentials, only a service account's token
+// for its audience (ADR 0070), which the person must be allowed to request.
+func (s *Server) handleSandboxAPI(w http.ResponseWriter, r *http.Request, sess *session) {
 	ns, name, rest := r.PathValue("namespace"), r.PathValue("name"), r.PathValue("rest")
 	first, _, _ := strings.Cut(rest, "/")
-	if !doorRoutes[first] || strings.Contains(rest, "..") {
-		writeError(w, http.StatusForbidden, fmt.Errorf("the door's route %q is not passed", rest))
+	if !sandboxAPIRoutes[first] || strings.Contains(rest, "..") {
+		writeError(w, http.StatusForbidden, fmt.Errorf("the sandbox API's route %q is not passed", rest))
 		return
 	}
 	q := r.URL.Query()
@@ -98,33 +99,33 @@ func (s *Server) handleDoor(w http.ResponseWriter, r *http.Request, sess *sessio
 			return
 		}
 	}
-	token, err := sess.doorToken(ctx, saNs, sa)
+	token, err := sess.sandboxAPIToken(ctx, saNs, sa)
 	if err != nil {
 		writeError(w, http.StatusForbidden, fmt.Errorf("a token of the service account %s/%s: %w", saNs, sa, err))
 		return
 	}
-	pool, err := sess.doorCA(ctx, ns)
+	pool, err := sess.sandboxAPICA(ctx, ns)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, fmt.Errorf("the door's CA (ConfigMap feos-sandboxes-ca in %s): %w", ns, err))
+		writeError(w, http.StatusBadGateway, fmt.Errorf("the sandbox API's CA (ConfigMap feos-sandboxes-ca in %s): %w", ns, err))
 		return
 	}
-	host := "feos-door." + s.DoorNamespace + ".svc"
+	host := "feos-sandbox-api." + s.SandboxAPINamespace + ".svc"
 	base := "https://" + host
 	dial := (&net.Dialer{Timeout: 10 * time.Second}).DialContext
-	if s.DoorURL != "" {
-		base = strings.TrimRight(s.DoorURL, "/")
+	if s.SandboxAPIURL != "" {
+		base = strings.TrimRight(s.SandboxAPIURL, "/")
 		if u, err := url.Parse(base); err == nil {
 			host = u.Hostname()
 		}
 	} else {
 		port, err := s.forward(ctx, sess)
 		if apierrors.IsForbidden(err) {
-			writeError(w, http.StatusForbidden, fmt.Errorf("this backend reaches the door by a port forward to the leading replica in %s "+
-				"with your credentials, which your user may not open: run feos-admin in the cluster with --door-url: %w", s.DoorNamespace, err))
+			writeError(w, http.StatusForbidden, fmt.Errorf("this backend reaches the sandbox API by a port forward to the leading replica in %s "+
+				"with your credentials, which your user may not open: run feos-admin in the cluster with --sandbox-api-url: %w", s.SandboxAPINamespace, err))
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusBadGateway, fmt.Errorf("a port forward to the door: %w", err))
+			writeError(w, http.StatusBadGateway, fmt.Errorf("a port forward to the sandbox API: %w", err))
 			return
 		}
 		addr := fmt.Sprintf("127.0.0.1:%d", port)
@@ -132,7 +133,7 @@ func (s *Server) handleDoor(w http.ResponseWriter, r *http.Request, sess *sessio
 			var d net.Dialer
 			c, err := d.DialContext(ctx, network, addr)
 			if err != nil {
-				sess.door.close()
+				sess.sandboxAPI.close()
 			}
 			return c, err
 		}
@@ -165,7 +166,7 @@ func (s *Server) handleDoor(w http.ResponseWriter, r *http.Request, sess *sessio
 			pr.Out.Header.Set("Authorization", "Bearer "+token)
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			writeError(w, http.StatusBadGateway, fmt.Errorf("the door: %w", err))
+			writeError(w, http.StatusBadGateway, fmt.Errorf("the sandbox API: %w", err))
 		},
 	}
 	rp.ServeHTTP(w, r)
@@ -186,37 +187,37 @@ func serviceAccountOf(user string) (ns, name string, ok bool) {
 	return ns, name, ok && ns != "" && name != "" && !strings.Contains(name, ":")
 }
 
-func (sess *session) doorToken(ctx context.Context, ns, sa string) (string, error) {
+func (sess *session) sandboxAPIToken(ctx context.Context, ns, sa string) (string, error) {
 	key := ns + "/" + sa
-	sess.door.mu.Lock()
-	if t, ok := sess.door.tokens[key]; ok && time.Now().Before(t.expires) {
-		sess.door.mu.Unlock()
+	sess.sandboxAPI.mu.Lock()
+	if t, ok := sess.sandboxAPI.tokens[key]; ok && time.Now().Before(t.expires) {
+		sess.sandboxAPI.mu.Unlock()
 		return t.token, nil
 	}
-	sess.door.mu.Unlock()
+	sess.sandboxAPI.mu.Unlock()
 	exp := int64(tokenLife / time.Second)
 	tr, err := sess.kube.CoreV1().ServiceAccounts(ns).CreateToken(ctx, sa, &authnv1.TokenRequest{
-		Spec: authnv1.TokenRequestSpec{Audiences: []string{doorAudience}, ExpirationSeconds: &exp},
+		Spec: authnv1.TokenRequestSpec{Audiences: []string{sandboxAPIAudience}, ExpirationSeconds: &exp},
 	}, metav1.CreateOptions{})
 	if err != nil {
 		return "", err
 	}
-	sess.door.mu.Lock()
-	if sess.door.tokens == nil {
-		sess.door.tokens = map[string]doorToken{}
+	sess.sandboxAPI.mu.Lock()
+	if sess.sandboxAPI.tokens == nil {
+		sess.sandboxAPI.tokens = map[string]saToken{}
 	}
-	sess.door.tokens[key] = doorToken{token: tr.Status.Token, expires: tr.Status.ExpirationTimestamp.Add(-time.Minute)}
-	sess.door.mu.Unlock()
+	sess.sandboxAPI.tokens[key] = saToken{token: tr.Status.Token, expires: tr.Status.ExpirationTimestamp.Add(-time.Minute)}
+	sess.sandboxAPI.mu.Unlock()
 	return tr.Status.Token, nil
 }
 
-func (sess *session) doorCA(ctx context.Context, ns string) (*x509.CertPool, error) {
-	sess.door.mu.Lock()
-	if p := sess.door.cas[ns]; p != nil {
-		sess.door.mu.Unlock()
+func (sess *session) sandboxAPICA(ctx context.Context, ns string) (*x509.CertPool, error) {
+	sess.sandboxAPI.mu.Lock()
+	if p := sess.sandboxAPI.cas[ns]; p != nil {
+		sess.sandboxAPI.mu.Unlock()
 		return p, nil
 	}
-	sess.door.mu.Unlock()
+	sess.sandboxAPI.mu.Unlock()
 	cm, err := sess.kube.CoreV1().ConfigMaps(ns).Get(ctx, "feos-sandboxes-ca", metav1.GetOptions{})
 	if err != nil {
 		return nil, err
@@ -225,30 +226,30 @@ func (sess *session) doorCA(ctx context.Context, ns string) (*x509.CertPool, err
 	if !pool.AppendCertsFromPEM([]byte(cm.Data["ca.crt"])) {
 		return nil, errors.New("no certificate in ca.crt")
 	}
-	sess.door.mu.Lock()
-	if sess.door.cas == nil {
-		sess.door.cas = map[string]*x509.CertPool{}
+	sess.sandboxAPI.mu.Lock()
+	if sess.sandboxAPI.cas == nil {
+		sess.sandboxAPI.cas = map[string]*x509.CertPool{}
 	}
-	sess.door.cas[ns] = pool
-	sess.door.mu.Unlock()
+	sess.sandboxAPI.cas[ns] = pool
+	sess.sandboxAPI.mu.Unlock()
 	return pool, nil
 }
 
-// forward forwards a local port to the door's port of the leading
+// forward forwards a local port to the sandbox API's port of the leading
 // replica, with the session's credentials, and keeps it while it works.
 func (s *Server) forward(ctx context.Context, sess *session) (int, error) {
-	d := &sess.door
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.fwd != nil {
+	a := &sess.sandboxAPI
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fwd != nil {
 		select {
-		case <-d.fwd.done:
-			d.fwd = nil
+		case <-a.fwd.done:
+			a.fwd = nil
 		default:
-			return d.fwd.port, nil
+			return a.fwd.port, nil
 		}
 	}
-	pods, err := sess.kube.CoreV1().Pods(s.DoorNamespace).List(ctx, metav1.ListOptions{LabelSelector: leaderLabel + "=true"})
+	pods, err := sess.kube.CoreV1().Pods(s.SandboxAPINamespace).List(ctx, metav1.ListOptions{LabelSelector: leaderLabel + "=true"})
 	if err != nil {
 		return 0, err
 	}
@@ -260,19 +261,19 @@ func (s *Server) forward(ctx context.Context, sess *session) (int, error) {
 		}
 	}
 	if pod == "" {
-		return 0, fmt.Errorf("no replica in %s leads", s.DoorNamespace)
+		return 0, fmt.Errorf("no replica in %s leads", s.SandboxAPINamespace)
 	}
 	rt, upgrader, err := spdy.RoundTripperFor(sess.cfg)
 	if err != nil {
 		return 0, err
 	}
-	u, err := url.Parse(strings.TrimRight(sess.cfg.Host, "/") + "/api/v1/namespaces/" + s.DoorNamespace + "/pods/" + pod + "/portforward")
+	u, err := url.Parse(strings.TrimRight(sess.cfg.Host, "/") + "/api/v1/namespaces/" + s.SandboxAPINamespace + "/pods/" + pod + "/portforward")
 	if err != nil {
 		return 0, err
 	}
 	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: rt}, http.MethodPost, u)
 	stop, ready, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	fw, err := portforward.NewOnAddresses(dialer, []string{"127.0.0.1"}, []string{"0:" + doorPort}, stop, ready, io.Discard, io.Discard)
+	fw, err := portforward.NewOnAddresses(dialer, []string{"127.0.0.1"}, []string{"0:" + sandboxAPIPort}, stop, ready, io.Discard, io.Discard)
 	if err != nil {
 		return 0, err
 	}
@@ -294,7 +295,7 @@ func (s *Server) forward(ctx context.Context, sess *session) (int, error) {
 		close(stop)
 		return 0, fmt.Errorf("the port forward's port: %v", err)
 	}
-	d.fwd = &forward{port: int(ports[0].Local), pod: pod, stop: stop, done: done}
-	s.Log.Info("door forwarded", "user", sess.user.Username, "pod", pod, "port", d.fwd.port)
-	return d.fwd.port, nil
+	a.fwd = &forward{port: int(ports[0].Local), pod: pod, stop: stop, done: done}
+	s.Log.Info("sandbox API forwarded", "user", sess.user.Username, "pod", pod, "port", a.fwd.port)
+	return a.fwd.port, nil
 }

@@ -3,7 +3,7 @@
 
 // Package replicas knows the control plane's replicas: the instances the
 // nodes dial (ADR 0070), and which of them leads, marked on its pod so
-// that the door's Service reaches the leader.
+// that the sandbox API's Service reaches the leader.
 package replicas
 
 import (
@@ -96,7 +96,7 @@ func (l Leader) NeedLeaderElection() bool { return true }
 func (l Leader) Start(ctx context.Context) error {
 	for {
 		if err := l.Set.Mark(ctx, true); err == nil {
-			l.Set.Log.Info("leading: the door's Service reaches this replica")
+			l.Set.Log.Info("leading: the sandbox API's Service reaches this replica")
 			break
 		} else {
 			l.Set.Log.Warn("mark the leader", "err", err)

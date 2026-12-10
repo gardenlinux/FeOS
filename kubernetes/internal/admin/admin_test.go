@@ -144,7 +144,7 @@ func TestGuards(t *testing.T) {
 		{"GET", "/auth/session", false, 403},
 		{"GET", "/auth/session", true, 401},
 		{"GET", "/api/kube/api/v1/namespaces", true, 401},
-		{"POST", "/api/door/a/b/exec?sa=agent", true, 401},
+		{"POST", "/api/sandbox-api/a/b/exec?sa=agent", true, 401},
 		{"GET", "/api/nothing", true, 404},
 	} {
 		r := httptest.NewRequest(c.method, c.path, nil)

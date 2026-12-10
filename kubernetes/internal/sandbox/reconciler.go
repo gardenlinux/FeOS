@@ -63,10 +63,10 @@ type Reconciler struct {
 	API   client.Reader
 	Conns Conns
 	Fleet *fleet.Service
-	// DoorURL is the door's address inside the cluster, for the
+	// SandboxAPIURL is the sandbox API's address inside the cluster, for the
 	// sandboxes' endpoints.
-	DoorURL string
-	// ExternalURL is the door's address outside the cluster, if any.
+	SandboxAPIURL string
+	// ExternalURL is the sandbox API's address outside the cluster, if any.
 	ExternalURL string
 	Log         *slog.Logger
 	// Events records a sandbox's transitions and failures as Kubernetes
@@ -575,7 +575,7 @@ func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 
 func (r *Reconciler) endpoints(s *sandboxv1.Sandbox) *sandboxv1.Endpoints {
 	path := "/v1/namespaces/" + s.Namespace + "/sandboxes/" + s.Name
-	e := &sandboxv1.Endpoints{Cluster: r.DoorURL + path}
+	e := &sandboxv1.Endpoints{Cluster: r.SandboxAPIURL + path}
 	if r.ExternalURL != "" {
 		e.External = r.ExternalURL + path
 	}

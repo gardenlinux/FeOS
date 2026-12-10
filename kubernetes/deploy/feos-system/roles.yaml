@@ -76,9 +76,9 @@ rules:
 # A person who runs the sandboxes of every namespace, with the admin panel
 # or kubectl: the sandboxes' kinds and calls into them, and what the panel
 # reads beside them; nothing of the cluster's workloads, no Secrets.
-# Tokens for the door only of service accounts named agent, the panel's
-# default caller: minting other service accounts' tokens would be every
-# right they have. Secrets for HTTP credentials are granted per
+# Tokens for the sandbox API only of service accounts named agent, the
+# panel's default caller: minting other service accounts' tokens would be
+# every right they have. Secrets for HTTP credentials are granted per
 # namespace (sandbox-secrets).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

@@ -160,7 +160,7 @@ func callsMayExpose(s *sandboxv1.Sandbox) bool {
 }
 
 // ExposeByCall returns ErrExposeDenied if the sandbox's spec keeps calls
-// from exposing its ports, for the door's list of tools (ADR 0070).
+// from exposing its ports, for the sandbox API's list of tools (ADR 0070).
 func (r *Reconciler) ExposeByCall(ctx context.Context, key types.NamespacedName) error {
 	var s sandboxv1.Sandbox
 	if err := r.C.Get(ctx, key, &s); err != nil {

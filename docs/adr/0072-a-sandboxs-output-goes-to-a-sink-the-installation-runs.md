@@ -1,4 +1,4 @@
-# ADR 0072: A sandbox's output goes to a sink the installation runs, which the door gives its certificate
+# ADR 0072: A sandbox's output goes to a sink the installation runs, which the sandbox API gives its certificate
 
 **Status:** Accepted · **Date:** 2026-12-08
 
@@ -11,9 +11,9 @@ the installation's own program: it serves the ingest that FeRun's sink
 serves, hands the lines on to whatever logging the cluster has, and
 answers a node only once the lines are there. It holds a certificate of
 the installation's CA naming `spiffe://<trust domain>/sink/<name>`,
-which the door issues, for a key the sink made, to the one service
-account the installation names, on the strength of its pod's token. FeOS
-brings no sink of its own for Kubernetes.
+which the sandbox API issues, for a key the sink made, to the one
+service account the installation names, on the strength of its pod's
+token. FeOS brings no sink of its own for Kubernetes.
 
 ## Context
 
@@ -68,9 +68,9 @@ brings no sink of its own for Kubernetes.
   its namespace and name, so that they are found where a pod's are.
   Retention and access are the logging's.
 
-### The door gives the sink its certificate
+### The sandbox API gives the sink its certificate
 
-- The installation names one service account. The door issues a
+- The installation names one service account. The sandbox API issues a
   certificate for the key of a signing request to a caller that brings
   that account's token for the sink's own audience, which the cluster
   reviews; any other caller gets none. The certificate is a server's,
@@ -79,8 +79,8 @@ brings no sink of its own for Kubernetes.
   `ferund` answers FeRun's sink; the sink asks again at half its life.
   The key never leaves the sink's process.
 - The sink admits a node by its node certificate, verified by those
-  roots. It trusts the door by the installation's roots that every
-  namespace has (ADR 0070).
+  roots. It trusts the sandbox API by the installation's roots that
+  every namespace has (ADR 0070).
 
 ## Alternatives considered
 
@@ -121,12 +121,14 @@ brings no sink of its own for Kubernetes.
   start, so a line may be stored twice.
 - An installation runs one more program, and gives its service account
   the right to the sink's identity by naming it.
-- The flags, the door's route and the certificate's form are in
+- The flags, the sandbox API's route and the certificate's form are in
   docs/architecture/sink.md, "On Kubernetes".
 
 ## History
 
 - 2026-12-08: accepted with the code, the control plane's flags and the
-  door's route for the sink's certificate. It answers ADR 0070's
+  sandbox API's route for the sink's certificate. It answers ADR 0070's
   BACKLOG item on a sandbox's own output in the cluster's logging, for
   the whole installation rather than per template.
+- 2026-12-10: the listener that issues the certificate is named the
+  sandbox API (ADR 0070), at the Service `feos-sandbox-api`.

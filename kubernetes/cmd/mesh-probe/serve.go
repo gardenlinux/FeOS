@@ -179,8 +179,8 @@ func handshake(o serveOptions, kp tls.Certificate, roots *x509.CertPool, raw net
 				h.CipherSuites = append(h.CipherSuites, tls.CipherSuiteName(c))
 			}
 			// Whether the client can take the server's certificate by its
-			// key and signatures; the name is apart, since the door is
-			// verified by its URI.
+			// key and signatures; the name is apart, since the sandbox API
+			// is verified by its URI.
 			nameless := *chi
 			nameless.ServerName = ""
 			if err := nameless.SupportsCertificate(&kp); err != nil {

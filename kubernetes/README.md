@@ -3,10 +3,10 @@
 `kubernetes/` is FeOS's second control plane beside FeRun: Kubernetes
 controllers that run FeOS's pods as agent sandboxes of a Kubernetes
 cluster. A sandbox is an object of its namespace, made under the cluster's
-RBAC and used at the control plane's door with FeOS's tools, over REST and
-MCP. It pauses, hibernates into an object store and comes back on a call,
-reaches what it declares and nothing of the cluster's network, and never
-sees its credentials. The workers run FeOS's own `feos-node`, unchanged;
+RBAC and used at the control plane's sandbox API with FeOS's tools, over
+REST and MCP. It pauses, hibernates into an object store and comes back on
+a call, reaches what it declares and nothing of the cluster's network, and
+never sees its credentials. The workers run FeOS's own `feos-node`, unchanged;
 the control plane's state is the cluster's objects. Why and how:
 [ADR 0070](../docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md), and
 for a sandbox's identity in a service mesh
@@ -34,17 +34,17 @@ the same commit, and reaches FeRun only through its published packages,
 ```
 api/v1alpha1/                the API types; CRDs and deepcopy are generated from them
 cmd/
-  feos-controller-manager/   the controllers, the door (REST, MCP), the nodes' port, the entrance
+  feos-controller-manager/   the controllers, the sandbox API (REST, MCP), the nodes' port, the entrance
   feos-admin/                the admin UI's backend; serves admin/ and, at /docs/, docs/architecture/
-  kubectl-sandbox/           the kubectl plugin: exec, mcp and port-forward at the door
+  kubectl-sandbox/           the kubectl plugin: exec, mcp and port-forward at the sandbox API
   mesh-demo/                 a service of a mesh that calls sandboxes and is called by them
   mesh-probe/                a test tool for a mesh's handshakes
-internal/                    their packages: sandbox, door, fleet, nodes, ca, peers, sweep, ...
+internal/                    their packages: sandbox, sandboxapi, fleet, nodes, ca, peers, sweep, ...
 admin/                       the admin UI (React, Vite), built into internal/admin/ui/dist
 deploy/crds/                 the CRDs
 deploy/feos-system/          the base: controller, roles, admission policies, feos-node
 docs/architecture/           the architecture page
-hack/                        call.sh (one call at the door), e2e.sh (a check on a cluster)
+hack/                        call.sh (one call at the sandbox API), e2e.sh (a check on a cluster)
 ```
 
 ## Build and test
@@ -125,7 +125,7 @@ overlay sets, by kustomize patches:
   installation's that serves the node's sink ingest and hands the lines
   to the cluster's logging, `--sink-endpoint=<host>:<port>` where the
   nodes reach it, and `--sink-service-account=<namespace>/<name>`, the
-  service account whose pods get its certificate at the door
+  service account whose pods get its certificate at the sandbox API
   (`docs/architecture/sink.md`, "On Kubernetes" at the top of the
   repository).
 

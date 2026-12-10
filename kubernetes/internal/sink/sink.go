@@ -3,7 +3,7 @@
 
 // Package sink is the installation's sink (ADR 0072): the address the
 // control plane names to its nodes, to which they ship the sandboxes'
-// output as ADR 0026 says, and the sink's certificate, which the door
+// output as ADR 0026 says, and the sink's certificate, which the sandbox API
 // issues to the one service account the installation names.
 //
 // The sink is the installation's own program, not the control plane's:
@@ -38,11 +38,11 @@ import (
 
 // Audience is the audience of the service account token a sink asks
 // for its certificate with: its own, so that the token is good for
-// nothing else, neither at the door nor at the nodes' join.
+// nothing else, neither at the sandbox API nor at the nodes' join.
 const Audience = "feos-sink"
 
-// Path is the door's route that issues the sink's certificate, the call
-// FeRun's sink makes of ferund (docs/architecture/sink.md, Identity).
+// Path is the sandbox API's route that issues the sink's certificate, the
+// call FeRun's sink makes of ferund (docs/architecture/sink.md, Identity).
 const Path = "/v1/service-certificates"
 
 // TTL is the lifetime of a sink's certificate; the sink asks again at
@@ -84,7 +84,7 @@ func CheckEndpoint(s string) error {
 	return nil
 }
 
-// Certs issues the sink's certificate at the door: POST Path with the
+// Certs issues the sink's certificate at the sandbox API: POST Path with the
 // service account's token for Audience as the bearer and the sink's
 // signing request, {"csr": "<PEM>"}, answered as ferund answers FeRun's
 // sink, {"certificate": "<PEM chain>", "bundle": "<PEM roots>",

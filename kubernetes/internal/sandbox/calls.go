@@ -54,11 +54,11 @@ const (
 	callBurst = 120
 )
 
-// Call is a call of the door's, as its event tells it.
+// Call is a call of the sandbox API's, as its event tells it.
 type Call struct {
 	Tool string
-	// What the call was on, as the door describes it: a command, a path,
-	// a pattern; never a file's content or a request's body.
+	// What the call was on, as the sandbox API describes it: a command, a
+	// path, a pattern; never a file's content or a request's body.
 	What     string
 	Caller   string
 	Failed   bool
@@ -97,7 +97,7 @@ func cutRunes(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
-// Called records a call of the door's as a ToolCall event of its own.
+// Called records a call of the sandbox API's as a ToolCall event of its own.
 func (r *Reconciler) Called(key types.NamespacedName, call Call) {
 	a := r.act(key)
 	r.mu.Lock()

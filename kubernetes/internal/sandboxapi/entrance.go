@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package door
+package sandboxapi
 
 import (
 	"context"
@@ -21,15 +21,15 @@ import (
 )
 
 // ClientCertHeader is the header in which the sandbox learns who calls a
-// port at the entrance, in Envoy's format: By=<the door's ID>;URI=<the
-// client's ID> (ADR 0071). The door sets it on every request and removes
-// one that a client sent.
+// port at the entrance, in Envoy's format: By=<the sandbox API's
+// ID>;URI=<the client's ID> (ADR 0071). The sandbox API sets it on every
+// request and removes one that a client sent.
 const ClientCertHeader = "X-Forwarded-Client-Cert"
 
-// EntranceTLS is the entrance's TLS (ADR 0071): TLS 1.3 alone, the door's
-// certificate, and a client certificate that verifies to the roots as
-// roots has them at that handshake, whose leaf has one URI, a SPIFFE ID.
-// There are no session tickets: every connection is verified by the
+// EntranceTLS is the entrance's TLS (ADR 0071): TLS 1.3 alone, the sandbox
+// API's certificate, and a client certificate that verifies to the roots
+// as roots has them at that handshake, whose leaf has one URI, a SPIFFE
+// ID. There are no session tickets: every connection is verified by the
 // roots of its time.
 func EntranceTLS(cert func(*tls.ClientHelloInfo) (*tls.Certificate, error), roots func(context.Context) (*x509.CertPool, error)) *tls.Config {
 	return &tls.Config{
@@ -185,8 +185,8 @@ func spiffeID(chain []*x509.Certificate) (string, error) {
 // for <port>--<sandbox>--<namespace>.<domain>, over EntranceTLS, goes to
 // that port as at a public port when the client's ID is among the port's
 // clients, and is refused before the sandbox is woken when it is not. by
-// is the door's ID, which the header names beside the client's.
-func (d *Door) Entrance(domain, by string) http.Handler {
+// is the sandbox API's ID, which the header names beside the client's.
+func (srv *Server) Entrance(domain, by string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var id string
 		if r.TLS != nil {
@@ -196,25 +196,25 @@ func (d *Door) Entrance(domain, by string) http.Handler {
 			http.Error(w, "the entrance takes a client certificate with a SPIFFE ID", http.StatusForbidden)
 			return
 		}
-		s, port, ok := d.servedPort(w, r, domain, sandboxv1.ScopeCluster)
+		s, port, ok := srv.servedPort(w, r, domain, sandboxv1.ScopeCluster)
 		if !ok {
 			return
 		}
 		addr, _, _ := net.SplitHostPort(r.RemoteAddr)
 		if !sandbox.Admits(sandbox.Clients(s, port), id) {
-			d.Records.Info("http", "kind", "http", "namespace", s.Namespace, "sandbox", s.Name, "port", port,
+			srv.Records.Info("http", "kind", "http", "namespace", s.Namespace, "sandbox", s.Name, "port", port,
 				"method", r.Method, "path", cut(r.URL.Path, 256), "status", http.StatusForbidden,
 				"client", addr, "clientID", id, "error", "not a client of the port")
 			http.Error(w, fmt.Sprintf("%s is not a client of port %d of sandbox %s in %s", id, port, s.Name, s.Namespace), http.StatusForbidden)
 			return
 		}
-		d.pipe(w, r, s, port, func(pr *httputil.ProxyRequest) { setClientCert(pr.Out.Header, by, id) },
+		srv.pipe(w, r, s, port, func(pr *httputil.ProxyRequest) { setClientCert(pr.Out.Header, by, id) },
 			"client", addr, "clientID", id)
 	})
 }
 
 // setClientCert replaces whatever a client sent in ClientCertHeader with
-// the door's own value.
+// the sandbox API's own value.
 func setClientCert(h http.Header, by, id string) {
 	v := "URI=" + xfccValue(id)
 	if by != "" {

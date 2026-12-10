@@ -11,13 +11,13 @@ import (
 )
 
 var (
-	// Calls counts the door's calls by tool and outcome.
+	// Calls counts the sandbox API's calls by tool and outcome.
 	Calls = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "feos_sandbox_calls_total", Help: "Calls at the door, by tool and outcome (ok, tool_error, failed).",
+		Name: "feos_sandbox_calls_total", Help: "Calls at the sandbox API, by tool and outcome (ok, tool_error, failed).",
 	}, []string{"tool", "outcome"})
-	// CallSeconds is how long the door's calls took, waking included.
+	// CallSeconds is how long the sandbox API's calls took, waking included.
 	CallSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
-		Name: "feos_sandbox_call_seconds", Help: "Duration of calls at the door, waking the sandbox included.",
+		Name: "feos_sandbox_call_seconds", Help: "Duration of calls at the sandbox API, waking the sandbox included.",
 		Buckets: []float64{.01, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120},
 	}, []string{"tool"})
 	// WakeSeconds is how long a call waited for its sandbox.

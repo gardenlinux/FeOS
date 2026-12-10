@@ -67,7 +67,7 @@ planes in Go.
 | `ferund` | [`go/`](go/) | FeRun, the control plane: REST, MCP, the nodes' connections, placement, environments and deployments |
 | `feos-k8s` | [`go/`](go/) | joins and drains FeOS nodes that run on Kubernetes, for FeRun |
 | management UI | [`web/`](web/) | FeRun's UI (React), served by `ferund` |
-| `feos-controller-manager` | [`kubernetes/`](kubernetes/) | the Kubernetes control plane: sandboxes as objects of a cluster, the door with REST and MCP, the nodes' port; beside it `feos-admin`, its admin UI, and `kubectl-sandbox` |
+| `feos-controller-manager` | [`kubernetes/`](kubernetes/) | the Kubernetes control plane: sandboxes as objects of a cluster, the sandbox API with REST and MCP, the nodes' port; beside it `feos-admin`, its admin UI, and `kubectl-sandbox` |
 | FeChat | [`fechat/`](fechat/) | a reference chat client of FeRun: an LLM with tools in a sandbox per conversation |
 | APIs | [`proto/`](proto/) | the gRPC APIs, `feos.<api>.v1`: the contract between node and control plane |
 | deployment | [`deploy/`](deploy/) | manifests for running FeOS and FeRun on k3s or a Gardener shoot |

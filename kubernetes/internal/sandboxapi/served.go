@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package door
+package sandboxapi
 
 import (
 	"context"
@@ -36,20 +36,20 @@ const subExpose = "expose"
 // reaches the port: exposing it is the decision (sandboxes/expose). A
 // port that names its clients is not served here (ADR 0071): its name
 // under domain is answered as one that no sandbox serves.
-func (d *Door) Served(domain string) http.Handler {
+func (srv *Server) Served(domain string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s, port, ok := d.servedPort(w, r, domain, sandboxv1.ScopeInternet)
+		s, port, ok := srv.servedPort(w, r, domain, sandboxv1.ScopeInternet)
 		if !ok {
 			return
 		}
-		d.pipe(w, r, s, port, nil, "client", r.Header.Get("X-Forwarded-For"))
+		srv.pipe(w, r, s, port, nil, "client", r.Header.Get("X-Forwarded-For"))
 	})
 }
 
 // servedPort finds the sandbox and port that the request's host names
 // under domain in scope, and answers the request itself when there is
 // none.
-func (d *Door) servedPort(w http.ResponseWriter, r *http.Request, domain, scope string) (*sandboxv1.Sandbox, int32, bool) {
+func (srv *Server) servedPort(w http.ResponseWriter, r *http.Request, domain, scope string) (*sandboxv1.Sandbox, int32, bool) {
 	host, _, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		host = r.Host
@@ -59,7 +59,7 @@ func (d *Door) servedPort(w http.ResponseWriter, r *http.Request, domain, scope 
 		http.Error(w, "no such sandbox port", http.StatusNotFound)
 		return nil, 0, false
 	}
-	s, port, err := d.Sandboxes.ByHost(r.Context(), host, scope)
+	s, port, err := srv.Sandboxes.ByHost(r.Context(), host, scope)
 	if err != nil {
 		http.Error(w, "the sandboxes cannot be read", http.StatusServiceUnavailable)
 		return nil, 0, false
@@ -74,14 +74,14 @@ func (d *Door) servedPort(w http.ResponseWriter, r *http.Request, domain, scope 
 // pipe carries the request to the port of s: it wakes the sandbox and
 // keeps it awake while the request runs, and passes it through FeOS's
 // port forward as a pipe, so that upgrades pass. rewrite, if any, changes
-// the request on its way; record are the fields of the door's line beside
-// those of every served request (ADR 0070).
-func (d *Door) pipe(w http.ResponseWriter, r *http.Request, s *sandboxv1.Sandbox, port int32, rewrite func(*httputil.ProxyRequest), record ...any) {
+// the request on its way; record are the fields of the sandbox API's line
+// beside those of every served request (ADR 0070).
+func (srv *Server) pipe(w http.ResponseWriter, r *http.Request, s *sandboxv1.Sandbox, port int32, rewrite func(*httputil.ProxyRequest), record ...any) {
 	key := types.NamespacedName{Namespace: s.Namespace, Name: s.Name}
 	start := time.Now()
-	d.Sandboxes.Begin(key)
-	defer d.Sandboxes.End(key)
-	t, code, err := d.wake(r.Context(), key, caller{})
+	srv.Sandboxes.Begin(key)
+	defer srv.Sandboxes.End(key)
+	t, code, err := srv.wake(r.Context(), key, caller{})
 	if err != nil {
 		http.Error(w, err.Error(), code)
 		return
@@ -118,7 +118,7 @@ func (d *Door) pipe(w http.ResponseWriter, r *http.Request, s *sandboxv1.Sandbox
 	attrs := []any{"kind", "http", "namespace", s.Namespace, "sandbox", s.Name, "pod", t.t.PodID,
 		"port", port, "method", r.Method, "path", cut(r.URL.Path, 256), "status", status}
 	attrs = append(attrs, record...)
-	d.Records.Info("http", append(attrs, "durationMs", time.Since(start).Milliseconds())...)
+	srv.Records.Info("http", append(attrs, "durationMs", time.Since(start).Milliseconds())...)
 }
 
 // dialPort opens a connection to a port on the pod's loopback: a stream
@@ -200,7 +200,7 @@ func (c *streamConn) SetWriteDeadline(time.Time) error { return nil }
 
 // expose is POST .../expose {"port": n}: the port is served, and the
 // answer is its URL.
-func (d *Door) expose(w http.ResponseWriter, r *http.Request) {
+func (srv *Server) expose(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Port int32 `json:"port"`
 	}
@@ -208,31 +208,31 @@ func (d *Door) expose(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	d.exposeRoute(w, r, body.Port, true)
+	srv.exposeRoute(w, r, body.Port, true)
 }
 
 // unexpose is DELETE .../expose/{port}.
-func (d *Door) unexpose(w http.ResponseWriter, r *http.Request) {
+func (srv *Server) unexpose(w http.ResponseWriter, r *http.Request) {
 	n, err := strconv.Atoi(r.PathValue("port"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, errors.New("the port is a number"))
 		return
 	}
-	d.exposeRoute(w, r, int32(n), false)
+	srv.exposeRoute(w, r, int32(n), false)
 }
 
-func (d *Door) exposeRoute(w http.ResponseWriter, r *http.Request, port int32, on bool) {
+func (srv *Server) exposeRoute(w http.ResponseWriter, r *http.Request, port int32, on bool) {
 	key := types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
-	c, err := d.auth.authenticate(r.Context(), bearer(r))
+	c, err := srv.auth.authenticate(r.Context(), bearer(r))
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, err)
 		return
 	}
-	if ok, err := d.auth.may(r.Context(), c, key.Namespace, key.Name, subExpose, "create"); err != nil || !ok {
+	if ok, err := srv.auth.may(r.Context(), c, key.Namespace, key.Name, subExpose, "create"); err != nil || !ok {
 		writeError(w, http.StatusForbidden, fmt.Errorf("%s may not expose ports of sandbox %s in %s", c.name(), key.Name, key.Namespace))
 		return
 	}
-	url, err := d.Sandboxes.Expose(r.Context(), key, port, on)
+	url, err := srv.Sandboxes.Expose(r.Context(), key, port, on)
 	if err != nil {
 		code := http.StatusBadGateway
 		switch {
@@ -244,6 +244,6 @@ func (d *Door) exposeRoute(w http.ResponseWriter, r *http.Request, port int32, o
 		writeError(w, code, err)
 		return
 	}
-	d.Records.Info("expose", "kind", "expose", "caller", c.name(), "namespace", key.Namespace, "sandbox", key.Name, "port", port, "exposed", on, "url", url)
+	srv.Records.Info("expose", "kind", "expose", "caller", c.name(), "namespace", key.Namespace, "sandbox", key.Name, "port", port, "exposed", on, "url", url)
 	writeJSON(w, http.StatusOK, map[string]any{"port": port, "exposed": on, "url": url})
 }

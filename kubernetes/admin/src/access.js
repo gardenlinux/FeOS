@@ -7,7 +7,7 @@ import { RBAC, core, kube, rbac } from './api.js';
 // binding made here may name; the backend refuses any other.
 export const ROLES = [
   { name: 'sandbox-editor', what: 'makes and deletes sandboxes' },
-  { name: 'sandbox-user', what: 'works in sandboxes: commands, files, port forwards (the door)' },
+  { name: 'sandbox-user', what: 'works in sandboxes: commands, files, port forwards (the sandbox API)' },
   { name: 'sandbox-reader', what: 'reads sandboxes and their files' },
   { name: 'sandbox-credential-user', what: 'may name HTTP credentials in a sandbox' },
   { name: 'sandbox-credential-admin', what: 'makes HTTP credentials: which API gets which Secret' },

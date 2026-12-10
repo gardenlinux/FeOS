@@ -6,11 +6,11 @@ FeOS's pods run as agent sandboxes of a Kubernetes cluster under a
 second control plane beside FeRun: `feos-controller-manager`,
 Kubernetes controllers whose state is the cluster's objects and nothing
 else. A sandbox is an object of its namespace in the API group
-`sandbox.feos.neonephos.org`. It is used at a door of the control plane,
-admitted by the cluster's RBAC, with FeOS's tools as REST and as MCP. It
-pauses, hibernates into an object store and comes back on a call. It is
-outside the cluster's network and reaches what it declares, its
-credentials stay on its node, and what it does goes to the cluster's
+`sandbox.feos.neonephos.org`. It is used at the control plane's sandbox
+API, admitted by the cluster's RBAC, with FeOS's tools as REST and as
+MCP. It pauses, hibernates into an object store and comes back on a
+call. It is outside the cluster's network and reaches what it declares,
+its credentials stay on its node, and what it does goes to the cluster's
 logging. The workers run FeOS's own `feos-node`, which speaks FeOS's
 protocol unchanged and knows nothing of Kubernetes. The control plane
 lives in this repository, in `kubernetes/`, a Go module of its own built
@@ -76,8 +76,8 @@ service mesh is ADR 0071.
 
 - **`kubernetes/`** at the top of the repository, the third directory
   of its own beside `feid/` and `fechat/` (ADR 0002): the controllers,
-  the door, the API types and CRDs, the admin UI, the `kubectl` plugin,
-  the deployment base and its architecture page.
+  the sandbox API, the API types and CRDs, the admin UI, the `kubectl`
+  plugin, the deployment base and its architecture page.
 - **A Go module of its own**, `github.com/gardenlinux/feos/kubernetes`,
   which requires `github.com/gardenlinux/feos/go` and replaces it by
   `../go`: it always builds against the node's protocol and the
@@ -141,14 +141,15 @@ service mesh is ADR 0071.
   written when its phase, node, conditions or endpoints change, a
   node's when it joins, renews, drains or goes and with its report
   every few minutes. No tool call writes an object but the two that
-  serve ports; a sandbox's last use is held in memory from the door's
-  calls and written with the transition it leads to. Calls are Events,
-  limited in rate per sandbox.
+  serve ports; a sandbox's last use is held in memory from the sandbox
+  API's calls and written with the transition it leads to. Calls are
+  Events, limited in rate per sandbox.
 - **The leader, by a Lease**, does what must be done once and what
   needs the nodes' reports: placement and the room booked on a node,
   the idle policies, the expiry, a node's drain and loss, the sweep of
-  the object store, the nodes' uplinks, and the door. The room booked
-  is the sum of the sandboxes' statuses, counted at every placement.
+  the object store, the nodes' uplinks, and the sandbox API. The room
+  booked is the sum of the sandboxes' statuses, counted at every
+  placement.
 - **A resume needs no placement**, since a paused sandbox kept its
   room: the leader resumes the pod on its node and writes the
   transition under the sandbox's `resourceVersion`. A restore is placed
@@ -186,54 +187,55 @@ service mesh is ADR 0071.
   the leader hibernates its sandboxes, which come back elsewhere on
   their next call. A node that is gone is removed.
 
-### A sandbox is used at the door
+### A sandbox is used at the sandbox API
 
 - **Two APIs and no third.** Sandboxes are made, read, changed and
-  deleted in the cluster's API. They are used at the door, a listener
-  of the leader behind a Service of the cluster, with a certificate
-  under the installation's CA, whose roots the control plane publishes
-  in a ConfigMap of every namespace. No call is an object, and none
-  passes the cluster's API server.
+  deleted in the cluster's API. They are used at the sandbox API, a
+  listener of the leader behind a Service of the cluster, with a
+  certificate under the installation's CA, whose roots the control plane
+  publishes in a ConfigMap of every namespace. No call is an object, and
+  none passes the cluster's API server.
 - **A sandbox's address follows from its name**:
-  `/v1/namespaces/{namespace}/sandboxes/{name}` at the door. A client
-  that made a sandbox calls it at once, and the call waits while it
-  comes up.
+  `/v1/namespaces/{namespace}/sandboxes/{name}` at the sandbox API. A
+  client that made a sandbox calls it at once, and the call waits while
+  it comes up.
 - **The caller is the cluster's.** A call carries a service account's
-  token for the door's audience; the door has the cluster review it and
-  asks, by an access review on the sandbox, whether the caller may:
-  `sandboxes/exec` `create` for commands and tools, `sandboxes/files`
-  `get` and `update` for files, `sandboxes/portforward` `create` for a
-  port forward, `sandboxes/expose` for serving ports. A Role says who
-  may work in a namespace's sandboxes apart from who may make them, and
-  one with `resourceNames` admits to one sandbox. There are no tokens of
-  the control plane's own.
+  token for the sandbox API's audience; the sandbox API has the cluster
+  review it and asks, by an access review on the sandbox, whether the
+  caller may: `sandboxes/exec` `create` for commands and tools,
+  `sandboxes/files` `get` and `update` for files,
+  `sandboxes/portforward` `create` for a port forward,
+  `sandboxes/expose` for serving ports. A Role says who may work in a
+  namespace's sandboxes apart from who may make them, and one with
+  `resourceNames` admits to one sandbox. There are no tokens of the
+  control plane's own.
 - **The tools are FeOS's baseline** (ADR 0069), one copy: each a REST
   route under the address, and all of them as one stateless MCP server
   at `/mcp`, which offers the tools the caller's rights admit. A tool
   that ran is an answer, whatever its exit code; a call that could not
-  be made is an error that says whether a retry helps. The door adds no
-  tool of its own but the two that serve ports, no terminal, and no
-  call that outlives its request.
+  be made is an error that says whether a retry helps. The sandbox API
+  adds no tool of its own but the two that serve ports, no terminal, and
+  no call that outlives its request.
 - **A call wakes the sandbox** and counts as use: a paused one is
   resumed, a hibernated one restored, and the caller sees one call that
-  took longer. A broken stream is the caller's to open again; the door
-  keeps nothing between calls.
+  took longer. A broken stream is the caller's to open again; the
+  sandbox API keeps nothing between calls.
 
 ### Served ports
 
 - **A port is served** at `<port>--<sandbox>--<namespace>` under a
   domain of the installation, behind the cluster's gateway, to whoever
   has the name, when the spec names it or when a caller with
-  `sandboxes/expose` exposes it. The door carries a request to the
-  port on the sandbox's loopback through FeOS's port forward, as a
+  `sandboxes/expose` exposes it. The sandbox API carries a request to
+  the port on the sandbox's loopback through FeOS's port forward, as a
   pipe, and the request wakes the sandbox and keeps it awake. A name
   longer than a DNS label is not served, and the status says why.
 - **The spec decides whether calls may expose ports**: `exposeByCall`,
-  `Allowed` by default or `Denied`. Where it is denied, the door offers
-  no tool to expose, refuses the route, and serves no port a call
-  exposed before; the ports of the spec are served either way. A
-  sandbox whose spec names its ports and denies exposing by call is
-  reached from outside as its spec says, whatever token calls it.
+  `Allowed` by default or `Denied`. Where it is denied, the sandbox API
+  offers no tool to expose, refuses the route, and serves no port a call
+  exposed before; the ports of the spec are served either way. A sandbox
+  whose spec names its ports and denies exposing by call is reached from
+  outside as its spec says, whatever token calls it.
 - A port whose spec names its clients is served to them alone, inside
   the cluster (ADR 0071).
 
@@ -277,7 +279,7 @@ service mesh is ADR 0071.
   call is published as for a client outside, or reached through an HTTP
   credential with the sandbox's identity (ADR 0071).
 - **Nothing reaches a sandbox from the network**, and no sandbox
-  another: a port is reached through the door alone.
+  another: a port is reached through the sandbox API alone.
 
 ### Credentials stay on the node
 
@@ -307,10 +309,10 @@ service mesh is ADR 0071.
 - **Lines on standard output**, one JSON object each, naming the
   sandbox, or its pod where that is all a record knows: the leader
   writes its nodes' flows, drops, names and HTTP credentials' requests
-  as it receives them (ADR 0013, ADR 0028); the door one line per call
-  with its caller; the controllers one per transition. The cluster's
-  log agent collects them as any pod's output; retention, access and
-  search are the logging stack's.
+  as it receives them (ADR 0013, ADR 0028); the sandbox API one line per
+  call with its caller; the controllers one per transition. The
+  cluster's log agent collects them as any pod's output; retention,
+  access and search are the logging stack's.
 - **Not a record**: a call's output, which goes to its caller; a
   sandbox's own output; content of any kind; traces.
 - **A sandbox's life and its calls are Events** on its object, few
@@ -367,7 +369,7 @@ service mesh is ADR 0071.
 - **`feosd` as a client of the Kubernetes API**, or an adapter beside
   it on the node: no connection to a control plane for placement. Every
   node, where untrusted code runs, would hold a credential RBAC cannot
-  narrow, and the issuer and the door would still need the node's
+  narrow, and the issuer and the sandbox API would still need the node's
   connections.
 - **Join tokens made by a controller and mounted from a Secret**:
   `feosd` unchanged. A DaemonSet mounts one Secret into every pod, so a
@@ -436,9 +438,9 @@ service mesh is ADR 0071.
   builds on ADR 0069 and nowhere else. FeRun's joiner of a cluster's
   workers, `feos-k8s` (ADR 0020), is not this control plane.
 - A leader's failover pauses placement, restores, the idle policies
-  and the door's calls for the time a Lease takes to move. The door is
-  in the path of every call, and whoever takes over the leader holds
-  every node's connection.
+  and the sandbox API's calls for the time a Lease takes to move. The
+  sandbox API is in the path of every call, and whoever takes over the
+  leader holds every node's connection.
 - Whoever may read the installation's Secrets holds its CA's key. The
   boundary kept is the one around a sandbox, not one against the
   cluster's owner.
@@ -468,3 +470,7 @@ service mesh is ADR 0071.
 - 2026-12-10: the kind `SandboxTemplate` is gone. Templates are the
   client's business: a sandbox states its whole spec, and its status
   keeps that spec with the installation's defaults.
+- 2026-12-10: the listener where sandboxes are used is named the
+  sandbox API, in prose and in its names: the Service
+  `feos-sandbox-api`, the flag `--sandbox-api-listen` and feos-admin's
+  `--sandbox-api-url`.

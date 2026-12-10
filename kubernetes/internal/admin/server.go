@@ -4,8 +4,8 @@
 // Package admin is the admin UI's backend: a person signs in with a
 // context of a kubeconfig, and the backend passes the UI's requests to
 // that cluster's API server with the context's credentials, and the UI's
-// calls into a sandbox to the door (ADR 0070) with a token of a service
-// account of the sandbox's namespace. What a person sees and may do is
+// calls into a sandbox to the sandbox API (ADR 0070) with a token of a
+// service account of the sandbox's namespace. What a person sees and may do is
 // what the cluster's RBAC gives the kubeconfig's user: the namespaces are
 // the tenants, the backend adds no rights of its own.
 package admin
@@ -45,13 +45,13 @@ type Server struct {
 	// SecureCookies sets the cookie's Secure flag even without TLS here
 	// (behind a proxy that ends TLS).
 	SecureCookies bool
-	// DoorURL is the door's address, if the backend reaches it directly
-	// (in the cluster: https://feos-door.feos-system.svc). Without it, the
-	// backend forwards a port of the leading replica with the person's
-	// credentials, as kubectl port-forward does.
-	DoorURL string
-	// DoorNamespace is the installation's namespace.
-	DoorNamespace string
+	// SandboxAPIURL is the sandbox API's address, if the backend reaches it
+	// directly (in the cluster: https://feos-sandbox-api.feos-system.svc).
+	// Without it, the backend forwards a port of the leading replica with
+	// the person's credentials, as kubectl port-forward does.
+	SandboxAPIURL string
+	// SandboxAPINamespace is the installation's namespace.
+	SandboxAPINamespace string
 	// SealKey is the key of the seals in which browsers keep kubeconfigs
 	// (seal.go): 32 bytes, the same across restarts. Without it, a random
 	// one: a restart makes every stored kubeconfig unusable.
@@ -71,8 +71,8 @@ func (s *Server) Handler(ctx context.Context) (http.Handler, error) {
 	if s.SessionTTL == 0 {
 		s.SessionTTL = 12 * time.Hour
 	}
-	if s.DoorNamespace == "" {
-		s.DoorNamespace = "feos-system"
+	if s.SandboxAPINamespace == "" {
+		s.SandboxAPINamespace = "feos-system"
 	}
 	if s.SealTTL == 0 {
 		s.SealTTL = 30 * 24 * time.Hour
@@ -98,7 +98,7 @@ func (s *Server) Handler(ctx context.Context) (http.Handler, error) {
 	mux.HandleFunc("GET /auth/session", s.api(s.handleSession))
 	mux.HandleFunc("/api/kube/", s.api(s.signedIn(s.handleKube)))
 	mux.HandleFunc("POST /api/kubeconfig", s.api(s.signedIn(s.handleKubeconfig)))
-	mux.HandleFunc("/api/door/{namespace}/{name}/{rest...}", s.api(s.signedIn(s.handleDoor)))
+	mux.HandleFunc("/api/sandbox-api/{namespace}/{name}/{rest...}", s.api(s.signedIn(s.handleSandboxAPI)))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/", s.handleUI)
 	return securityHeaders(mux), nil
@@ -264,20 +264,20 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) info(sess *session) map[string]any {
-	door := "port-forward"
-	if s.DoorURL != "" {
-		door = "direct"
+	reach := "port-forward"
+	if s.SandboxAPIURL != "" {
+		reach = "direct"
 	}
 	return map[string]any{
-		"ref":           sess.ref,
-		"user":          sess.user.Username,
-		"groups":        sess.user.Groups,
-		"context":       sess.context,
-		"namespace":     sess.namespace,
-		"server":        sess.server,
-		"expires":       sess.expires,
-		"door":          door,
-		"doorNamespace": s.DoorNamespace,
+		"ref":                 sess.ref,
+		"user":                sess.user.Username,
+		"groups":              sess.user.Groups,
+		"context":             sess.context,
+		"namespace":           sess.namespace,
+		"server":              sess.server,
+		"expires":             sess.expires,
+		"sandboxAPI":          reach,
+		"sandboxAPINamespace": s.SandboxAPINamespace,
 	}
 }
 

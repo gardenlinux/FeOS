@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The backend's API: the sign-in (/auth), the cluster's API server passed
-// through with the session's credentials (/api/kube), and the door
-// (/api/door). Every call carries the header that the backend requires
-// against cross-site requests.
+// through with the session's credentials (/api/kube), and the sandbox API
+// (/api/sandbox-api). Every call carries the header that the backend
+// requires against cross-site requests.
 
 const HEADERS = { 'X-Feos-Admin': '1' };
 
@@ -107,23 +107,23 @@ export function rbac(ns, name = '') {
   return `/apis/${RBAC}/v1/namespaces/${encodeURIComponent(ns)}/rolebindings` + (name ? '/' + encodeURIComponent(name) : '');
 }
 
-function doorPath(ns, name, rest, sa, query = {}) {
+function sandboxAPIPath(ns, name, rest, sa, query = {}) {
   const q = new URLSearchParams({ sa, ...query });
-  return `/api/door/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/${rest}?${q}`;
+  return `/api/sandbox-api/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/${rest}?${q}`;
 }
 
 const filePath = (p) => p.replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/');
 
-// SELF is the service account "sa" of a door's call that names the
+// SELF is the service account "sa" of a sandbox API's call that names the
 // person's own, when they signed in as one (the backend's selfSA).
 export const SELF = '@self';
 
-// door: calls into a sandbox, as a service account of its namespace, or as
-// the person's own (SELF).
-export const door = {
-  exec: (ns, name, sa, command, timeout) => call('POST', doorPath(ns, name, 'exec', sa), { command, timeout: timeout || undefined }),
-  dir: (ns, name, sa, path) => call('GET', doorPath(ns, name, 'dirs/' + filePath(path), sa)),
-  read: (ns, name, sa, path) => call('GET', doorPath(ns, name, 'files/' + filePath(path), sa)),
-  write: (ns, name, sa, path, content) => call('PUT', doorPath(ns, name, 'files/' + filePath(path), sa), content, 'application/octet-stream'),
-  processes: (ns, name, sa) => call('GET', doorPath(ns, name, 'processes', sa)),
+// sandboxAPI: calls into a sandbox, as a service account of its namespace,
+// or as the person's own (SELF).
+export const sandboxAPI = {
+  exec: (ns, name, sa, command, timeout) => call('POST', sandboxAPIPath(ns, name, 'exec', sa), { command, timeout: timeout || undefined }),
+  dir: (ns, name, sa, path) => call('GET', sandboxAPIPath(ns, name, 'dirs/' + filePath(path), sa)),
+  read: (ns, name, sa, path) => call('GET', sandboxAPIPath(ns, name, 'files/' + filePath(path), sa)),
+  write: (ns, name, sa, path, content) => call('PUT', sandboxAPIPath(ns, name, 'files/' + filePath(path), sa), content, 'application/octet-stream'),
+  processes: (ns, name, sa) => call('GET', sandboxAPIPath(ns, name, 'processes', sa)),
 };

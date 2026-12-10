@@ -89,11 +89,11 @@ func runIssue(ctx context.Context, args []string, stdout io.Writer) error {
 	fs.StringVar(&o.secret, "secret", "feos-ca", "the CA's Secret")
 	fs.StringVar(&o.caDir, "ca-dir", "", "read the issuer from this directory instead of the cluster (issuer.crt, issuer.key, bundle.crt, issuer.json)")
 	fs.StringVar(&o.trustDomain, "trust-domain", "sandboxes.feos.internal", "the installation's trust domain")
-	fs.StringVar(&o.kind, "kind", "client", "client: a sandbox's certificate; server: the door's")
+	fs.StringVar(&o.kind, "kind", "client", "client: a sandbox's certificate; server: the sandbox API's")
 	fs.StringVar(&o.key, "key", "ed25519", "the leaf's key: ed25519 or p256")
 	fs.StringVar(&o.ns, "ns", "mesh-probe", "client: the sandbox's namespace")
 	fs.StringVar(&o.identity, "identity", "probe", "client: the sandbox's identity")
-	fs.StringVar(&o.id, "id", "", "the SPIFFE ID; default spiffe://<td>/ns/<ns>/sandbox/<identity> (client) or spiffe://<td>/feos/door (server)")
+	fs.StringVar(&o.id, "id", "", "the SPIFFE ID; default spiffe://<td>/ns/<ns>/sandbox/<identity> (client) or spiffe://<td>/feos/sandbox-api (server)")
 	fs.Var(&o.dns, "dns", "server: a DNS name of the certificate (repeatable); default mesh-probe-entrance.mesh-probe.svc")
 	fs.DurationVar(&o.ttl, "ttl", 24*time.Hour, "the leaf's lifetime")
 	fs.StringVar(&o.out, "out", "", "the directory for cert.pem, key.pem and roots.pem")
@@ -132,12 +132,12 @@ func issue(ctx context.Context, o issueOptions) (*issueResult, error) {
 		workload = o.identity
 	case "server":
 		if o.id == "" {
-			o.id = "spiffe://" + o.trustDomain + "/feos/door"
+			o.id = "spiffe://" + o.trustDomain + "/feos/sandbox-api"
 		}
 		if !o.dns.set {
 			o.dns.vals = []string{"mesh-probe-entrance.mesh-probe.svc"}
 		}
-		workload = "door"
+		workload = "sandbox-api"
 	default:
 		return nil, fmt.Errorf("--kind %q: client or server", o.kind)
 	}

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package door
+package sandboxapi
 
 import (
 	"context"
@@ -42,10 +42,10 @@ type mcpCall struct {
 
 // mcp is the sandbox as an MCP server: stateless, so any replica answers
 // any request; it offers the tools the caller's rights admit (ADR 0070).
-func (d *Door) mcp() http.Handler {
+func (srv *Server) mcp() http.Handler {
 	h := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		mc, _ := r.Context().Value(mcpKey{}).(*mcpCall)
-		s := mcp.NewServer(&mcp.Implementation{Name: "feos-sandbox", Version: d.Version}, &mcp.ServerOptions{
+		s := mcp.NewServer(&mcp.Implementation{Name: "feos-sandbox", Version: srv.Version}, &mcp.ServerOptions{
 			Instructions: "Tools run in an isolated, persistent sandbox (" + mc.key.String() + "). " +
 				"Files survive across sessions; the sandbox is not shared with other sandboxes.",
 		})
@@ -53,18 +53,18 @@ func (d *Door) mcp() http.Handler {
 			name := sp.Name
 			s.AddTool(&mcp.Tool{Name: name, Description: sp.Description, InputSchema: sp.InputSchema},
 				func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-					return d.mcpCall(ctx, mc, name, req)
+					return srv.mcpCall(ctx, mc, name, req)
 				})
 		}
 		if mc.expose {
-			d.addExposeTools(s, mc)
+			srv.addExposeTools(s, mc)
 		}
 		return s
 	}, &mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, DisableLocalhostProtection: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		key := types.NamespacedName{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
-		c, err := d.auth.authenticate(ctx, bearer(r))
+		c, err := srv.auth.authenticate(ctx, bearer(r))
 		if err != nil {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="sandbox.feos.neonephos.org"`)
 			writeError(w, http.StatusUnauthorized, err)
@@ -73,13 +73,13 @@ func (d *Door) mcp() http.Handler {
 		mc := &mcpCall{key: key, caller: c}
 		for _, sp := range baseline.Specs() {
 			sub, verb := need(sp.Name)
-			if ok, err := d.auth.may(ctx, c, key.Namespace, key.Name, sub, verb); err == nil && ok {
+			if ok, err := srv.auth.may(ctx, c, key.Namespace, key.Name, sub, verb); err == nil && ok {
 				mc.tools = append(mc.tools, sp)
 			}
 		}
-		if d.PortDomain != "" {
-			if ok, err := d.auth.may(ctx, c, key.Namespace, key.Name, subExpose, "create"); err == nil && ok {
-				mc.expose = d.Sandboxes.ExposeByCall(ctx, key) == nil
+		if srv.PortDomain != "" {
+			if ok, err := srv.auth.may(ctx, c, key.Namespace, key.Name, subExpose, "create"); err == nil && ok {
+				mc.expose = srv.Sandboxes.ExposeByCall(ctx, key) == nil
 			}
 		}
 		if len(mc.tools) == 0 {
@@ -90,15 +90,15 @@ func (d *Door) mcp() http.Handler {
 	})
 }
 
-func (d *Door) mcpCall(ctx context.Context, mc *mcpCall, tool string, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (srv *Server) mcpCall(ctx context.Context, mc *mcpCall, tool string, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	sub, verb := need(tool)
-	if ok, err := d.auth.may(ctx, mc.caller, mc.key.Namespace, mc.key.Name, sub, verb); err != nil || !ok {
+	if ok, err := srv.auth.may(ctx, mc.caller, mc.key.Namespace, mc.key.Name, sub, verb); err != nil || !ok {
 		return errorResult(mc.caller.name() + " may not use " + tool + " any more"), nil
 	}
-	d.Sandboxes.Begin(mc.key)
-	t, _, err := d.wake(ctx, mc.key, mc.caller)
+	srv.Sandboxes.Begin(mc.key)
+	t, _, err := srv.wake(ctx, mc.key, mc.caller)
 	if err != nil {
-		d.Sandboxes.End(mc.key)
+		srv.Sandboxes.End(mc.key)
 		return errorResult("error: " + err.Error()), nil
 	}
 	var progress func(string)
@@ -136,9 +136,9 @@ func (d *Door) mcpCall(ctx context.Context, mc *mcpCall, tool string, req *mcp.C
 	}
 	start := time.Now()
 	res, err := baseline.Call(ctx, t.t, tool, req.Params.Arguments, progress)
-	d.Sandboxes.End(mc.key)
+	srv.Sandboxes.End(mc.key)
 	stop()
-	d.record(t, tool, req.Params.Arguments, res, err, start)
+	srv.record(t, tool, req.Params.Arguments, res, err, start)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -164,7 +164,7 @@ var (
 	unexposeText = "Stop serving a port of this sandbox that expose_port served."
 )
 
-func (d *Door) addExposeTools(s *mcp.Server, mc *mcpCall) {
+func (srv *Server) addExposeTools(s *mcp.Server, mc *mcpCall) {
 	for _, t := range []struct {
 		name, text string
 		on         bool
@@ -178,14 +178,14 @@ func (d *Door) addExposeTools(s *mcp.Server, mc *mcpCall) {
 				if err := json.Unmarshal(req.Params.Arguments, &p); err != nil {
 					return errorResult("error: " + err.Error()), nil
 				}
-				if ok, err := d.auth.may(ctx, mc.caller, mc.key.Namespace, mc.key.Name, subExpose, "create"); err != nil || !ok {
+				if ok, err := srv.auth.may(ctx, mc.caller, mc.key.Namespace, mc.key.Name, subExpose, "create"); err != nil || !ok {
 					return errorResult(mc.caller.name() + " may not expose ports any more"), nil
 				}
-				url, err := d.Sandboxes.Expose(ctx, mc.key, p.Port, t.on)
+				url, err := srv.Sandboxes.Expose(ctx, mc.key, p.Port, t.on)
 				if err != nil {
 					return errorResult("error: " + err.Error()), nil
 				}
-				d.Records.Info("expose", "kind", "expose", "caller", mc.caller.name(), "namespace", mc.key.Namespace,
+				srv.Records.Info("expose", "kind", "expose", "caller", mc.caller.name(), "namespace", mc.key.Namespace,
 					"sandbox", mc.key.Name, "port", p.Port, "exposed", t.on, "url", url)
 				text := fmt.Sprintf("port %d is no longer served", p.Port)
 				if t.on {

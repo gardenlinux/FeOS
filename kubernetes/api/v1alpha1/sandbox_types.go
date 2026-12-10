@@ -58,7 +58,7 @@ type SandboxSpec struct {
 	// +listType=map
 	// +listMapKey=port
 	Ports []PortSpec `json:"ports,omitempty"`
-	// ExposeByCall says whether a caller at the door may serve the
+	// ExposeByCall says whether a caller at the sandbox API may serve the
 	// sandbox's ports (expose_port); Denied serves the ports of the spec
 	// and no others (ADR 0070). Left out: Allowed. It changes in place.
 	// +optional
@@ -209,7 +209,7 @@ type SandboxStatus struct {
 	// ExpiresAt is when a sandbox that is not running expires.
 	// +optional
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
-	// Endpoints are the sandbox's addresses at the door (ADR 0070).
+	// Endpoints are the sandbox's addresses at the sandbox API (ADR 0070).
 	// +optional
 	Endpoints *Endpoints `json:"endpoints,omitempty"`
 	// ExposedPorts are the ports a call exposed (expose_port), beside

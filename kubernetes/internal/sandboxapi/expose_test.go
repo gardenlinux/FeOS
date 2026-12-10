@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package door
+package sandboxapi
 
 import (
 	"context"
@@ -26,10 +26,10 @@ import (
 	"github.com/gardenlinux/feos/kubernetes/internal/sandbox"
 )
 
-// testDoor is a door over a fake cluster with sandboxes ns/allowed and
-// ns/denied, whose caller has every right but sandboxes/expose unless
-// mayExpose.
-func testDoor(t *testing.T, mayExpose bool) *httptest.Server {
+// testServer is a sandbox API over a fake cluster with sandboxes
+// ns/allowed and ns/denied, whose caller has every right but
+// sandboxes/expose unless mayExpose.
+func testServer(t *testing.T, mayExpose bool) *httptest.Server {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	_ = sandboxv1.AddToScheme(scheme)
@@ -54,9 +54,9 @@ func testDoor(t *testing.T, mayExpose bool) *httptest.Server {
 		return true, sar, nil
 	})
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	d := &Door{Kube: kc, Audience: "sandbox.feos.neonephos.org", PortDomain: "ports.example", Log: log, Records: log,
-		Sandboxes: &sandbox.Reconciler{C: c, API: c, PortDomain: "ports.example", DoorURL: "http://door", Log: log}}
-	srv := httptest.NewServer(d.Handler())
+	api := &Server{Kube: kc, Audience: "sandbox.feos.neonephos.org", PortDomain: "ports.example", Log: log, Records: log,
+		Sandboxes: &sandbox.Reconciler{C: c, API: c, PortDomain: "ports.example", SandboxAPIURL: "http://sandbox-api", Log: log}}
+	srv := httptest.NewServer(api.Handler())
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -93,7 +93,7 @@ func mcpTools(t *testing.T, srv *httptest.Server, name string) map[string]bool {
 }
 
 func TestMCPOffersNoExposeToolsWhenDenied(t *testing.T) {
-	srv := testDoor(t, true)
+	srv := testServer(t, true)
 	got := mcpTools(t, srv, "allowed")
 	if !got["expose_port"] || !got["unexpose_port"] {
 		t.Fatalf("Allowed, with sandboxes/expose: %v", got)
@@ -105,7 +105,7 @@ func TestMCPOffersNoExposeToolsWhenDenied(t *testing.T) {
 	if len(got) == 0 {
 		t.Fatal("Denied offers no tool at all")
 	}
-	if got := mcpTools(t, testDoor(t, false), "allowed"); got["expose_port"] {
+	if got := mcpTools(t, testServer(t, false), "allowed"); got["expose_port"] {
 		t.Fatalf("Allowed gives no right: %v", got)
 	}
 }
@@ -124,7 +124,7 @@ func exposeCall(t *testing.T, srv *httptest.Server, method, name, path, body str
 }
 
 func TestExposeRouteRefusedWhenDenied(t *testing.T) {
-	srv := testDoor(t, true)
+	srv := testServer(t, true)
 	for _, c := range []struct{ method, path, body string }{
 		{http.MethodPost, "/expose", `{"port":8080}`},
 		{http.MethodDelete, "/expose/8080", ""},
@@ -141,7 +141,7 @@ func TestExposeRouteRefusedWhenDenied(t *testing.T) {
 		t.Fatalf("POST on Allowed: %d %s", code, body)
 	}
 	// The right is checked first, as before.
-	if code, body := exposeCall(t, testDoor(t, false), http.MethodPost, "denied", "/expose", `{"port":8080}`); code != http.StatusForbidden {
+	if code, body := exposeCall(t, testServer(t, false), http.MethodPost, "denied", "/expose", `{"port":8080}`); code != http.StatusForbidden {
 		t.Fatalf("without sandboxes/expose: %d %s", code, body)
 	}
 }

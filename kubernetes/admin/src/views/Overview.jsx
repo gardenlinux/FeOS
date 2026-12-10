@@ -27,11 +27,11 @@ export function Overview({ navigate, session }) {
     await Promise.all([
       kube.list(res('sandboxes')).then(setSbx).catch((x) => { e.sbx = x; setSbx(null); }),
       kube.list(res('sandboxnodes')).then(setNodes).catch((x) => { e.nodes = x; setNodes(null); }),
-      kube.list(core('pods', session.doorNamespace)).then(setPods).catch((x) => { e.pods = x; setPods(null); }),
+      kube.list(core('pods', session.sandboxAPINamespace)).then(setPods).catch((x) => { e.pods = x; setPods(null); }),
     ]);
     setErrs(e);
     return Object.keys(e).length < 3;
-  }, [session.doorNamespace]);
+  }, [session.sandboxAPINamespace]);
   const [lastOk] = usePoll(load, 5000);
   const counts = phaseCounts(sbx);
   const trouble = (sbx || []).filter((s) => ['Failed', 'Lost'].includes(phaseOf(s)) || problem(s));

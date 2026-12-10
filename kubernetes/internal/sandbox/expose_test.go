@@ -48,7 +48,7 @@ func TestCallsMayExpose(t *testing.T) {
 }
 
 func TestEndpointsWithoutCallPortsWhenDenied(t *testing.T) {
-	r := &Reconciler{PortDomain: "ports.example", DoorURL: "http://door"}
+	r := &Reconciler{PortDomain: "ports.example", SandboxAPIURL: "http://sandbox-api"}
 	s := &sandboxv1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns"}}
 	p := &sandboxv1.SandboxSpec{Ports: []sandboxv1.PortSpec{{Port: 3000}}}
 
@@ -79,7 +79,7 @@ func newExposeReconciler(t *testing.T, objs ...*sandboxv1.Sandbox) *Reconciler {
 		b = b.WithObjects(o)
 	}
 	c := b.Build()
-	return &Reconciler{C: c, API: c, PortDomain: "ports.example", DoorURL: "http://door",
+	return &Reconciler{C: c, API: c, PortDomain: "ports.example", SandboxAPIURL: "http://sandbox-api",
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 }
 

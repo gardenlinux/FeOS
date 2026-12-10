@@ -15,7 +15,7 @@ import (
 )
 
 // ConfigMapName is the ConfigMap in every namespace with the CA's roots,
-// so that a workload mounts them beside its token to trust the door
+// so that a workload mounts them beside its token to trust the sandbox API
 // (ADR 0070), as the cluster does with its own root.
 const ConfigMapName = "feos-sandboxes-ca"
 

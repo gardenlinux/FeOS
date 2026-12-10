@@ -184,7 +184,7 @@ func TestOnlyTheSinksTokenGetsTheCertificate(t *testing.T) {
 	srv, _, asked := testCerts(t, map[string]authnv1.TokenReviewStatus{
 		"good":         sinkUser("log-shipper", Audience),
 		"other-sa":     sinkUser("fluent-bit", Audience),
-		"door":         sinkUser("log-shipper", "sandbox.feos.neonephos.org"),
+		"sandbox-api":  sinkUser("log-shipper", "sandbox.feos.neonephos.org"),
 		"no-audiences": sinkUser("log-shipper"),
 	})
 	_, csr := csrPEM(t)
@@ -195,8 +195,8 @@ func TestOnlyTheSinksTokenGetsTheCertificate(t *testing.T) {
 	}{
 		{"", string(body), http.StatusUnauthorized},
 		{"unknown", string(body), http.StatusUnauthorized},
-		// A token for the door's audience is not one for the sink's.
-		{"door", string(body), http.StatusUnauthorized},
+		// A token for the sandbox API's audience is not one for the sink's.
+		{"sandbox-api", string(body), http.StatusUnauthorized},
 		{"no-audiences", string(body), http.StatusUnauthorized},
 		{"other-sa", string(body), http.StatusForbidden},
 		{"good", `{"csr": "not PEM"}`, http.StatusBadRequest},

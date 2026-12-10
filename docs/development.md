@@ -163,8 +163,8 @@ Each binary is named after where it runs ([ADR 0003](adr/0003-programs.md)):
   `CGO_ENABLED=0`.
 - **`feos-controller-manager`** (`kubernetes/cmd/feos-controller-manager`):
   the Kubernetes control plane, in replicas with a leader by a Lease: the
-  controllers of sandboxes over the cluster's objects, the door with FeOS's
-  tools as REST and MCP, and the port nodes join and connect to
+  controllers of sandboxes over the cluster's objects, the sandbox API
+  with FeOS's tools as REST and MCP, and the port nodes join and connect to
   ([ADR 0070](adr/0070-sandboxes-on-kubernetes-without-ferun.md),
   [ADR 0071](adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md)).
   Beside it in `kubernetes/cmd/`: `feos-admin`, the admin UI's backend,

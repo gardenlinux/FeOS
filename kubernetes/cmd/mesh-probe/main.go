@@ -4,7 +4,7 @@
 // Command mesh-probe tries a mesh's handshakes with the installation's
 // certificates (ADR 0071): it issues test certificates, dials a service of
 // the mesh with a sandbox's certificate as the node's process does, and
-// serves as the door's entrance does for a proxy of the mesh.
+// serves as the sandbox API's entrance does for a proxy of the mesh.
 //
 //	mesh-probe issue --kind client|server --key ed25519|p256 --out DIR
 //	mesh-probe dial  --addr HOST:PORT --cert C --key K --roots R [--matrix]
@@ -27,7 +27,7 @@ import (
 const usage = `usage: mesh-probe <command> [flags]
 
 commands:
-  issue   issue a sandbox's (client) or the door's (server) certificate with the installation's issuer
+  issue   issue a sandbox's (client) or the sandbox API's (server) certificate with the installation's issuer
   dial    dial a TLS server with a client certificate and send one HTTP request; --matrix for every ALPN set
   serve   serve TLS 1.3 with a client certificate and echo each request with the client's ID
   wait    block until terminated

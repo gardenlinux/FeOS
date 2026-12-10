@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { SELF, core, door, kube, res } from '../api.js';
+import { SELF, core, kube, res, sandboxAPI } from '../api.js';
 import { serviceAccountOf } from '../access.js';
 import { Icon } from '../Icon.jsx';
 import {
@@ -64,7 +64,7 @@ function useSandboxEvents(ns, name, uid) {
 }
 
 // SandboxPage is one sandbox: what it is and where, a console and its
-// files through the door, and its object.
+// files through the sandbox API, and its object.
 export function SandboxPage({ ns, name, tab, navigate, session }) {
   const [s, setS] = useState(null);
   const [err, setErr] = useState('');
@@ -290,8 +290,8 @@ function Overview({ s, now, navigate, session, events, onEvents }) {
 
 // SaPicker chooses the service account that calls go as: one of the
 // namespace, or the person's own when they signed in as one and may
-// request its tokens. The door takes a service account's token, never a
-// person's.
+// request its tokens. The sandbox API takes a service account's token,
+// never a person's.
 function SaPicker({ ns, sa, setSa, me }) {
   const sas = useServiceAccounts(ns);
   const canSelf = useCan('create', 'serviceaccounts', me ? me.namespace : '', '', 'token', me ? me.name : '');
@@ -313,7 +313,7 @@ function SaPicker({ ns, sa, setSa, me }) {
         </select>
       ) : <input className="mono" value={sa} onChange={(e) => setSa(e.target.value.trim())} placeholder="agent" size={14} />}
       {theirs && canToken === false && (
-        <span className="small warn" title="The door takes a service account's token for its audience; the backend requests one with your credentials.">
+        <span className="small warn" title="The sandbox API takes a service account's token for its audience; the backend requests one with your credentials.">
           <Icon name="alert" size={12} /> your user may not request tokens of {theirs} (serviceaccounts/token)
         </span>)}
     </label>
@@ -336,7 +336,7 @@ function Console({ ns, name, phase, sa, setSa, me }) {
     setRuns((r) => [...r, entry]);
     let done;
     try {
-      const a = await door.exec(ns, name, sa, command);
+      const a = await sandboxAPI.exec(ns, name, sa, command);
       done = { ...entry, pending: false, exitCode: a.exitCode, output: a.output, truncated: a.truncated, ms: Date.now() - start };
     } catch (e) {
       done = { ...entry, pending: false, error: e.message, ms: Date.now() - start };
@@ -372,7 +372,7 @@ function Console({ ns, name, phase, sa, setSa, me }) {
       </div>
       <div className="console" ref={out}>
         {runs.length === 0 && <div className="muted small">Each command runs with <span className="mono">bash -c</span> in the sandbox,
-          through the door, with a token of the service account above (it needs <span className="mono">sandboxes/exec</span>).
+          through the sandbox API, with a token of the service account above (it needs <span className="mono">sandboxes/exec</span>).
           Enter runs, Shift+Enter breaks the line, ↑ recalls.</div>}
         {runs.map((r) => (
           <div key={r.id} className="run">
@@ -396,7 +396,7 @@ function Console({ ns, name, phase, sa, setSa, me }) {
   );
 }
 
-// Files browses the sandbox's files with the door's ls and read.
+// Files browses the sandbox's files with the sandbox API's ls and read.
 function Files({ ns, name, sa, setSa, workdir, me }) {
   const [path, setPath] = useState(workdir || '/');
   const [input, setInput] = useState(workdir || '/');
@@ -414,7 +414,7 @@ function Files({ ns, name, sa, setSa, workdir, me }) {
       // does not follow a symbolic link (/lib → usr/lib), so it is opened
       // as a directory first, and read as a file when it is none.
       if (!asFile) {
-        const a = await door.dir(ns, name, sa, p);
+        const a = await sandboxAPI.dir(ns, name, sa, p);
         if (a.exitCode === 0) {
           setListing({ path: p, text: a.output || '' });
           setFile(null);
@@ -424,7 +424,7 @@ function Files({ ns, name, sa, setSa, workdir, me }) {
           return;
         }
       }
-      const f = await door.read(ns, name, sa, p);
+      const f = await sandboxAPI.read(ns, name, sa, p);
       setFile({ path: p, text: f.output || '', truncated: f.truncated, image: f.image });
       setInput(p);
     } catch (e) {
@@ -477,8 +477,8 @@ function Files({ ns, name, sa, setSa, workdir, me }) {
   );
 }
 
-// parseLs reads the door's ls output: one entry a line, a directory with
-// a trailing slash, an optional size after the name.
+// parseLs reads the sandbox API's ls output: one entry a line, a directory
+// with a trailing slash, an optional size after the name.
 export function parseLs(text) {
   const out = [];
   for (const raw of text.split('\n')) {

@@ -1,17 +1,17 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Command kubectl-sandbox calls sandboxes at the door from a person's
+// Command kubectl-sandbox calls sandboxes at the sandbox API from a person's
 // machine, as a kubectl plugin (BACKLOG: a command line):
 //
 //	kubectl sandbox exec <sandbox> [-n ns] [--as-sa agent] -- <command>
 //	kubectl sandbox mcp  <sandbox> [-n ns] [--as-sa agent]
 //	kubectl sandbox port-forward <sandbox> <local>:<port> [-n ns] [--as-sa agent]
 //
-// It forwards a local port to the door's Service, requests a token of the
-// service account for the door's audience, and calls. "mcp" serves the
-// sandbox as an MCP server on standard input and output, for MCP clients
-// that start a command rather than dial an address (ADR 0070).
+// It forwards a local port to the sandbox API's Service, requests a token
+// of the service account for the sandbox API's audience, and calls. "mcp"
+// serves the sandbox as an MCP server on standard input and output, for
+// MCP clients that start a command rather than dial an address (ADR 0070).
 package main
 
 import (
@@ -41,9 +41,9 @@ import (
 )
 
 const (
-	doorNamespace = "feos-system"
-	doorName      = "feos-door.feos-system.svc"
-	audience      = "sandbox.feos.neonephos.org"
+	apiNamespace = "feos-system"
+	apiHost      = "feos-sandbox-api.feos-system.svc"
+	audience     = "sandbox.feos.neonephos.org"
 )
 
 func main() {
@@ -75,7 +75,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer c.close()
-	base := "https://" + doorName + ":" + strconv.Itoa(c.port) + "/v1/namespaces/" + c.ns + "/sandboxes/" + name
+	base := "https://" + apiHost + ":" + strconv.Itoa(c.port) + "/v1/namespaces/" + c.ns + "/sandboxes/" + name
 	switch verb {
 	case "exec":
 		os.Exit(c.exec(base, strings.Join(cmd, " "), *uid))
@@ -130,9 +130,9 @@ func connect(ns, sa string) (*conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("a token of %s/%s: %w", ns, sa, err)
 	}
-	cm, err := kube.CoreV1().ConfigMaps(doorNamespace).Get(ctx, "feos-sandboxes-ca", metav1.GetOptions{})
+	cm, err := kube.CoreV1().ConfigMaps(apiNamespace).Get(ctx, "feos-sandboxes-ca", metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("the door's CA: %w", err)
+		return nil, fmt.Errorf("the sandbox API's CA: %w", err)
 	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM([]byte(cm.Data["ca.crt"]))
@@ -142,7 +142,7 @@ func connect(ns, sa string) (*conn, error) {
 	}
 	port := l.Addr().(*net.TCPAddr).Port
 	l.Close()
-	pf := exec.Command("kubectl", "-n", doorNamespace, "port-forward", "svc/feos-door", fmt.Sprintf("%d:443", port))
+	pf := exec.Command("kubectl", "-n", apiNamespace, "port-forward", "svc/feos-sandbox-api", fmt.Sprintf("%d:443", port))
 	// The port-forward ends with the plugin, however the plugin ends
 	// (on Linux; elsewhere when the plugin closes it).
 	endWithParent(pf)
@@ -161,9 +161,9 @@ func connect(ns, sa string) (*conn, error) {
 		return d.DialContext(ctx, network, fmt.Sprintf("127.0.0.1:%d", port))
 	}
 	return &conn{ns: ns, port: port, token: tr.Status.Token, pf: pf,
-		tls: &tls.Config{RootCAs: pool, ServerName: doorName, NextProtos: []string{"http/1.1"}},
+		tls: &tls.Config{RootCAs: pool, ServerName: apiHost, NextProtos: []string{"http/1.1"}},
 		http: &http.Client{Transport: &http.Transport{
-			DialContext: dial, TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: doorName},
+			DialContext: dial, TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: apiHost},
 		}}}, nil
 }
 
@@ -201,8 +201,8 @@ func (c *conn) exec(base, command string, uid int) int {
 	return out.ExitCode
 }
 
-// mcp relays newline-delimited JSON-RPC from standard input to the door's
-// MCP endpoint and its answers, JSON or server-sent events, back.
+// mcp relays newline-delimited JSON-RPC from standard input to the sandbox
+// API's MCP endpoint and its answers, JSON or server-sent events, back.
 func (c *conn) mcp(url string) error {
 	var mu sync.Mutex
 	write := func(b []byte) {
@@ -287,7 +287,7 @@ func (c *conn) post(url string, msg []byte, write func([]byte)) error {
 }
 
 // portForward listens on a local port and carries each connection to the
-// port in the sandbox, over an HTTP/1.1 Upgrade at the door.
+// port in the sandbox, over an HTTP/1.1 Upgrade at the sandbox API.
 func (c *conn) portForward(base, ports string) error {
 	local, remote, ok := strings.Cut(ports, ":")
 	if !ok {
@@ -298,7 +298,7 @@ func (c *conn) portForward(base, ports string) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "Forwarding from %s to port %s of the sandbox\n", l.Addr(), remote)
-	path := strings.TrimPrefix(base, "https://"+doorName+":"+strconv.Itoa(c.port)) + "/ports/" + remote
+	path := strings.TrimPrefix(base, "https://"+apiHost+":"+strconv.Itoa(c.port)) + "/ports/" + remote
 	for {
 		lc, err := l.Accept()
 		if err != nil {
@@ -321,7 +321,7 @@ func (c *conn) forward(lc net.Conn, path string) error {
 	tc := tls.Client(raw, c.tls)
 	defer tc.Close()
 	fmt.Fprintf(tc, "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: feos-portforward\r\n\r\n",
-		path, doorName, c.token)
+		path, apiHost, c.token)
 	br := bufio.NewReader(tc)
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {

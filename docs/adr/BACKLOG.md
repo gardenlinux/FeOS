@@ -331,7 +331,7 @@ names; a line that is given up is deleted. Nothing here is a decision.
 
 ## ADR 0070
 
-- ADR 0070: FeChat for the Kubernetes control plane as a backend of `fechat/`: a chat's sandbox an object of a namespace, its calls through the control plane's door, in place of a fork of the client.
+- ADR 0070: FeChat for the Kubernetes control plane as a backend of `fechat/`: a chat's sandbox an object of a namespace, its calls through the control plane's sandbox API, in place of a fork of the client.
 - ADR 0070: an installer that takes the cluster's pod, service and node ranges from the cluster's own description and gives them to FeOS as denied prefixes, so that no person copies a range.
 - ADR 0070: a warm pool: sandboxes of one spec booted ahead of use, a claim that takes one, and the spec's image baked when the pool is made.
 - ADR 0070: a checkpoint on a schedule while a sandbox runs, per sandbox, so that a lost node costs at most the interval.
@@ -339,7 +339,7 @@ names; a line that is given up is deleted. Nothing here is a decision.
 - ADR 0070: a copy of a sandbox, a new one from another's checkpoint, for agents that branch their work.
 - ADR 0070: a keyed call that outlives its caller (ADR 0023), with a record readable from any replica, which the cluster's API is no place for.
 - ADR 0070: a person who calls under their own name, where the cluster knows people by client certificate or gives them tokens only for its API server.
-- ADR 0070: MCP's own authorization at the door, with the cluster's token issuer as the authorization server.
+- ADR 0070: MCP's own authorization at the sandbox API, with the cluster's token issuer as the authorization server.
 - ADR 0070: a cancellation that finds its call on another replica.
 - ADR 0070: thin client libraries over the two APIs: make a sandbox, call it, hand its MCP address on.
 - ADR 0070: Kubernetes and SSH credentials (ADR 0053), a token for the sandbox's own cluster first, which needs a rule for its one upstream inside the cluster's ranges.
@@ -349,7 +349,7 @@ names; a line that is given up is deleted. Nothing here is a decision.
 - ADR 0070: a quota in memory and vCPUs per namespace, beside the count of objects, and usage per namespace as metrics to charge by.
 - ADR 0070: checkpoints encrypted by a key per namespace, where the bucket's own encryption is not enough for teams that share a cluster.
 - ADR 0070: which machine types of which infrastructures give a worker KVM, and at what loss against bare metal.
-- ADR 0070: the door on every replica, so that calls go on through a leader's failover.
+- ADR 0070: the sandbox API on every replica, so that calls go on through a leader's failover.
 - ADR 0070: a guard pod under a PodDisruptionBudget that holds a cordoned node's removal until its sandboxes are hibernated, with the running ones restored elsewhere at once.
 - ADR 0070: the leader hibernates the longest idle paused sandboxes before their time, to make room for a create or a restore.
 - ADR 0070: egress changed in place on a running sandbox.

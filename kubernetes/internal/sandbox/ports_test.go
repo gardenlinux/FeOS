@@ -55,7 +55,7 @@ func TestPortEndpoints(t *testing.T) {
 		{Port: 3000},
 		{Port: 8080, Clients: []string{"spiffe://cluster.local/ns/shop/sa/frontend"}},
 	}}
-	r := &Reconciler{PortDomain: "boxed.example", EntranceDomain: "entrance.example", DoorURL: "https://door"}
+	r := &Reconciler{PortDomain: "boxed.example", EntranceDomain: "entrance.example", SandboxAPIURL: "https://sandbox-api"}
 	// 8080 was exposed by a call too: the spec, which names clients, wins.
 	ports, long, unserved := r.portEndpoints(testSandbox(), p, []int32{8080, 9000})
 	if len(long) != 0 || len(unserved) != 0 {
@@ -83,7 +83,7 @@ func TestPortEndpointsHTTP(t *testing.T) {
 		{Port: 3000},
 		{Port: 8080, Clients: []string{"spiffe://cluster.local/ns/shop/sa/frontend"}},
 	}}
-	r := &Reconciler{PortDomain: "boxed.example", PortScheme: "http", EntranceDomain: "entrance.example", DoorURL: "https://door"}
+	r := &Reconciler{PortDomain: "boxed.example", PortScheme: "http", EntranceDomain: "entrance.example", SandboxAPIURL: "https://sandbox-api"}
 	ports, _, _ := r.portEndpoints(testSandbox(), p, nil)
 	if len(ports) != 2 {
 		t.Fatalf("ports %+v", ports)
@@ -101,7 +101,7 @@ func TestPortWithClientsWithoutEntrance(t *testing.T) {
 		{Port: 3000},
 		{Port: 8080, Clients: []string{"spiffe://cluster.local/ns/shop/sa/frontend"}},
 	}}
-	r := &Reconciler{PortDomain: "boxed.example", DoorURL: "https://door"}
+	r := &Reconciler{PortDomain: "boxed.example", SandboxAPIURL: "https://sandbox-api"}
 	s := testSandbox()
 	r.setEndpoints(s, &s.Status, p)
 	ports := s.Status.Endpoints.Ports
@@ -131,7 +131,7 @@ func TestByHostKeepsTheScopes(t *testing.T) {
 		{Port: 3000},
 	}}
 	// The entrance's domain under the public one: still not served there.
-	r := &Reconciler{PortDomain: "boxed.example", EntranceDomain: "entrance.boxed.example", DoorURL: "https://door"}
+	r := &Reconciler{PortDomain: "boxed.example", EntranceDomain: "entrance.boxed.example", SandboxAPIURL: "https://sandbox-api"}
 	r.setEndpoints(s, &s.Status, s.Status.Resolved)
 	r.C = hostClient(t, s)
 	ctx := context.Background()
@@ -161,7 +161,7 @@ func TestExposeRefusesAPortThatNamesClients(t *testing.T) {
 		{Port: 8080, Clients: []string{"spiffe://cluster.local/ns/shop/sa/frontend"}},
 	}}
 	c := hostClient(t, s)
-	r := &Reconciler{C: c, API: c, PortDomain: "boxed.example", EntranceDomain: "entrance.example", DoorURL: "https://door",
+	r := &Reconciler{C: c, API: c, PortDomain: "boxed.example", EntranceDomain: "entrance.example", SandboxAPIURL: "https://sandbox-api",
 		Log: slog.New(slog.DiscardHandler)}
 	key := types.NamespacedName{Namespace: "agents", Name: "box"}
 	if _, err := r.Expose(context.Background(), key, 8080, true); !errors.Is(err, ErrPort) {

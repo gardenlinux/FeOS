@@ -44,7 +44,7 @@ type session struct {
 	created   time.Time
 	expires   time.Time
 
-	door doorState
+	sandboxAPI sandboxAPIState
 }
 
 // contextInfo is a context of a kubeconfig as the sign-in offers it.
@@ -238,7 +238,7 @@ func (s *Server) lookup(r *http.Request) *session {
 	}
 	if time.Now().After(sess.expires) {
 		delete(s.byID, sess.id)
-		sess.door.close()
+		sess.sandboxAPI.close()
 		return nil
 	}
 	return sess
@@ -248,7 +248,7 @@ func (s *Server) drop(sess *session) {
 	s.mu.Lock()
 	delete(s.byID, sess.id)
 	s.mu.Unlock()
-	sess.door.close()
+	sess.sandboxAPI.close()
 }
 
 // sweep ends the sessions past their time.
@@ -272,7 +272,7 @@ func (s *Server) sweep(ctx context.Context) {
 		}
 		s.mu.Unlock()
 		for _, sess := range gone {
-			sess.door.close()
+			sess.sandboxAPI.close()
 		}
 	}
 }

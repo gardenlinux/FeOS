@@ -3,7 +3,7 @@
 
 // Command feos-controller-manager is the integration's control plane
 // (ADR 0070): the nodes' port that FeOS's nodes dial (ADR 0070), the
-// controllers of the sandboxes, and the door (ADR 0070) with its
+// controllers of the sandboxes, and the sandbox API (ADR 0070) with its
 // entrance (ADR 0071).
 package main
 
@@ -41,13 +41,13 @@ import (
 	"github.com/gardenlinux/feos/go/pki"
 	sandboxv1 "github.com/gardenlinux/feos/kubernetes/api/v1alpha1"
 	"github.com/gardenlinux/feos/kubernetes/internal/ca"
-	"github.com/gardenlinux/feos/kubernetes/internal/door"
 	"github.com/gardenlinux/feos/kubernetes/internal/fleet"
 	"github.com/gardenlinux/feos/kubernetes/internal/nodes"
 	"github.com/gardenlinux/feos/kubernetes/internal/peers"
 	"github.com/gardenlinux/feos/kubernetes/internal/records"
 	"github.com/gardenlinux/feos/kubernetes/internal/replicas"
 	"github.com/gardenlinux/feos/kubernetes/internal/sandbox"
+	"github.com/gardenlinux/feos/kubernetes/internal/sandboxapi"
 	"github.com/gardenlinux/feos/kubernetes/internal/sink"
 	"github.com/gardenlinux/feos/kubernetes/internal/sweep"
 )
@@ -62,7 +62,7 @@ type options struct {
 	podIP                                   string
 	metrics                                 string
 	health                                  string
-	doorListen                              string
+	sandboxAPIListen                        string
 	podNetwork                              string
 	sweep                                   string
 	join                                    string
@@ -90,7 +90,7 @@ func main() {
 	flag.StringVar(&o.podIP, "pod-ip", os.Getenv("POD_IP"), "this replica's address, where nodes reach it")
 	flag.StringVar(&o.metrics, "metrics-listen", ":8080", "the metrics' port")
 	flag.StringVar(&o.health, "health-listen", ":8081", "the probes' port")
-	flag.StringVar(&o.doorListen, "door-listen", ":8443", "the door's port")
+	flag.StringVar(&o.sandboxAPIListen, "sandbox-api-listen", ":8443", "the sandbox API's port")
 	flag.StringVar(&o.portDomain, "port-domain", "", "the domain under which sandboxes' ports are served, as <port>--<sandbox>--<namespace>.<domain>; empty: none")
 	flag.StringVar(&o.portScheme, "port-scheme", "https", "the scheme of the URLs of the ports under --port-domain: https behind a Gateway that terminates TLS, or http where they are served inside the cluster as plain HTTP")
 	flag.StringVar(&o.servedListen, "served-listen", ":8090", "the port of the served sandbox ports, plain HTTP behind the cluster's Gateway")
@@ -100,14 +100,14 @@ func main() {
 	flag.StringVar(&o.join, "join", "token", "how nodes join: token (a join token per node in a Secret) or pod (their pod's service account token, ADR 0070)")
 	flag.StringVar(&o.sweep, "sweep", sweep.DryRun, "the object store's sweep: off, dry-run or on")
 	flag.StringVar(&o.podNetwork, "pod-network", "fd5a:f305:5b0e::/64", "the installation's ULA /64, a /96 of it per node")
-	flag.StringVar(&o.externalURL, "external-url", "", "the door's address outside the cluster, if it has one")
+	flag.StringVar(&o.externalURL, "external-url", "", "the sandbox API's address outside the cluster, if it has one")
 	flag.StringVar(&o.clusterDomain, "cluster-domain", "", "the cluster's DNS domain, whose names sandboxes with restricted egress resolve too; empty: the one this pod's /etc/resolv.conf names")
 	flag.StringVar(&o.peerRoots, "peer-roots", "", "where the cluster keeps the roots of a mesh's workloads, as <namespace>/<configmap>/<key>, a bundle of PEM certificates (ADR 0071); empty: none, and no entrance")
 	flag.StringVar(&o.entranceListen, "entrance-listen", ":8444", "the entrance's port: mutual TLS for the ports that name their clients (ADR 0071)")
 	flag.StringVar(&o.entranceDomain, "entrance-domain", "", "the domain under which the ports that name their clients are served at the entrance, as <port>--<sandbox>--<namespace>.<domain>; empty: no entrance")
 	flag.StringVar(&o.identityKeyType, "identity-key-type", "ed25519", "the type of the identity key of the sandboxes made from now on: ed25519, or p256 for a mesh whose proxies take no Ed25519 key (ADR 0071); a sandbox keeps the type it was made with")
 	flag.StringVar(&o.sinkEndpoint, "sink-endpoint", "", "the installation's sink, HOST:PORT, to which the nodes ship the sandboxes' output (ADR 0072); empty: none, nothing is shipped")
-	flag.StringVar(&o.sinkServiceAccount, "sink-service-account", "", "the service account, <namespace>/<name>, whose pods the door issues the sink's certificate, spiffe://<trust domain>/sink/<name> (ADR 0072); empty: none")
+	flag.StringVar(&o.sinkServiceAccount, "sink-service-account", "", "the service account, <namespace>/<name>, whose pods the sandbox API issues the sink's certificate, spiffe://<trust domain>/sink/<name> (ADR 0072); empty: none")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(log)
@@ -222,7 +222,7 @@ func run(o options, log *slog.Logger) error {
 		Selector: map[string]string{"app": "feos-controller-manager"}, NodePort: o.nodePort,
 		Self: o.podName, SelfIP: o.podIP, Log: log.With("component", "replicas")}
 	// A replica that starts does not lead: its pod loses a mark of an
-	// earlier run, before the door's Service could send it calls.
+	// earlier run, before the sandbox API's Service could send it calls.
 	if err := set.Mark(ctx, false); err != nil {
 		log.Warn("clear the leader mark", "err", err)
 	}
@@ -230,7 +230,7 @@ func run(o options, log *slog.Logger) error {
 	recordLog := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	sbx := &sandbox.Reconciler{
 		C: mgr.GetClient(), API: mgr.GetAPIReader(), Events: events, Records: recordLog, Issuer: iss,
-		Retention: 24 * time.Hour, Namespace: o.namespace, DefaultIdle: idleOf(o), PortDomain: o.portDomain, PortScheme: o.portScheme, EntranceDomain: o.entranceDomain, DoorURL: "https://feos-door." + domain, ExternalURL: o.externalURL,
+		Retention: 24 * time.Hour, Namespace: o.namespace, DefaultIdle: idleOf(o), PortDomain: o.portDomain, PortScheme: o.portScheme, EntranceDomain: o.entranceDomain, SandboxAPIURL: "https://feos-sandbox-api." + domain, ExternalURL: o.externalURL,
 		ClusterDomain: clusterDomain(o, log), IdentityKeyType: keyType, PeerRoots: roots, Log: log.With("component", "sandboxes"),
 	}
 	svc := fleet.New(fleet.Config{
@@ -303,24 +303,24 @@ func run(o options, log *slog.Logger) error {
 	}); err != nil {
 		return err
 	}
-	doorCerts, err := pki.NewServerCertSource(iss, []string{"feos-door." + domain}, 24*time.Hour, log)
+	apiCerts, err := pki.NewServerCertSource(iss, []string{"feos-sandbox-api." + domain}, 24*time.Hour, log)
 	if err != nil {
 		return err
 	}
-	d := &door.Door{Kube: kube, Sandboxes: sbx, Audience: "sandbox.feos.neonephos.org", Version: version, PortDomain: o.portDomain,
-		Log: log.With("component", "door"), Records: recordLog}
+	api := &sandboxapi.Server{Kube: kube, Sandboxes: sbx, Audience: "sandbox.feos.neonephos.org", Version: version, PortDomain: o.portDomain,
+		Log: log.With("component", "sandbox-api"), Records: recordLog}
 	if sinkName != "" {
 		certs := sink.NewCerts(kube, iss, sinkNS, sinkName, log.With("component", "sink"))
-		d.Sink = certs
+		api.Sink = certs
 		log.Info("sink", "endpoint", o.sinkEndpoint, "service_account", o.sinkServiceAccount, "id", certs.ID())
 	} else if o.sinkEndpoint != "" {
 		log.Info("sink", "endpoint", o.sinkEndpoint, "service_account", "")
 	}
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
-		go func() { _ = doorCerts.Run(ctx) }()
+		go func() { _ = apiCerts.Run(ctx) }()
 		srv := &http.Server{
-			Addr: o.doorListen, Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second,
-			TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: doorCerts.GetCertificate,
+			Addr: o.sandboxAPIListen, Handler: api.Handler(), ReadHeaderTimeout: 10 * time.Second,
+			TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: apiCerts.GetCertificate,
 				// HTTP/1.1 too: a port forward takes the connection over.
 				NextProtos: []string{"h2", "http/1.1"}},
 		}
@@ -338,7 +338,7 @@ func run(o options, log *slog.Logger) error {
 		return err
 	}
 	if o.portDomain != "" {
-		served := d.Served(o.portDomain)
+		served := api.Served(o.portDomain)
 		if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 			// Plain HTTP behind the Gateway, which terminates TLS; no
 			// timeouts of its own, so that a WebSocket lives as long as it
@@ -359,7 +359,7 @@ func run(o options, log *slog.Logger) error {
 		}
 	}
 	if o.entranceDomain != "" {
-		if err := addEntrance(mgr, o, d, iss, roots, log); err != nil {
+		if err := addEntrance(mgr, o, api, iss, roots, log); err != nil {
 			return err
 		}
 	}
@@ -386,18 +386,18 @@ func run(o options, log *slog.Logger) error {
 }
 
 // addEntrance adds the entrance (ADR 0071): the ports that name their
-// clients, over mutual TLS, at the replica that leads, as the door. It
-// presents the door's own certificate, with the door's ID.
-func addEntrance(mgr manager.Manager, o options, d *door.Door, iss *pki.Issuer, roots *peers.Roots, log *slog.Logger) error {
-	cert, err := door.NewCert(iss, 24*time.Hour, log.With("component", "entrance"))
+// clients, over mutual TLS, at the replica that leads, as the sandbox API.
+// It presents the sandbox API's own certificate, with the sandbox API's ID.
+func addEntrance(mgr manager.Manager, o options, api *sandboxapi.Server, iss *pki.Issuer, roots *peers.Roots, log *slog.Logger) error {
+	cert, err := sandboxapi.NewCert(iss, 24*time.Hour, log.With("component", "entrance"))
 	if err != nil {
-		return fmt.Errorf("the door's certificate: %w", err)
+		return fmt.Errorf("the sandbox API's certificate: %w", err)
 	}
-	log.Info("entrance", "domain", o.entranceDomain, "peer_roots", roots.Ref.String(), "door_id", cert.ID())
-	h := d.Entrance(o.entranceDomain, cert.ID())
+	log.Info("entrance", "domain", o.entranceDomain, "peer_roots", roots.Ref.String(), "sandbox_api_id", cert.ID())
+	h := api.Entrance(o.entranceDomain, cert.ID())
 	return mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		go func() { _ = cert.Run(ctx) }()
-		srv := door.EntranceServer(o.entranceListen, h, cert.GetCertificate, roots.Pool)
+		srv := sandboxapi.EntranceServer(o.entranceListen, h, cert.GetCertificate, roots.Pool)
 		go func() {
 			<-ctx.Done()
 			sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

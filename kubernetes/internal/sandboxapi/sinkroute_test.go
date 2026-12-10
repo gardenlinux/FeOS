@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package door
+package sandboxapi
 
 import (
 	"io"
@@ -13,15 +13,15 @@ import (
 	"github.com/gardenlinux/feos/kubernetes/internal/sink"
 )
 
-func TestTheDoorIssuesTheSinksCertificateOnlyWithASink(t *testing.T) {
+func TestTheSandboxAPIIssuesTheSinksCertificateOnlyWithASink(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	reached := 0
 	for _, withSink := range []bool{false, true} {
-		d := &Door{Log: log, Records: log}
+		api := &Server{Log: log, Records: log}
 		if withSink {
-			d.Sink = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { reached++; w.WriteHeader(http.StatusTeapot) })
+			api.Sink = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { reached++; w.WriteHeader(http.StatusTeapot) })
 		}
-		srv := httptest.NewServer(d.Handler())
+		srv := httptest.NewServer(api.Handler())
 		resp, err := http.Post(srv.URL+sink.Path, "application/json", nil)
 		srv.Close()
 		if err != nil {

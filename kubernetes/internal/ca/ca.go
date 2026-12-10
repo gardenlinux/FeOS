@@ -31,7 +31,7 @@ type Options struct {
 	Namespace   string
 	TrustDomain string
 	// Domain is the control plane's DNS domain: the names of the nodes'
-	// port and of the door lie under it, and the CA permits no other.
+	// port and of the sandbox API lie under it, and the CA permits no other.
 	Domain string
 }
 

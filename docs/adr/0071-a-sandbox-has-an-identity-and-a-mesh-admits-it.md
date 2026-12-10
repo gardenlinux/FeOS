@@ -15,9 +15,9 @@ proxy of the mesh per sandbox and without a Kubernetes object per
 sandbox. A sandbox calls a service of the mesh through an HTTP
 credential that its node dials in mutual TLS with the sandbox's
 certificate. A client of the mesh calls a sandbox's port at an entrance
-of the door, which presents the door's own ID and admits only the
-clients the port's spec names. The integration implements TLS 1.3 and
-X.509-SVIDs and nothing of a mesh's own.
+of the sandbox API, which presents the sandbox API's own ID and admits
+only the clients the port's spec names. The integration implements TLS
+1.3 and X.509-SVIDs and nothing of a mesh's own.
 
 ## Context
 
@@ -76,7 +76,7 @@ X.509-SVIDs and nothing of a mesh's own.
 ### The exchange of roots
 
 - **The installation publishes its roots** in a ConfigMap of every
-  namespace, as it does for the door's callers (ADR 0070).
+  namespace, as it does for the sandbox API's callers (ADR 0070).
 - **The mesh's owner makes them an anchor of the mesh, for the
   installation's trust domain**, in the mesh's own configuration. A mesh
   whose owner did nothing admits no sandbox.
@@ -136,33 +136,33 @@ spec:
 
 - **`clients`** on a port of the spec lists SPIFFE IDs, each exact or
   ending in `*`. A port with clients is served at the entrance inside
-  the cluster and nowhere else; at its public name the door answers as
-  for a port that is not served. A port exposed by a call has no
-  clients. The list changes in place.
-- **The entrance** is a listener of the door at a Service of its own.
-  It takes TLS 1.3 with a client certificate and nothing else, verifies
-  the client by the mesh's roots, reads the one URI of its certificate,
-  and refuses an ID that is not among the port's clients before the
-  sandbox is woken.
-- **The door presents its own identity**, `spiffe://<trust
-  domain>/feos/door`, in a P-256 certificate of the installation's CA
-  that it renews with a new key, which never leaves its memory. A client
-  verifies the door by that ID: the door speaks for the sandboxes behind
-  it, as it does for every call.
+  the cluster and nowhere else; at its public name the sandbox API
+  answers as for a port that is not served. A port exposed by a call has
+  no clients. The list changes in place.
+- **The entrance** is a listener of the sandbox API at a Service of its
+  own. It takes TLS 1.3 with a client certificate and nothing else,
+  verifies the client by the mesh's roots, reads the one URI of its
+  certificate, and refuses an ID that is not among the port's clients
+  before the sandbox is woken.
+- **The sandbox API presents its own identity**, `spiffe://<trust
+  domain>/feos/sandbox-api`, in a P-256 certificate of the
+  installation's CA that it renews with a new key, which never leaves
+  its memory. A client verifies the sandbox API by that ID: the sandbox
+  API speaks for the sandboxes behind it, as it does for every call.
 - **A port's name at the entrance** is `<port>--<sandbox>--<namespace>`
-  under a domain of the entrance's own, a setting. The door routes by
-  the request's Host and serves the protocols a mesh's proxy offers,
-  `http/1.1` and HTTP/2 under the mesh's names.
-- **The sandbox learns who calls**: the door sets a header with the
-  client's ID on every request and removes one of that name that a
-  client sent. A request wakes the sandbox and is a line of the door's
-  with the client's ID.
+  under a domain of the entrance's own, a setting. The sandbox API
+  routes by the request's Host and serves the protocols a mesh's proxy
+  offers, `http/1.1` and HTTP/2 under the mesh's names.
+- **The sandbox learns who calls**: the sandbox API sets a header with
+  the client's ID on every request and removes one of that name that a
+  client sent. A request wakes the sandbox and is a line of the sandbox
+  API's with the client's ID.
 - **The mesh's owner tells the mesh of the entrance** in the mesh's own
   objects: one service entry for every name under the entrance's
   domain, and a destination rule that has the proxy use its workload's
-  certificate and expect the door's ID. The integration writes none of
-  them, and a client outside any mesh with a certificate under the
-  given roots is admitted the same way.
+  certificate and expect the sandbox API's ID. The integration writes
+  none of them, and a client outside any mesh with a certificate under
+  the given roots is admitted the same way.
 
 ### What it does not use
 
@@ -199,13 +199,13 @@ spec:
   sandboxes' side or the clients': stable APIs only. The services would
   see the gateway and not the sandbox, or route by a server name in a
   format of the mesh's own, which the sandbox chooses.
-- **The door presents each sandbox's ID, chosen by the server name**,
-  with a Service per served port so that the mesh knows each name: the
-  client would see the sandbox and not the door. A new Service reaches
-  the service rules of every node and the configuration of every proxy
-  that sees it, by default every proxy; a sandbox that serves a port
-  would change the cluster's objects, for a check of the server that the
-  door's own ID already gives.
+- **The sandbox API presents each sandbox's ID, chosen by the server
+  name**, with a Service per served port so that the mesh knows each
+  name: the client would see the sandbox and not the sandbox API. A new
+  Service reaches the service rules of every node and the configuration
+  of every proxy that sees it, by default every proxy; a sandbox that
+  serves a port would change the cluster's objects, for a check of the
+  server that the sandbox API's own ID already gives.
 - **The sandbox presents its own certificate, and TLS ends on its
   node**: the client would verify the sandbox, and the plaintext would
   pass no program of the control plane. It needs inbound bindings,
@@ -239,10 +239,11 @@ spec:
   mesh's. A service without a proxy of the mesh is not reached.
 - The service sees a node's address as the source and the sandbox's ID
   in the certificate: a policy by address says nothing about a sandbox.
-- A client of the mesh verifies the door, not the sandbox; that the
-  door leads to the sandbox its name says is the control plane's word.
-  The door and the node's process hold the plaintext of these requests,
-  as of every call and every HTTP credential's.
+- A client of the mesh verifies the sandbox API, not the sandbox; that
+  the sandbox API leads to the sandbox its name says is the control
+  plane's word. The sandbox API and the node's process hold the
+  plaintext of these requests, as of every call and every HTTP
+  credential's.
 - Callers from the internet have no SPIFFE ID: a public port stays open
   to whoever has its name.
 - The verifiers see the identity, not which sandbox called; the records
@@ -257,9 +258,12 @@ spec:
   authentication admitted a sandbox's P-256 certificate from a worker's
   host network and matched its ID in a policy, a prefix with `*`
   included, and ended an Ed25519 one in the handshake; a mesh client
-  reached a sandbox's port through the entrance with the door's ID, and
-  one whose ID the port did not name was refused. The tests take meshes
-  of Istio's RSA 2048 keys and of P-256 (dcf75824), and the entrance
-  serves HTTP/2 under the mesh's names on any Go release.
+  reached a sandbox's port through the entrance with the sandbox API's
+  ID, and one whose ID the port did not name was refused. The tests take
+  meshes of Istio's RSA 2048 keys and of P-256 (dcf75824), and the
+  entrance serves HTTP/2 under the mesh's names on any Go release.
 - 2026-12-10: the identity is a name a sandbox's spec states, since
   there are no templates (ADR 0070).
+- 2026-12-10: with the sandbox API's name (ADR 0070), its ID at the
+  entrance is `spiffe://<trust domain>/feos/sandbox-api`, which a
+  mesh's destination rule expects.

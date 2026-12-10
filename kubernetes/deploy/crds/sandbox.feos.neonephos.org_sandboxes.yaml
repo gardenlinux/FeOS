@@ -124,7 +124,7 @@ spec:
                 type: array
               exposeByCall:
                 description: |-
-                  ExposeByCall says whether a caller at the door may serve the
+                  ExposeByCall says whether a caller at the sandbox API may serve the
                   sandbox's ports (expose_port); Denied serves the ports of the spec
                   and no others (ADR 0070). Left out: Allowed. It changes in place.
                 enum:
@@ -330,8 +330,8 @@ spec:
                   sandbox's pod was last given (ADR 0070).
                 type: string
               endpoints:
-                description: Endpoints are the sandbox's addresses at the door (ADR
-                  0070).
+                description: Endpoints are the sandbox's addresses at the sandbox
+                  API (ADR 0070).
                 properties:
                   cluster:
                     type: string
@@ -498,7 +498,7 @@ spec:
                     type: array
                   exposeByCall:
                     description: |-
-                      ExposeByCall says whether a caller at the door may serve the
+                      ExposeByCall says whether a caller at the sandbox API may serve the
                       sandbox's ports (expose_port); Denied serves the ports of the spec
                       and no others (ADR 0070). Left out: Allowed. It changes in place.
                     enum:

@@ -382,7 +382,7 @@ func testIssuer(t *testing.T) *pki.Issuer {
 
 func testReconciler(t *testing.T, iss *pki.Issuer) *Reconciler {
 	discard := slog.New(slog.DiscardHandler)
-	return &Reconciler{Issuer: iss, Log: discard, Records: discard, DoorURL: "https://feos-door.feos-system.svc",
+	return &Reconciler{Issuer: iss, Log: discard, Records: discard, SandboxAPIURL: "https://feos-sandbox-api.feos-system.svc",
 		activity: map[types.NamespacedName]*activity{}}
 }
 

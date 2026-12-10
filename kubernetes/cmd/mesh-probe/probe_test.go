@@ -105,13 +105,13 @@ func TestIssueClient(t *testing.T) {
 
 func TestIssueServer(t *testing.T) {
 	ca := newCA(t)
-	door := "spiffe://" + td + "/feos/door"
+	api := "spiffe://" + td + "/feos/sandbox-api"
 	t.Run("ed25519 has the URI and the DNS names", func(t *testing.T) {
 		res, err := issue(context.Background(), issueOpts(ca, "server", "ed25519", t.TempDir()))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.Call != callPod || !slices.Equal(res.Leaf.URIs, []string{door}) ||
+		if res.Call != callPod || !slices.Equal(res.Leaf.URIs, []string{api}) ||
 			!slices.Equal(res.Leaf.DNSNames, []string{"mesh-probe-entrance.mesh-probe.svc"}) ||
 			!slices.Contains(res.Leaf.ExtKeyUsage, "serverAuth") {
 			t.Fatalf("%+v", res)
@@ -122,14 +122,14 @@ func TestIssueServer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.Call != callAddon || !slices.Equal(res.Leaf.URIs, []string{door}) || len(res.Leaf.DNSNames) != 0 ||
+		if res.Call != callAddon || !slices.Equal(res.Leaf.URIs, []string{api}) || len(res.Leaf.DNSNames) != 0 ||
 			len(res.Notes) != 1 || !slices.Equal(res.Leaf.ExtKeyUsage, []string{"serverAuth"}) {
 			t.Fatalf("%+v", res)
 		}
 	})
 	t.Run("names under the control plane's domain are refused", func(t *testing.T) {
 		o := issueOpts(ca, "server", "ed25519", t.TempDir())
-		o.dns = stringsFlag{vals: []string{"feos-door.feos-system.svc"}, set: true}
+		o.dns = stringsFlag{vals: []string{"feos-sandbox-api.feos-system.svc"}, set: true}
 		o.call = "pod"
 		if _, err := issue(context.Background(), o); err == nil {
 			t.Fatal("issued a name of the control plane")
@@ -206,10 +206,10 @@ func startServe(t *testing.T, o serveOptions) (string, *syncBuffer) {
 }
 
 // The probe against itself: a sandbox's certificate of each key type to a
-// door's of each, over every ALPN set of the matrix.
+// sandbox API's of each, over every ALPN set of the matrix.
 func TestDialServe(t *testing.T) {
 	ca := newCA(t)
-	door := "spiffe://" + td + "/feos/door"
+	api := "spiffe://" + td + "/feos/sandbox-api"
 	sandbox := "spiffe://" + td + "/ns/team-a/sandbox/agent"
 	for _, serverKey := range []string{"ed25519", "p256"} {
 		srvDir := t.TempDir()
@@ -231,7 +231,7 @@ func TestDialServe(t *testing.T) {
 					res := dial(context.Background(), dialOptions{
 						addr: addr, sni: "8080--box--team-a.entrance.test", path: "/whoami", method: "GET",
 						cert: filepath.Join(cliDir, "cert.pem"), key: filepath.Join(cliDir, "key.pem"), alpn: alpn,
-						roots: filepath.Join(srvDir, "roots.pem"), serverID: stringsFlag{vals: []string{door}},
+						roots: filepath.Join(srvDir, "roots.pem"), serverID: stringsFlag{vals: []string{api}},
 						proto: "auto", timeout: 5 * time.Second, maxBody: 4096,
 					})
 					if res.HandshakeError != "" || res.HTTPError != "" || res.HTTP == nil || res.HTTP.Status != 200 {

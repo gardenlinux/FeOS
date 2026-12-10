@@ -69,7 +69,7 @@ function AccessOf({ ns }) {
       <ErrBox err={err} onClose={() => setErr('')} />
       <section className="pane">
         <div className="pane-toolbar"><h3>Service accounts</h3><span className="spacer" />
-          <span className="muted small">an agent's identity in the namespace: its token reaches the API server and the door</span></div>
+          <span className="muted small">an agent's identity in the namespace: its token reaches the API server and the sandbox API</span></div>
         {canSa !== false && canRb !== false && <NewServiceAccount ns={ns} onDone={reload} />}
         {sas && (sas.length === 0 ? <Empty icon="users" title="No service accounts" /> : (
           <table className="table">
