@@ -55,18 +55,9 @@ pub async fn handle_create_vm(
         return;
     }
 
+    // The record says Creating since the dispatcher saved it: an event of
+    // it would be another write of the record, which Created's waits for.
     info!("VmWorker ({vm_id}): Starting creation process.");
-    crate::vmm::broadcast_state_change_event(
-        &broadcast_tx,
-        &vm_id,
-        "microvm-service",
-        VmStateChangedEvent {
-            new_state: VmState::Creating as i32,
-            reason: "VM creation process started".to_string(),
-        },
-        None,
-    )
-    .await;
 
     let image_dir = match guest_dir(&vm_id) {
         Ok(dir) => dir,

@@ -145,7 +145,7 @@ nothing of the machine up but the pods' network ([below](#the-pods-network)).
 | `/var/lib/feos/volumes/<id>.pb` | a volume (a `feos.volume.v1.Volume`); `empty-layer.img`, the image of the volumes' empty L0 |
 | `/var/lib/feos/feosd.lock` | the lock of the one `feosd` on the node, with its pid |
 | `/var/lib/feos/suspended-for-stop.json` | the pods a stop of `feosd` suspended, for the next `feosd` to resume ([On Kubernetes](#on-kubernetes)) |
-| `/var/lib/feos/vms.db` | the microVM records (SQLite), by the pod's ID: a UUID as its 16 bytes, a short ID as text |
+| `/var/lib/feos/vms.db` | the microVM records (SQLite, in WAL mode, with `vms.db-wal` and `vms.db-shm` beside it), by the pod's ID: a UUID as its 16 bytes, a short ID as text |
 | `/var/lib/feos/vms/firecracker/<id>/` | a microVM's jail: `jail.json` and the chroot `root/` |
 | `/var/lib/feos/disk/` | diskd's state: the pods' disks, the chunk cache ([disk.md](disk.md)), the lock `diskd.lock` |
 | `/var/lib/feos/images/` | pulled images, a `metadata.json` each |
