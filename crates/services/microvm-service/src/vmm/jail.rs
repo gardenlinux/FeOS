@@ -134,10 +134,13 @@ const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 /// Why `spawn_in_cgroup` started nothing.
 #[derive(Debug)]
 pub enum Spawn {
-    /// No process was made: clone3(2), or its CLONE_INTO_CGROUP, is
-    /// refused here (Linux before 5.7, a seccomp filter that answers
-    /// ENOSYS or EPERM), or what it takes does not open. Starting it as
-    /// before may work.
+    /// No process was made, nor will one be: clone3(2), or its
+    /// CLONE_INTO_CGROUP, is refused here (Linux before 5.7, a seccomp
+    /// filter that answers ENOSYS or EPERM). Starting it as before works.
+    Unsupported(io::Error),
+    /// No process was made this time: what it takes does not open, or
+    /// clone3(2) failed for the moment (EAGAIN at pids.max, ENOMEM).
+    /// Starting it as before may work.
     Refused(io::Error),
     /// The process was made, and its exec failed.
     Exec(io::Error),
@@ -246,7 +249,11 @@ pub fn spawn_in_cgroup(
         }
     }
     if pid < 0 {
-        return Err(Spawn::Refused(io::Error::last_os_error()));
+        let e = io::Error::last_os_error();
+        return Err(match e.raw_os_error() {
+            Some(libc::ENOSYS | libc::EPERM | libc::EINVAL) => Spawn::Unsupported(e),
+            _ => Spawn::Refused(e),
+        });
     }
     let pid = pid as i32;
     drop(reported);

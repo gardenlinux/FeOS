@@ -123,15 +123,19 @@ const DATA_DISK: &str = "data";
 /// A volume in the jail, and its drive: `volume<N>`.
 const VOLUME_DISK: &str = "volume";
 
-/// Set once the jailer could not be started in a VM's cgroup, which is
-/// logged once as a warning, again only for debugging.
-static CLONE_REFUSED: AtomicBool = AtomicBool::new(false);
+/// Set once this kernel or its seccomp filter refused to start a jailer in
+/// a VM's cgroup, which is logged once as a warning, again only for
+/// debugging: it refuses every start.
+static CLONE_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+/// Set once a jailer could not be started in its VM's cgroup and moved
+/// there, for whatever reason.
+static JAILER_MOVED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a jailer of this process could not be started in its VM's
 /// cgroup and moved there, which takes longer: for the tests, which a
 /// slow start would not fail.
 pub fn jailer_moved() -> bool {
-    CLONE_REFUSED.load(Ordering::Relaxed)
+    JAILER_MOVED.load(Ordering::Relaxed)
 }
 
 /// How a VMM process ended: its exit code, 128 + the signal when signalled,
@@ -995,12 +999,18 @@ impl FirecrackerAdapter {
                         vmm.jailer.display()
                     )))
                 }
-                Err(jail::Spawn::Refused(e)) => {
-                    if CLONE_REFUSED.swap(true, Ordering::Relaxed) {
+                Err(jail::Spawn::Unsupported(e)) => {
+                    JAILER_MOVED.store(true, Ordering::Relaxed);
+                    if CLONE_UNSUPPORTED.swap(true, Ordering::Relaxed) {
                         debug!("FirecrackerAdapter ({vm_id}): The jailer cannot start in the VM's cgroup, and moves there: {e}");
                     } else {
                         warn!("FirecrackerAdapter ({vm_id}): The jailer cannot start in the VM's cgroup, and moves there, which takes longer: {e}");
                     }
+                }
+                // Not this kernel's refusal: told every time.
+                Err(jail::Spawn::Refused(e)) => {
+                    JAILER_MOVED.store(true, Ordering::Relaxed);
+                    warn!("FirecrackerAdapter ({vm_id}): The jailer did not start in the VM's cgroup, and moves there: {e}");
                 }
             }
         }
