@@ -270,8 +270,15 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "wal");
         assert!(dir.path().join("vms.db-wal").exists());
+        // Closed, as when feosd ends: a dropped pool closes its
+        // connections later, the closed one has, and the last of them
+        // checkpointed the log into the database and removed it.
+        repository.pool.close().await;
+        assert!(
+            !dir.path().join("vms.db-wal").exists(),
+            "the log was not checkpointed"
+        );
         // Opened again, as by the next feosd, it has what was written.
-        drop(repository);
         let again = VmRepository::connect(&url).await.unwrap();
         assert!(again.get_vm(short).await.unwrap().is_some());
     }
