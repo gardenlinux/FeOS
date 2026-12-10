@@ -263,6 +263,11 @@ struct Pod {
     /// to its guest, so that the last record read is the last one pushed
     /// (ADR 0028): one pod's push waits for no other pod's.
     ca_push: Arc<tokio::sync::Mutex<()>>,
+    /// Closed once the first writing of the pods' rules that has the new
+    /// pod ended, written or not, which its create waits for: its bring-up
+    /// starts its microVM after it (`rules_written`). None: the rules had
+    /// the pod before its bring-up began.
+    rules: Option<watch::Receiver<()>>,
 }
 
 impl Pod {
@@ -277,6 +282,7 @@ impl Pod {
             ending: 0,
             pull_token: None,
             ca_push: Arc::default(),
+            rules: None,
         }
     }
 
@@ -601,12 +607,20 @@ impl Pods {
         };
         info!("Pods: {pod_id} created");
         self.set_pull_token(&pod_id, pull_token);
-        // The pod's rules stand before its TAP device carries a frame.
+        self.announce(&info, false);
+        // The pod's rules stand before its TAP device carries a frame: its
+        // bring-up opens its disk while they are written, and starts its
+        // microVM, which opens the TAP device, after them. The create
+        // answers once they are written, as before.
+        let (written, rules) = watch::channel(());
+        if let Some(pod) = self.pods().get_mut(&pod_id) {
+            pod.rules = Some(rules);
+        }
+        self.spawn_bring_up(&pod_id);
         if let Err(e) = self.apply_network().await {
             warn!("Pods: Failed to set the pods' rules: {e}");
         }
-        self.announce(&info, false);
-        self.spawn_bring_up(&pod_id);
+        drop(written);
         Ok(shown(info))
     }
 
@@ -3072,6 +3086,7 @@ impl Pods {
                     self.delete_vm(pod_id).await?;
                 }
                 Some(VmState::Created | VmState::Stopped) => {
+                    self.rules_written(pod_id).await;
                     let request = Request::new(StartVmRequest { vm_id });
                     self.inner.vms.start_vm(request).await?;
                     return Ok(true);
@@ -3135,6 +3150,17 @@ impl Pods {
             }
             // The guest's attach is an event of its microVM.
             let _ = timeout(POLL, changed).await;
+        }
+    }
+
+    /// Waits until the first writing of the pods' rules with the new pod
+    /// ended, as its create has it (`Pod::rules`): a TAP device without its
+    /// pod's rules drops what it carries, as `no-rule`, until they come.
+    async fn rules_written(&self, pod_id: &str) {
+        let rules = self.pods().get(pod_id).and_then(|pod| pod.rules.clone());
+        if let Some(mut rules) = rules {
+            // Its sender goes when the writing ended: never a value.
+            let _ = rules.changed().await;
         }
     }
 

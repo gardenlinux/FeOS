@@ -783,7 +783,10 @@ pod and reason.
 rules change; when only members of groups or the node's addresses change,
 it adds and removes set elements in one batch. It writes the rules again
 when a group changes and every minute, which picks up new addresses of
-the node.
+the node. A new pod's rules stand before its TAP device carries a frame:
+`CreatePod` writes them and answers once they are written, while the
+pod's bring-up opens its disk, and the bring-up starts the microVM, which
+opens the TAP device, only once that writing has ended.
 
 Other tables still apply: where Docker or a firewall sets the `FORWARD`
 policy to drop, pods reach nothing until it lets them through.
