@@ -15,6 +15,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -62,6 +63,11 @@ type Server struct {
 
 	store
 	seals *sealer
+	// scripts are the CSP sources of the UI's pages with inline scripts,
+	// by file (pageScripts).
+	scripts map[string]string
+	// explorer is what the API explorer reads and calls (explorer.go).
+	explorer explorer
 }
 
 // Handler is the backend's HTTP handler. It fails on a seal key that is
@@ -88,6 +94,12 @@ func (s *Server) Handler(ctx context.Context) (http.Handler, error) {
 		return nil, err
 	}
 	s.seals = seals
+	if s.scripts, err = pageScripts(s.UI); err != nil {
+		return nil, fmt.Errorf("the UI's inline scripts: %w", err)
+	}
+	if s.explorer, err = newExplorer(s.UI); err != nil {
+		return nil, fmt.Errorf("the API explorer's document: %w", err)
+	}
 	go s.sweep(ctx)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /auth/contexts", s.api(s.handleContexts))
@@ -99,6 +111,13 @@ func (s *Server) Handler(ctx context.Context) (http.Handler, error) {
 	mux.HandleFunc("/api/kube/", s.api(s.signedIn(s.handleKube)))
 	mux.HandleFunc("POST /api/kubeconfig", s.api(s.signedIn(s.handleKubeconfig)))
 	mux.HandleFunc("/api/sandbox-api/{namespace}/{name}/{rest...}", s.api(s.signedIn(s.handleSandboxAPI)))
+	// The API explorer's (explorer.go): the sandbox API's document, and its
+	// routes in their own shape below /api/sandbox-api. That pattern is
+	// more specific than the UI's above and wins where both match, which
+	// only a sandbox named namespaces in a namespace named v1 could.
+	mux.HandleFunc("GET /api/sandbox-api/openapi.json", s.handleExplorerDocument)
+	mux.HandleFunc("/api/sandbox-api/v1/namespaces/{namespace}/sandboxes/{name}/{rest...}", s.explorerAPI(s.handleExplorerSandbox))
+	mux.HandleFunc("GET /api/sandbox-api/v1/tools", s.explorerAPI(s.handleExplorerTools))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/", s.handleUI)
 	return securityHeaders(mux), nil
@@ -109,8 +128,7 @@ func securityHeaders(h http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy",
-			"default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", csp(""))
 		h.ServeHTTP(w, r)
 	})
 }
@@ -301,10 +319,15 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 			if st.IsDir() {
 				if _, err := fs.Stat(s.UI, p+"/index.html"); err == nil {
 					if !strings.HasSuffix(r.URL.Path, "/") {
-						http.Redirect(w, r, "/"+p+"/", http.StatusMovedPermanently)
+						to := "/" + p + "/"
+						if r.URL.RawQuery != "" {
+							to += "?" + r.URL.RawQuery
+						}
+						http.Redirect(w, r, to, http.StatusMovedPermanently)
 						return
 					}
 					w.Header().Set("Cache-Control", "no-cache")
+					s.allowScripts(w, p+"/index.html")
 					http.ServeFileFS(w, r, s.UI, p+"/index.html")
 					return
 				}
@@ -312,6 +335,7 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 				if strings.HasPrefix(p, "assets/") {
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 				}
+				s.allowScripts(w, p)
 				http.ServeFileFS(w, r, s.UI, p)
 				return
 			}
@@ -324,6 +348,7 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
+	s.allowScripts(w, "index.html")
 	_, _ = w.Write(b)
 }
 

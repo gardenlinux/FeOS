@@ -38,4 +38,9 @@ export function nsPath(ns, kind = 'sandboxes', name = '', tab = '') {
 }
 
 export const sandboxPath = (ns, name, tab = '') => nsPath(ns, 'sandboxes', name, tab);
+// explorerPath is the API explorer, a page beside the architecture's, with
+// a sandbox's MCP endpoint, which the backend passes on with the token the
+// person gives there.
+export const explorerPath = (ns, name) =>
+  `/docs/sandbox-api/?mcp=/api/sandbox-api/v1/namespaces/${encodeURIComponent(ns)}/sandboxes/${encodeURIComponent(name)}/mcp`;
 export const nodePath = (name) => '/nodes/' + encodeURIComponent(name);

@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { egressWords, emptyForm, formToParams, phaseCounts } from './sandboxes.js';
-import { parsePath, nsPath } from './routes.js';
+import { explorerPath, parsePath, nsPath } from './routes.js';
 import { toYAML, quantity, yamlLines } from './format.js';
 
 describe('the parameters form', () => {
@@ -41,6 +41,11 @@ describe('the routes', () => {
       { view: 'sandboxes', ns: 'team-a', name: 'demo', tab: 'console' });
     expect(parsePath('/nodes/ip-10-3-1-1')).toMatchObject({ view: 'nodes', name: 'ip-10-3-1-1' });
     expect(parsePath('/')).toMatchObject({ view: 'overview' });
+  });
+  it('open the API explorer on a sandbox\'s MCP endpoint', () => {
+    const u = new URL(explorerPath('team-a', 'demo'), 'https://admin.example');
+    expect(u.pathname).toBe('/docs/sandbox-api/');
+    expect(u.searchParams.get('mcp')).toBe('/api/sandbox-api/v1/namespaces/team-a/sandboxes/demo/mcp');
   });
 });
 

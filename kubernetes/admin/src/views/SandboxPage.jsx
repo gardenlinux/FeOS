@@ -9,7 +9,7 @@ import {
   Ago, ArmButton, Conditions, CopyBtn, Empty, ErrBox, KV, LiveBadge, Link, PageHead, Phase, Tabs, useCan, useNow, usePoll, YamlView,
 } from '../components.jsx';
 import { ago, fmtDate, until, zulu } from '../format.js';
-import { nodePath, nsPath, sandboxPath } from '../routes.js';
+import { explorerPath, nodePath, nsPath, sandboxPath } from '../routes.js';
 import { callParts, egressWords, idleWords, params, phaseOf, problem, sizeWords } from '../sandboxes.js';
 import { useServiceAccounts } from './Sandboxes.jsx';
 import { Timeline } from './Timeline.jsx';
@@ -124,6 +124,10 @@ function SandboxBody({ s, ns, name, tab, navigate, session, now, lastOk, canDele
         state={<><Phase phase={phaseOf(s)} /> <LiveBadge lastOk={lastOk} now={now} /></>}
         actions={<>
           {back}
+          <a href={explorerPath(ns, name)} target="_blank" rel="noopener" className="button ghost"
+            title="The sandbox API's routes and this sandbox's MCP endpoint, to read and try with a service account's token, in a new tab">
+            <Icon name="plug" size={14} /> API explorer <Icon name="link" size={12} />
+          </a>
           {canDelete !== false && <ArmButton className="danger" armedText="Delete it?" onClick={del}><Icon name="trash" size={14} /> Delete</ArmButton>}
         </>}
         sub={<span className="muted">{p.image} · {sizeWords(p)}</span>} />

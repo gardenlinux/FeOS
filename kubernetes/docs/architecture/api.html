@@ -355,6 +355,7 @@ kubectl -n agents create rolebinding feos-sandboxes-secrets --clusterrole=feos-s
 <p class="prose">Its contract is <a href="sandbox-api.openapi.json">sandbox-api.openapi.json</a>, an OpenAPI 3.1
 document made from the sandbox API's code; the sandbox API serves it too, at <code>GET /v1/openapi.json</code>, without
 a token. The kinds' schemas are the CRDs' own: <code>kubectl explain sandbox.spec</code>.</p>
+<p class="prose">The <a href="sandbox-api/">API explorer</a>, which feos-admin serves, shows that document and tries its routes and a sandbox's MCP endpoint from the browser, through feos-admin, with a token you give it: <code>kubectl create token &lt;service account&gt; -n &lt;namespace&gt; --audience sandbox.feos.neonephos.org</code>.</p>
 <p class="prose">The sandbox API is part of <code>feos-controller-manager</code>, served by the replica that leads,
 which keeps the sandboxes' last use in memory; a failover moves it with the leadership. Inside the cluster it is the Service <code>feos-sandbox-api</code> in the installation's namespace:</p>
 <pre><code>https://feos-sandbox-api.feos-system.svc/v1/namespaces/{namespace}/sandboxes/{name}/…</code></pre>

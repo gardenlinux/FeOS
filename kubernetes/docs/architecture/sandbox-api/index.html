@@ -1,0 +1,865 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API</title>
+<!--
+  bsharp (Bartholomew Sharp): one self-contained page that documents an HTTP API from its OpenAPI 3.x
+  document (JSON) and, optionally, an MCP endpoint (Streamable HTTP).
+  No dependencies, no build step, no external requests.
+
+  Configuration: edit the three meta tags below or let the server template them.
+    api-spec  URL of the OpenAPI document, relative to this page. Empty: no REST part.
+    api-mcp   URL of the MCP endpoint. Empty: no MCP part.
+    api-try   "on" lets visitors send requests from the page, "off" is read-only.
+  ?spec= and ?mcp= override the tags for same-origin URLs only.
+-->
+<meta name="api-spec" content="/api/sandbox-api/openapi.json">
+<meta name="api-mcp" content="">
+<meta name="api-try" content="on">
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#1a1d21;--muted:#667085;--line:#e4e7ec;--soft:#f6f7f9;--accent:#2563eb;--bad:#c62828;--good:#16803c;--type:#0e7490;--warn:#b45309;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#111316;--fg:#e6e8eb;--muted:#98a2b3;--line:#2a2e35;--soft:#191c21;--accent:#6ea8fe;--bad:#f87171;--good:#4ade80;--type:#5eead4;--warn:#fbbf24}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;grid-template-columns:280px minmax(0,1fr)}
+aside{position:sticky;top:0;height:100vh;overflow:auto;border-right:1px solid var(--line);background:var(--soft);padding:16px 12px}
+aside .title{font-weight:650;margin:0 4px 10px;overflow-wrap:anywhere}
+main{padding:28px 36px 80px;max-width:1040px;width:100%}
+input,select,textarea,button{font:inherit;color:inherit}
+input,select,textarea{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 9px;width:100%;min-width:0}
+textarea{font:13px/1.5 var(--mono);resize:vertical}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);outline-offset:-1px}
+input.bad{border-color:var(--bad)}
+/* methods: one colour each, used for badges, card edges and nav labels */
+.op{--mc:#667085}.get{--mc:#16803c}.post{--mc:#2563eb}.put{--mc:#b45309}.patch{--mc:#7c3aed}.delete{--mc:#c62828}
+nav .m{--mc:#667085}.m.get{--mc:#16803c}.m.post{--mc:#2563eb}.m.put{--mc:#b45309}.m.patch{--mc:#7c3aed}.m.delete{--mc:#c62828}
+nav .g{margin-top:16px}
+nav .gt{font-size:11.5px;font-weight:650;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:0 4px 4px}
+nav a{display:flex;gap:8px;align-items:center;padding:4px;border-radius:5px;color:inherit;text-decoration:none;font-size:13.5px}
+nav a:hover{background:var(--line)}
+nav a span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+nav .m{font:700 9.5px/1 var(--mono);text-transform:uppercase;flex:none;width:46px;text-align:center;padding:3px 0;border-radius:3px;color:var(--mc);background:color-mix(in srgb,var(--mc) 14%,transparent)}
+@media(prefers-color-scheme:dark){nav .m{color:color-mix(in srgb,var(--mc) 45%,#fff)}}
+h1{font-size:28px;line-height:1.2;margin:0 0 6px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+h2{font-size:21px;margin:44px 0 6px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+h2+p{color:var(--muted);margin-top:0}
+h4{font-size:15px;font-weight:650;margin:26px 0 4px;padding-bottom:7px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:baseline}
+h5{font-size:14px;margin:14px 0 4px}
+p{margin:6px 0}ul,ol{margin:6px 0;padding-left:22px}
+a{color:var(--accent)}
+code,.code{font-family:var(--mono);font-size:13px}
+p code,li code{background:color-mix(in srgb,var(--fg) 7%,transparent);border-radius:4px;padding:1px 5px}
+.code{background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:8px 0;overflow:auto;max-height:480px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5}
+.code .k{color:var(--accent)}.code .s{color:var(--good)}.code .n{color:var(--warn)}
+.muted{color:var(--muted)}.small{font-size:13px}
+.pill{font-size:12px;font-weight:500;border:1px solid var(--line);border-radius:99px;padding:1px 9px;color:var(--muted);white-space:nowrap}
+.pill.ok{color:var(--good);border-color:currentColor;font-weight:650}.pill.err{color:var(--bad);border-color:currentColor;font-weight:650}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:14px 0}
+.bar select{width:auto;max-width:100%}
+.btn{border:1px solid var(--line);background:var(--bg);border-radius:6px;padding:5px 13px;cursor:pointer;white-space:nowrap}
+.btn:hover{border-color:var(--muted)}.btn:disabled{opacity:.5;cursor:default}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+@media(prefers-color-scheme:dark){.btn.primary{color:#0b1220}}
+/* cards */
+.op{border:1px solid var(--line);border-left:4px solid var(--mc);border-radius:8px;margin:10px 0;scroll-margin-top:12px;overflow:hidden}
+.op>summary{display:flex;gap:12px;align-items:center;padding:9px 12px;cursor:pointer;list-style:none;background:color-mix(in srgb,var(--mc) 6%,transparent)}
+.op>summary::-webkit-details-marker{display:none}
+.op>summary:hover,.op[open]>summary{background:color-mix(in srgb,var(--mc) 13%,transparent)}
+.op[open]>summary{border-bottom:1px solid var(--line)}
+.op>summary .m{font:700 11.5px/1 var(--mono);text-transform:uppercase;flex:none;min-width:66px;text-align:center;padding:6px 8px;border-radius:5px;background:var(--mc);color:#fff}
+.op .path{font-weight:600;font-size:14px;overflow-wrap:anywhere}
+.op .sum{color:var(--muted);font-size:14px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.op.dep .path{text-decoration:line-through;opacity:.6}
+.lock{display:inline-flex;gap:5px;align-items:center;font-size:12px;color:var(--muted);white-space:nowrap}
+.lock svg{width:12px;height:12px;fill:currentColor}
+.body{padding:8px 18px 18px}
+.body>p:first-child,.body>.lead{font-size:15px}
+.sub{font-size:11.5px;font-weight:650;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:14px 0 0}
+/* tabs */
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 4px}
+.tab{border:1px solid var(--line);background:none;border-radius:6px;padding:3px 11px;cursor:pointer;font-size:13px;color:var(--muted)}
+.tab:hover{color:var(--fg)}
+.tab[aria-selected=true]{color:var(--accent);border-color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent);font-weight:600}
+.tabs.chips .tab{font:12.5px var(--mono)}
+.tabs.line{gap:0;border-bottom:1px solid var(--line);margin-top:6px}
+.tabs.line .tab{border:0;border-bottom:2px solid transparent;border-radius:0;margin-bottom:-1px;padding:5px 12px;background:none}
+.tabs.line .tab[aria-selected=true]{border-bottom-color:var(--accent);color:var(--fg)}
+.tabs.codes .tab{--sc:var(--muted);font:600 13px var(--mono);display:flex;gap:6px;align-items:center}
+.tabs.codes .tab::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--sc)}
+.tabs.codes .tab.ok{--sc:var(--good)}.tabs.codes .tab.err{--sc:var(--bad)}.tabs.codes .tab.redir{--sc:var(--warn)}
+.tabs.codes .tab[aria-selected=true]{color:var(--fg);border-color:var(--sc);background:color-mix(in srgb,var(--sc) 12%,transparent)}
+.tname{font:600 13px var(--mono);color:var(--type)}
+/* schema rows: name on the left, type and explanation on the right */
+.prop{display:grid;grid-template-columns:minmax(110px,210px) minmax(0,1fr);gap:2px 18px;align-items:baseline;padding:10px 0;border-top:1px solid var(--line)}
+.schema>.prop:first-child{border-top:0}
+.pl{display:flex;flex-wrap:wrap;gap:1px 8px;align-items:baseline;align-content:flex-start}
+.pl.exp{cursor:pointer}.pl.exp:hover .pn{color:var(--accent)}
+.tw{width:10px;color:var(--muted);font-size:11px}
+.pn{font:600 13.5px var(--mono);overflow-wrap:anywhere}
+.req{color:var(--bad);font-size:10.5px;font-weight:650;text-transform:uppercase;letter-spacing:.04em}
+.pt{font:12.5px var(--mono);color:var(--type);overflow-wrap:anywhere}
+.pd{font-size:14px;margin-top:2px}.pd p{margin:2px 0}
+.pf{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:5px;font-size:12.5px}
+.fact{display:inline-flex;flex-wrap:wrap;gap:4px;align-items:baseline}.fl{color:var(--muted)}
+.chip{font:12px var(--mono);background:color-mix(in srgb,var(--fg) 8%,transparent);border-radius:4px;padding:1px 6px;overflow-wrap:anywhere}
+.prop>.schema{grid-column:1/-1;margin:8px 0 0 10px;padding:0 14px;background:var(--soft);border:1px solid var(--line);border-radius:8px}
+.schema .schema .schema{background:var(--bg)}.schema .schema .schema .schema{background:var(--soft)}
+/* try it */
+.try{margin-top:26px}
+.try.box{background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:4px 16px 14px}
+.try.box>h4{margin-top:12px}
+.fields{display:grid;grid-template-columns:minmax(110px,max-content) minmax(0,1fr);gap:8px 14px;align-items:center;margin:12px 0}
+.fields label{font:600 13px var(--mono);overflow-wrap:anywhere}
+.out{margin-top:12px}
+.err-box{border:1px solid var(--bad);color:var(--bad);border-radius:6px;padding:8px 12px;margin:8px 0;overflow-wrap:anywhere}
+.out img{max-width:100%;border:1px solid var(--line);border-radius:6px}
+dialog{border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg);padding:20px;width:min(520px,92vw)}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+dialog h3{margin:0 0 12px}dialog label{display:block;margin:12px 0 4px;font-weight:600}
+[hidden]{display:none!important}
+@media(max-width:800px){body{display:block}aside{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line)}nav{display:none}main{padding:18px 14px 60px}
+  .body{padding:6px 12px 14px}.fields{grid-template-columns:minmax(0,1fr);gap:4px}.fields input,.fields select{margin-bottom:6px}
+  .prop{grid-template-columns:minmax(0,1fr)}.op>summary{flex-wrap:wrap;gap:6px 10px}.op .sum{flex-basis:100%;white-space:normal}}
+</style>
+</head>
+<body>
+<aside>
+  <div class="title" id="side-title">API</div>
+  <input id="filter" type="search" placeholder="Filter" aria-label="Filter operations">
+  <nav id="nav"></nav>
+</aside>
+<main id="content"></main>
+<script>
+'use strict';
+// ---------- configuration ----------
+const meta = n => document.querySelector(`meta[name="api-${n}"]`)?.content.trim() || '';
+const sameOrigin = u => { try { return new URL(u, location.href).origin === location.origin; } catch { return false; } };
+const query = new URLSearchParams(location.search);
+const pick = n => { const q = query.get(n); return q && sameOrigin(q) ? q : meta(n); };
+const cfg = { spec: pick('spec'), mcp: pick('mcp'), tryIt: meta('try') !== 'off' };
+
+const METHODS = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'trace'];
+const content = document.getElementById('content');
+const nav = document.getElementById('nav');
+const credsKey = 'bsharp-auth:' + location.pathname;
+let spec = null, specUrl = null, serverSelect = null;
+let creds = {};
+try { creds = JSON.parse(sessionStorage.getItem(credsKey)) || {}; } catch {}
+
+// ---------- DOM helpers ----------
+function $(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') e.className = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k in e) e[k] = v;
+    else e.setAttribute(k, v);
+  }
+  e.append(...kids.flat(Infinity).filter(k => k != null && k !== false));
+  return e;
+}
+const errorBox = msg => $('div', { class: 'err-box' }, msg);
+const select = (options, value) => {
+  const s = $('select', {}, options.map(o => $('option', { value: String(o) }, String(o))));
+  if (value != null) s.value = String(value);
+  return s;
+};
+
+// A row of buttons that switches between panes. A pane is built when it is first shown.
+// A single pane gets no buttons unless `always` is set (then the one button labels it).
+function tabs(items, cls, always) {
+  if (!items.length) return null;
+  const pane = $('div', {}), built = [];
+  const show = i => {
+    [...bar.children].forEach((b, j) => b.setAttribute('aria-selected', j === i));
+    pane.replaceChildren(built[i] ||= $('div', {}, items[i].build()));
+  };
+  const bar = $('div', { class: 'tabs ' + cls, role: 'tablist' },
+    items.map((it, i) => $('button', { type: 'button', role: 'tab', class: 'tab ' + (it.cls || ''), onclick: () => show(i) }, it.label)));
+  show(Math.max(0, items.findIndex(it => it.first)));
+  return items.length > 1 || always ? [bar, pane] : pane;
+}
+
+// Minimal Markdown: paragraphs, lists, headings, fenced code, inline code/bold/italic/links.
+// Builds DOM nodes only, so text from the spec never becomes markup.
+function inline(s) {
+  const nodes = [];
+  const re = /`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\(([^)\s]+)\)|(?<![\w*])[*_]([^*_]+)[*_](?![\w*])/g;
+  let last = 0, m;
+  while ((m = re.exec(s))) {
+    if (m.index > last) nodes.push(s.slice(last, m.index));
+    if (m[1] != null) nodes.push($('code', {}, m[1]));
+    else if (m[2] != null) nodes.push($('strong', {}, m[2]));
+    else if (m[3] != null) nodes.push(/^(https?:|mailto:|#|\/|\.)/i.test(m[4]) ? $('a', { href: m[4], target: '_blank', rel: 'noopener noreferrer' }, m[3]) : m[0]);
+    else nodes.push($('em', {}, m[5]));
+    last = re.lastIndex;
+  }
+  if (last < s.length) nodes.push(s.slice(last));
+  return nodes;
+}
+function md(src) {
+  const out = document.createDocumentFragment();
+  if (!src) return out;
+  const lines = String(src).replace(/\r/g, '').split('\n');
+  const item = /^\s*([-*+]|\d+\.)\s+/, special = /^(```|#{1,6}\s|\s*([-*+]|\d+\.)\s+)/;
+  let i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    if (!l.trim()) { i++; continue; }
+    if (l.startsWith('```')) {
+      const buf = [];
+      for (i++; i < lines.length && !lines[i].startsWith('```'); i++) buf.push(lines[i]);
+      i++;
+      out.append($('pre', { class: 'code' }, buf.join('\n')));
+    } else if (/^#{1,6}\s/.test(l)) {
+      out.append($('h5', {}, inline(l.replace(/^#+\s+/, ''))));
+      i++;
+    } else if (item.test(l)) {
+      const list = $(/^\s*\d+\./.test(l) ? 'ol' : 'ul');
+      while (i < lines.length && item.test(lines[i])) list.append($('li', {}, inline(lines[i++].replace(item, ''))));
+      out.append(list);
+    } else {
+      const buf = [lines[i++]];
+      while (i < lines.length && lines[i].trim() && !special.test(lines[i])) buf.push(lines[i++]);
+      out.append($('p', {}, inline(buf.join(' '))));
+    }
+  }
+  return out;
+}
+
+function jsonView(value) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  const pre = $('pre', { class: 'code' });
+  if (text.length > 200000) { pre.textContent = text.slice(0, 500000); return pre; }
+  const re = /("(?:[^"\\]|\\.)*")(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    pre.append(text.slice(last, m.index));
+    if (m[1]) pre.append($('span', { class: m[2] ? 'k' : 's' }, m[1]), m[2] || '');
+    else pre.append($('span', { class: 'n' }, m[0]));
+    last = re.lastIndex;
+  }
+  pre.append(text.slice(last));
+  return pre;
+}
+// Text that may be JSON: pretty-printed if it parses, verbatim otherwise.
+function textView(text) {
+  try { return jsonView(JSON.parse(text)); } catch { return $('pre', { class: 'code' }, text.slice(0, 500000)); }
+}
+
+// ---------- JSON Schema ----------
+function deref(o, doc) {
+  for (let n = 0; o && typeof o === 'object' && typeof o.$ref === 'string' && n < 20; n++) {
+    const ref = o.$ref;
+    let t = ref.startsWith('#/') ? doc : undefined;
+    if (t) for (const p of ref.slice(2).split('/')) t = t?.[decodeURIComponent(p).replace(/~1/g, '/').replace(/~0/g, '~')];
+    o = t ?? { description: 'Unresolved reference ' + ref };
+  }
+  return o;
+}
+const refName = o => (o && typeof o === 'object' && typeof o.$ref === 'string') ? o.$ref.split('/').pop() : null;
+
+// A schema with its $ref resolved and allOf merged into one object.
+function flat(schema, doc, n = 0) {
+  const s = deref(schema, doc);
+  if (!s || typeof s !== 'object') return {};
+  if (!Array.isArray(s.allOf) || n > 10) return s;
+  const out = { ...s, properties: { ...s.properties }, required: [...(s.required || [])] };
+  delete out.allOf;
+  for (const part of s.allOf) {
+    const f = flat(part, doc, n + 1);
+    Object.assign(out.properties, f.properties);
+    out.required.push(...(f.required || []));
+    for (const k of ['type', 'description', 'additionalProperties', 'items']) if (out[k] === undefined && f[k] !== undefined) out[k] = f[k];
+  }
+  return out;
+}
+function typeOf(schema, doc, n = 0) {
+  const name = refName(schema);
+  if (name) return name;
+  const s = deref(schema, doc);
+  if (!s || typeof s !== 'object' || n > 4) return 'any';
+  if (s.const !== undefined) return JSON.stringify(s.const);
+  for (const k of ['oneOf', 'anyOf']) if (Array.isArray(s[k])) return s[k].map(x => typeOf(x, doc, n + 1)).join(' | ');
+  if (Array.isArray(s.allOf)) return s.allOf.map(x => typeOf(x, doc, n + 1)).join(' & ');
+  const types = [].concat(s.type || (s.properties ? 'object' : s.items ? 'array' : s.enum ? 'enum' : 'any'));
+  let t = types.map(x => x === 'array' ? (s.items ? typeOf(s.items, doc, n + 1) : 'any') + '[]' : x).join(' | ');
+  if (s.format) t += `<${s.format}>`;
+  if (s.nullable) t += ' | null';
+  return t;
+}
+function factsView(s) {
+  const chip = v => { const t = typeof v === 'string' ? v : JSON.stringify(v); return $('code', { class: 'chip' }, t.length > 120 ? t.slice(0, 120) + '…' : t); };
+  const rows = [];
+  const add = (label, chips) => rows.push($('span', { class: 'fact' }, $('span', { class: 'fl' }, label), chips));
+  if (Array.isArray(s.enum)) add('Allowed', s.enum.map(chip));
+  if (s.default !== undefined) add('Default', chip(s.default));
+  if (s.example !== undefined) add('Example', chip(s.example));
+  const limits = [];
+  const limit = (k, text) => { if (typeof s[k] === 'number' || typeof s[k] === 'string') limits.push(chip(text + s[k])); };
+  limit('minimum', s.exclusiveMinimum === true ? '> ' : '≥ '); limit('maximum', s.exclusiveMaximum === true ? '< ' : '≤ ');
+  if (typeof s.exclusiveMinimum === 'number') limit('exclusiveMinimum', '> ');
+  if (typeof s.exclusiveMaximum === 'number') limit('exclusiveMaximum', '< ');
+  limit('multipleOf', 'multiple of '); limit('minLength', 'min length '); limit('maxLength', 'max length ');
+  limit('minItems', 'min items '); limit('maxItems', 'max items '); limit('pattern', '');
+  if (limits.length) add('Limits', limits);
+  if (s.readOnly) add('Read-only');
+  if (s.writeOnly) add('Write-only');
+  if (s.deprecated) add('Deprecated');
+  return rows.length ? $('div', { class: 'pf' }, rows) : null;
+}
+// The schema worth expanding below a property: its own structure, or that of its array items.
+function inner(schema, doc, n = 0) {
+  const s = flat(schema, doc);
+  if (n > 5) return null;
+  if (s.items) return inner(s.items, doc, n + 1);
+  if (s.properties || s.oneOf || s.anyOf || (s.additionalProperties && typeof s.additionalProperties === 'object')) return schema;
+  return null;
+}
+// One row. `over` replaces fields of the schema, e.g. a parameter's own description.
+function prop(name, schema, required, doc, over) {
+  const s = { ...flat(schema, doc) }, child = inner(schema, doc);
+  for (const [k, v] of Object.entries(over || {})) if (v !== undefined) s[k] = v;
+  const twist = child && $('span', { class: 'tw' }, '▸');
+  const type = typeOf(schema, doc);
+  const left = $('div', { class: 'pl' + (child ? ' exp' : '') }, twist, $('span', { class: name != null ? 'pn' : 'pt' }, name ?? type),
+    over?.where && $('span', { class: 'muted small' }, over.where), required && $('span', { class: 'req' }, 'required'));
+  const row = $('div', { class: 'prop' }, left,
+    $('div', {}, name != null && $('span', { class: 'pt' }, type), s.description && $('div', { class: 'pd' }, md(s.description)), factsView(s)));
+  if (child) {
+    let box; // rendered on first click, so recursive schemas cost nothing
+    left.addEventListener('click', () => {
+      if (!box) row.append(box = schemaView(child, doc)); else box.hidden = !box.hidden;
+      twist.textContent = box.hidden ? '▸' : '▾';
+    });
+  }
+  return row;
+}
+function schemaView(schema, doc) {
+  const s = flat(schema, doc);
+  const box = $('div', { class: 'schema' });
+  const variants = s.oneOf || s.anyOf;
+  if (Array.isArray(variants)) {
+    box.append($('div', { class: 'sub' }, s.oneOf ? 'One of' : 'Any of'));
+    for (const v of variants) box.append(prop(null, v, false, doc));
+  }
+  const props = Object.entries(s.properties || {});
+  for (const [k, v] of props) box.append(prop(k, v, s.required?.includes(k), doc));
+  if (s.additionalProperties && typeof s.additionalProperties === 'object') box.append(prop('[key: string]', s.additionalProperties, false, doc));
+  if (!props.length && s.items) box.append(prop('[items]', s.items, false, doc));
+  if (!box.children.length) box.append(prop(null, schema, false, doc));
+  return box;
+}
+// An example value for a request, built from examples, defaults and types.
+function sample(schema, doc, depth = 0, path = [], skip = 'readOnly') {
+  const ref = typeof schema?.$ref === 'string' ? schema.$ref : null;
+  if (ref && path.includes(ref)) return undefined; // a schema inside itself: leave it out
+  if (ref) path = [...path, ref];
+  const s = flat(schema, doc);
+  if (s.example !== undefined) return s.example;
+  if (Array.isArray(s.examples) && s.examples.length) return s.examples[0];
+  if (s.default !== undefined) return s.default;
+  if (s.const !== undefined) return s.const;
+  if (Array.isArray(s.enum)) return s.enum[0];
+  if (depth > 6) return undefined;
+  const variants = s.oneOf || s.anyOf;
+  if (Array.isArray(variants) && variants.length) return sample(variants[0], doc, depth + 1, path, skip);
+  const t = Array.isArray(s.type) ? s.type.find(x => x !== 'null') : s.type;
+  if (t === 'object' || s.properties) {
+    const o = {};
+    for (const [k, p] of Object.entries(s.properties || {})) {
+      const v = flat(p, doc)[skip] ? undefined : sample(p, doc, depth + 1, path, skip);
+      if (v !== undefined) o[k] = v;
+    }
+    return o;
+  }
+  if (t === 'array' || s.items) { const v = s.items ? sample(s.items, doc, depth + 1, path, skip) : undefined; return v === undefined ? [] : [v]; }
+  if (t === 'integer' || t === 'number') return s.minimum ?? 0;
+  if (t === 'boolean') return false;
+  if (t === 'string') return { 'date-time': '2026-01-01T00:00:00Z', date: '2026-01-01', uuid: '00000000-0000-0000-0000-000000000000', email: 'user@example.com', uri: 'https://example.com' }[s.format] ?? 'string';
+  return null;
+}
+
+// ---------- page skeleton ----------
+// A collapsible card whose body is built when it is first opened.
+function card(id, badge, badgeText, title, sub, build, cls, extra) {
+  const d = $('details', { class: `op ${badge} ${cls || ''}`, id },
+    $('summary', {}, $('span', { class: 'm' }, badgeText), $('code', { class: 'path' }, title), $('span', { class: 'sum' }, sub || ''), extra));
+  d.dataset.q = `${badgeText} ${title} ${sub || ''}`.toLowerCase();
+  d.addEventListener('toggle', () => {
+    if (!d.open) return;
+    if (!d.dataset.built) { d.dataset.built = '1'; d.append($('div', { class: 'body' }, build())); }
+    history.replaceState(null, '', '#' + encodeURIComponent(id));
+  });
+  return d;
+}
+function navGroup(title, links) {
+  return $('div', { class: 'g' }, $('div', { class: 'gt' }, title), links.map(([id, badge, badgeText, label, q]) => {
+    const a = $('a', { href: '#' + encodeURIComponent(id), title: label, onclick: () => setTimeout(openHash) },
+      $('span', { class: 'm ' + badge }, badgeText), $('span', {}, label));
+    a.dataset.q = (q || `${badgeText} ${label}`).toLowerCase();
+    return a;
+  }));
+}
+function openHash() {
+  let id; try { id = decodeURIComponent(location.hash.slice(1)); } catch { return; }
+  const el = id && document.getElementById(id);
+  if (!el) return;
+  if (el.tagName === 'DETAILS') el.open = true;
+  el.scrollIntoView();
+}
+document.getElementById('filter').addEventListener('input', e => {
+  const q = e.target.value.trim().toLowerCase();
+  for (const el of document.querySelectorAll('[data-q]')) el.hidden = !!q && !el.dataset.q.includes(q);
+  for (const g of document.querySelectorAll('.g, .group')) g.hidden = !g.querySelector('[data-q]:not([hidden])');
+});
+window.addEventListener('hashchange', openHash);
+
+// ---------- credentials ----------
+function schemes() {
+  return Object.entries(spec?.components?.securitySchemes || {}).map(([name, s]) => [name, deref(s, spec)]);
+}
+function authButton() {
+  const btn = $('button', { class: 'btn', type: 'button', onclick: () => authDialog(label) });
+  const label = () => { btn.textContent = Object.values(creds).some(Boolean) ? 'Authorized ✓' : 'Authorize'; };
+  label();
+  return btn;
+}
+function authDialog(done) {
+  const rows = schemes().map(([name, s]) => {
+    const kind = s.type === 'http' ? (s.scheme?.toLowerCase() === 'basic' ? 'HTTP basic, as user:password' : 'HTTP bearer token')
+      : s.type === 'apiKey' ? `API key in ${s.in} "${s.name}"` : 'OAuth 2.0 access token (paste one, there is no login flow here)';
+    return [name, kind];
+  });
+  if (cfg.mcp) rows.push(['$mcp', 'Bearer token for the MCP endpoint']);
+  const fields = rows.map(([name, kind]) => {
+    const input = $('input', { type: 'password', autocomplete: 'off', value: creds[name] || '' });
+    return { name, input, el: [$('label', {}, name === '$mcp' ? 'MCP' : name), $('div', { class: 'muted small' }, kind), input] };
+  });
+  const dlg = $('dialog', {}, $('h3', {}, 'Credentials'),
+    $('div', { class: 'muted small' }, 'Kept in this browser tab only, and sent only with requests you make from this page.'),
+    fields.map(f => f.el),
+    $('div', { class: 'bar' },
+      $('button', { class: 'btn primary', type: 'button', onclick: () => close(true) }, 'Save'),
+      $('button', { class: 'btn', type: 'button', onclick: () => { fields.forEach(f => f.input.value = ''); close(true); } }, 'Clear'),
+      $('button', { class: 'btn', type: 'button', onclick: () => close(false) }, 'Cancel')));
+  function close(save) {
+    if (save) {
+      creds = Object.fromEntries(fields.map(f => [f.name, f.input.value]).filter(([, v]) => v));
+      sessionStorage.setItem(credsKey, JSON.stringify(creds));
+      done();
+    }
+    dlg.close();
+  }
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+}
+// Adds the credentials an operation asks for. Returns the names of cookie keys it could not set.
+function applyAuth(op, url, headers) {
+  const all = Object.fromEntries(schemes());
+  const skipped = [];
+  for (const requirement of op.security ?? spec.security ?? []) for (const name of Object.keys(requirement)) {
+    const s = all[name], v = creds[name];
+    if (!s || !v) continue;
+    if (s.type === 'apiKey') {
+      if (s.in === 'header') headers[s.name] = v; else if (s.in === 'query') url.searchParams.set(s.name, v); else skipped.push(s.name);
+    } else if (s.type === 'http' && s.scheme?.toLowerCase() === 'basic') {
+      headers.Authorization = 'Basic ' + btoa(String.fromCharCode(...new TextEncoder().encode(v)));
+    } else headers.Authorization = 'Bearer ' + v;
+  }
+  return skipped;
+}
+
+// ---------- OpenAPI ----------
+function baseUrl() {
+  const s = (spec.servers?.length ? spec.servers : [{ url: '/' }])[serverSelect ? serverSelect.selectedIndex : 0];
+  const u = String(s.url).replace(/\{([^}]+)\}/g, (_, n) => s.variables?.[n]?.default ?? '');
+  return new URL(u, specUrl).href.replace(/\/$/, '');
+}
+function renderSpec() {
+  const info = spec.info || {};
+  document.title = info.title || 'API';
+  document.getElementById('side-title').textContent = info.title || 'API';
+  const servers = spec.servers?.length ? spec.servers : [{ url: '/' }];
+  if (servers.length > 1) serverSelect = select(servers.map(s => s.description ? `${s.url} (${s.description})` : s.url));
+  content.append(
+    $('h1', {}, info.title || 'API', info.version && $('span', { class: 'pill' }, info.version)),
+    md(info.description),
+    $('div', { class: 'bar' },
+      serverSelect || $('code', { class: 'muted' }, baseUrl()),
+      cfg.tryIt && (schemes().length || cfg.mcp) ? authButton() : null,
+      $('a', { class: 'small', href: specUrl.href, target: '_blank', rel: 'noopener' }, 'OpenAPI ' + (spec.openapi || '')),
+      $('button', { class: 'btn', type: 'button', onclick: () => { const all = [...document.querySelectorAll('.op')]; const open = !all.every(d => d.open); all.forEach(d => d.open = open); } }, 'Expand all')));
+
+  // Operations grouped by their first tag, tags in the order the document declares them.
+  const groups = new Map((spec.tags || []).map(t => [t.name, { tag: t, ops: [] }]));
+  const ids = new Set();
+  for (const [path, item0] of Object.entries(spec.paths || {})) {
+    const item = deref(item0, spec) || {};
+    for (const method of METHODS) {
+      const op = item[method];
+      if (!op) continue;
+      const tag = op.tags?.[0] || 'Operations';
+      if (!groups.has(tag)) groups.set(tag, { tag: { name: tag }, ops: [] });
+      const byName = new Map();
+      for (const p0 of [...(item.parameters || []), ...(op.parameters || [])]) { const p = deref(p0, spec); if (p?.name) byName.set(p.in + ':' + p.name, p); }
+      let id = 'op-' + (op.operationId || method + path).replace(/[^\w.-]+/g, '-');
+      while (ids.has(id)) id += '_';
+      ids.add(id);
+      groups.get(tag).ops.push({ id, method, path, op, params: [...byName.values()] });
+    }
+  }
+  for (const { tag, ops } of groups.values()) {
+    if (!ops.length) continue;
+    content.append($('section', { class: 'group' }, $('h2', {}, tag.name), md(tag.description),
+      ops.map(o => card(o.id, o.method, o.method, o.path, o.op.summary, () => opBody(o), o.op.deprecated && 'dep', lock(o.op)))));
+    nav.append(navGroup(tag.name, ops.map(o => [o.id, o.method, o.method, o.op.summary || o.path, `${o.method} ${o.path} ${o.op.summary || ''} ${o.op.operationId || ''}`])));
+  }
+  const defs = Object.entries(spec.components?.schemas || {});
+  if (defs.length) {
+    content.append($('section', { class: 'group', id: 'schemas' }, $('h2', {}, 'Schemas'),
+      defs.map(([name, s]) => card('schema-' + name, '', 'schema', name, '', () => [md(deref(s, spec)?.description), schemaView(s, spec)]))));
+    nav.append($('div', { class: 'g' }, $('a', { href: '#schemas' }, $('span', { class: 'm' }, ''), $('span', {}, 'Schemas'))));
+  }
+}
+const LOCK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1a4 4 0 0 0-4 4v2H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-1V5a4 4 0 0 0-4-4zm2.5 6h-5V5a2.5 2.5 0 0 1 5 0z"/></svg>';
+function lock(op) {
+  const names = [...new Set((op.security ?? spec.security ?? []).flatMap(r => Object.keys(r)))];
+  if (!names.length) return null;
+  const el = $('span', { class: 'lock', title: 'Needs authorization: ' + names.join(', ') });
+  el.innerHTML = LOCK; // constant markup, nothing from the document
+  el.append(names.join(', '));
+  return el;
+}
+// The media types of a body as tabs; each shows its schema and an example.
+function mediaView(contentMap, response) {
+  return tabs(Object.entries(contentMap || {}).map(([type, media]) => ({ label: type, build: () => {
+    const example = media.example ?? Object.values(media.examples || {}).map(e => deref(e, spec)?.value)[0]
+      ?? (/json/i.test(type) && media.schema ? sample(media.schema, spec, 0, [], response ? 'writeOnly' : 'readOnly') : undefined);
+    const views = [];
+    if (example !== undefined) views.push({ label: 'Example', build: () => typeof example === 'string' ? $('pre', { class: 'code' }, example) : jsonView(example) });
+    if (media.schema) views.push({ label: ['Schema', refName(media.schema) && [' ', $('span', { class: 'tname' }, refName(media.schema))]], build: () => schemaView(media.schema, spec) });
+    return tabs(views, 'line', true);
+  } })), 'chips', true);
+}
+function opBody(o) {
+  const { op, params } = o, out = [];
+  if (op.deprecated) out.push($('p', { class: 'req' }, 'Deprecated'));
+  out.push(md(op.description || op.summary));
+  if (params.length) {
+    out.push($('h4', {}, 'Parameters'));
+    for (const where of ['path', 'query', 'header', 'cookie']) {
+      const group = params.filter(p => p.in === where);
+      if (group.length) out.push($('div', { class: 'sub' }, where), $('div', { class: 'schema' },
+        group.map(p => prop(p.name, p.schema || {}, p.required, spec, { description: p.description, example: p.example, deprecated: p.deprecated }))));
+    }
+  }
+  const body = deref(op.requestBody, spec);
+  if (body) out.push($('h4', {}, 'Request body', body.required && $('span', { class: 'req' }, 'required')), md(body.description), mediaView(body.content, false));
+  const responses = Object.entries(op.responses || {});
+  if (responses.length) out.push($('h4', {}, 'Responses'), tabs(responses.map(([code, r0]) => {
+    const r = deref(r0, spec) || {};
+    const headers = Object.entries(r.headers || {}).map(([name, h]) => [name, deref(h, spec) || {}]);
+    return { label: code, first: /^2/.test(code), cls: /^2/.test(code) ? 'ok' : /^3/.test(code) ? 'redir' : /^[45]/.test(code) ? 'err' : '', build: () => [
+      $('div', { class: 'lead' }, md(r.description)),
+      mediaView(r.content, true),
+      headers.length ? [$('div', { class: 'sub' }, 'Headers'), $('div', { class: 'schema' }, headers.map(([name, h]) => prop(name, h.schema || {}, h.required, spec, { description: h.description })))] : null,
+    ] };
+  }), 'codes', true));
+  if (cfg.tryIt) out.push(tryPanel(o));
+  return out;
+}
+
+// ---------- try it ----------
+const shellQuote = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
+const field = (name, input, required) => [$('label', {}, name, required && $('span', { class: 'req' }, ' *')), input];
+
+// Renders the editor for one media type and returns a function that reads it:
+// {body, type, curl} where curl is a list of [flag, value] pairs.
+function bodyEditor(type, media, holder) {
+  const s = flat(media.schema, spec);
+  if (/multipart\/form-data|x-www-form-urlencoded/i.test(type)) {
+    const multipart = /multipart/i.test(type);
+    const fields = Object.entries(s.properties || {}).map(([name, p0]) => {
+      const p = flat(p0, spec), many = flat(p.items, spec).format === 'binary';
+      const file = multipart && (p.format === 'binary' || many);
+      const input = $('input', { type: file ? 'file' : 'text', multiple: many, placeholder: typeOf(p0, spec) });
+      return { name, input, file, required: s.required?.includes(name) };
+    });
+    holder.append($('div', { class: 'fields' }, fields.map(f => field(f.name, f.input, f.required))));
+    return () => {
+      const data = multipart ? new FormData() : new URLSearchParams(), curl = [];
+      for (const f of fields) {
+        if (f.file) for (const x of f.input.files) { data.append(f.name, x); curl.push(['-F', `${f.name}=@${x.name}`]); }
+        else if (f.input.value !== '') { data.append(f.name, f.input.value); curl.push([multipart ? '-F' : '--data-urlencode', `${f.name}=${f.input.value}`]); }
+      }
+      return { body: data, curl }; // the browser sets the content type, with the multipart boundary
+    };
+  }
+  const json = /json/i.test(type);
+  if (!json && (s.format === 'binary' || /octet-stream|^(image|audio|video)\/|pdf|zip/i.test(type))) {
+    const input = $('input', { type: 'file' });
+    holder.append(input);
+    return () => input.files[0] ? { body: input.files[0], type, curl: [['--data-binary', '@' + input.files[0].name]] } : {};
+  }
+  const example = media.example ?? Object.values(media.examples || {}).map(e => deref(e, spec)?.value)[0] ?? (json && media.schema ? sample(media.schema, spec) : undefined);
+  const text = example === undefined ? '' : typeof example === 'string' && !json ? example : JSON.stringify(example, null, 2);
+  const area = $('textarea', { spellcheck: false, rows: Math.min(18, Math.max(4, text.split('\n').length + 1)), value: text });
+  holder.append(area);
+  return () => {
+    const t = area.value;
+    if (!t.trim()) return {};
+    if (json) try { JSON.parse(t); } catch (e) { throw new Error('The body is not valid JSON: ' + e.message); }
+    return { body: t, type, curl: [['--data-raw', t]] };
+  };
+}
+async function responseView(res, ms) {
+  const blob = await res.blob();
+  const type = res.headers.get('Content-Type') || '';
+  const headers = [...res.headers].map(([k, v]) => `${k}: ${v}`);
+  const out = [
+    $('div', { class: 'bar' }, $('span', { class: 'pill ' + (res.ok ? 'ok' : 'err') }, `${res.status} ${res.statusText}`.trim()),
+      $('span', { class: 'muted small' }, `${ms} ms · ${blob.size} bytes${type ? ' · ' + type : ''}`)),
+    $('details', {}, $('summary', { class: 'muted small' }, `Response headers (${headers.length})`), $('pre', { class: 'code' }, headers.join('\n'))),
+  ];
+  if (!blob.size) out.push($('p', { class: 'muted small' }, 'No body.'));
+  else if (/json|^text\/|xml|javascript|yaml|x-www-form-urlencoded/i.test(type)) out.push(textView(await blob.text()));
+  else if (/^image\//i.test(type)) out.push($('img', { src: URL.createObjectURL(blob), alt: 'Response image' }));
+  else out.push($('a', { href: URL.createObjectURL(blob), download: 'response' }, 'Download the response body'));
+  return out;
+}
+function tryPanel(o) {
+  const wrap = $('div', { class: 'try' });
+  const open = $('button', { class: 'btn primary', type: 'button', onclick: () => { open.remove(); wrap.classList.add('box'); wrap.append($('h4', {}, 'Try it'), tryForm(o)); } }, 'Try it');
+  wrap.append(open);
+  return wrap;
+}
+function tryForm({ method, path, op, params }) {
+  const inputs = params.filter(p => p.in !== 'cookie').map(p => {
+    const s = flat(p.schema, spec), initial = p.example ?? s.example ?? s.default;
+    const input = Array.isArray(s.enum) ? select(['', ...s.enum], initial ?? '')
+      : s.type === 'boolean' ? select(['', 'true', 'false'], initial ?? '')
+      : $('input', { type: 'text', placeholder: `${p.in} · ${typeOf(p.schema, spec)}`, value: initial == null ? '' : typeof initial === 'object' ? JSON.stringify(initial) : String(initial) });
+    return { p, s, input };
+  });
+  const out = $('div', { class: 'out' });
+  const form = $('div', {});
+  if (inputs.length) form.append($('div', { class: 'fields' }, inputs.map(i => field(i.p.name, i.input, i.p.required))));
+
+  let readBody = () => ({});
+  const body = deref(op.requestBody, spec);
+  const types = Object.keys(body?.content || {});
+  if (types.length) {
+    const typeSelect = select(types), holder = $('div', {});
+    const show = () => { holder.replaceChildren(); readBody = bodyEditor(typeSelect.value, body.content[typeSelect.value], holder); };
+    typeSelect.addEventListener('change', show);
+    show();
+    form.append($('div', { class: 'bar' }, $('span', { class: 'small muted' }, 'Body'), types.length > 1 ? typeSelect : $('code', { class: 'muted' }, types[0])), holder);
+  }
+
+  const send = $('button', { class: 'btn primary', type: 'button' }, 'Send');
+  send.addEventListener('click', async () => {
+    out.replaceChildren();
+    let url, init, curl;
+    try {
+      const headers = {}, inPath = {}, inQuery = [];
+      for (const { p, s, input } of inputs) {
+        const v = input.value;
+        input.classList.toggle('bad', v === '' && !!p.required);
+        if (v === '') { if (p.required) { input.focus(); throw new Error(`Parameter "${p.name}" is required.`); } continue; }
+        if (p.in === 'path') inPath[p.name] = v;
+        else if (p.in === 'header') headers[p.name] = v;
+        else if ([].concat(s.type).includes('array') && p.explode !== false) v.split(',').forEach(x => inQuery.push([p.name, x.trim()]));
+        else inQuery.push([p.name, v]);
+      }
+      url = new URL(baseUrl() + path.replace(/\{([^}]+)\}/g, (_, n) => encodeURIComponent(inPath[n] ?? '')));
+      for (const [k, v] of inQuery) url.searchParams.append(k, v);
+      const b = readBody();
+      if (b.type) headers['Content-Type'] = b.type;
+      const skipped = applyAuth(op, url, headers);
+      if (skipped.length) out.append($('p', { class: 'muted small' }, `Cookie credentials (${skipped.join(', ')}) cannot be set from a page; the browser sends its own cookies.`));
+      init = { method: method.toUpperCase(), headers, body: b.body };
+      curl = [`curl -X ${init.method} ${shellQuote(url)}`, ...Object.entries(headers).map(([k, v]) => `-H ${shellQuote(`${k}: ${v}`)}`), ...(b.curl || []).map(([flag, v]) => `${flag} ${shellQuote(v)}`)].join(' \\\n  ');
+    } catch (e) { out.append(errorBox(e.message)); return; }
+    out.append($('details', {}, $('summary', { class: 'muted small' }, 'As curl'), $('pre', { class: 'code' }, curl)));
+    send.disabled = true;
+    const started = performance.now();
+    try {
+      const res = await fetch(url, init);
+      out.append(...await responseView(res, Math.round(performance.now() - started)));
+    } catch (e) {
+      out.append(errorBox(`The request did not complete: ${e.message}. The server may be unreachable, or it does not allow this page's origin (CORS).`));
+    } finally { send.disabled = false; }
+  });
+  form.append($('div', { class: 'bar' }, send, $('code', { class: 'muted small' }, method.toUpperCase() + ' ' + path)), out);
+  return form;
+}
+
+// ---------- MCP (Streamable HTTP) ----------
+const mcp = {
+  url: null, session: null, version: null, nextId: 1,
+  async send(method, params, notification) {
+    const msg = { jsonrpc: '2.0', method };
+    if (params !== undefined) msg.params = params;
+    if (!notification) msg.id = this.nextId++;
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+    if (this.session) headers['Mcp-Session-Id'] = this.session;
+    if (this.version) headers['MCP-Protocol-Version'] = this.version;
+    if (creds.$mcp) headers.Authorization = 'Bearer ' + creds.$mcp;
+    const res = await fetch(this.url, { method: 'POST', headers, body: JSON.stringify(msg) });
+    this.session = res.headers.get('Mcp-Session-Id') || this.session;
+    if (notification) { res.body?.cancel(); return null; }
+    if (!res.ok) throw new Error(`HTTP ${res.status} ${(await res.text()).slice(0, 300)}`.trim());
+    const reply = /text\/event-stream/i.test(res.headers.get('Content-Type') || '') ? await this.fromStream(res, msg.id) : await res.json();
+    if (reply.error) throw new Error(`${reply.error.message} (${reply.error.code})`);
+    return reply.result;
+  },
+  // Reads server-sent events until the response to request `id` arrives.
+  async fromStream(res, id) {
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      buf += value || '';
+      const events = buf.split(/\r\n\r\n|\n\n|\r\r/);
+      buf = done ? '' : events.pop();
+      for (const event of events) {
+        const data = event.split(/\r\n|\n|\r/).filter(l => l.startsWith('data:')).map(l => l.slice(5).replace(/^ /, '')).join('\n');
+        if (!data) continue;
+        let m; try { m = JSON.parse(data); } catch { continue; }
+        if (m.id === id && ('result' in m || 'error' in m)) { reader.cancel().catch(() => {}); return m; }
+      }
+      if (done) throw new Error('The stream ended without a response.');
+    }
+  },
+  async list(method, key) {
+    const out = [];
+    let cursor;
+    do {
+      const r = await this.send(method, cursor ? { cursor } : {});
+      out.push(...(r[key] || []));
+      cursor = r.nextCursor;
+    } while (cursor && out.length < 2000);
+    return out;
+  },
+};
+function mcpResult(r) {
+  const items = r?.content || r?.contents;
+  if (!Array.isArray(items)) return jsonView(r ?? null);
+  const out = items.map(c =>
+    typeof c.text === 'string' ? textView(c.text)
+    : c.data && /^image\/[\w.+-]+$/.test(c.mimeType || '') ? $('img', { src: `data:${c.mimeType};base64,${c.data}`, alt: 'Image result' })
+    : jsonView(c));
+  if (r.structuredContent !== undefined) out.push($('div', { class: 'ct' }, 'structuredContent'), jsonView(r.structuredContent));
+  return out;
+}
+// An input, a button and the place where the result of the call appears.
+function runner(label, input, read, call) {
+  if (!cfg.tryIt) return null;
+  const out = $('div', { class: 'out' });
+  const btn = $('button', { class: 'btn primary', type: 'button' }, label);
+  btn.addEventListener('click', async () => {
+    out.replaceChildren();
+    let args;
+    try { args = read(input.value); } catch (e) { out.append(errorBox('The input is not valid JSON: ' + e.message)); return; }
+    btn.disabled = true;
+    const started = performance.now();
+    try {
+      const r = await call(args);
+      out.append($('div', { class: 'bar' }, $('span', { class: 'pill ' + (r?.isError ? 'err' : 'ok') }, r?.isError ? 'tool error' : 'ok'),
+        $('span', { class: 'muted small' }, Math.round(performance.now() - started) + ' ms')), ...[].concat(mcpResult(r)));
+    } catch (e) { out.append(errorBox(e.message)); } finally { btn.disabled = false; }
+  });
+  return $('div', { class: 'try box' }, $('h4', {}, 'Try it'), input, $('div', { class: 'bar' }, btn), out);
+}
+const jsonArea = value => {
+  const text = JSON.stringify(value, null, 2);
+  return $('textarea', { spellcheck: false, rows: Math.min(16, text.split('\n').length + 1), value: text });
+};
+const readJson = t => t.trim() ? JSON.parse(t) : {};
+
+function renderMcp() {
+  mcp.url = new URL(cfg.mcp, location.href).href;
+  const section = $('section', { id: 'mcp' }), navBox = $('div', {});
+  content.append(section);
+  nav.append(navBox);
+  const head = extra => $('h2', {}, 'MCP', extra);
+  const tools = () => $('div', { class: 'bar' }, $('code', { class: 'muted' }, mcp.url),
+    $('button', { class: 'btn', type: 'button', onclick: connect }, 'Reconnect'), cfg.tryIt && !spec ? authButton() : null);
+  async function connect() {
+    section.replaceChildren(head(), $('p', { class: 'muted' }, 'Connecting to ' + mcp.url + ' …'));
+    navBox.replaceChildren();
+    try {
+      mcp.session = mcp.version = null;
+      const init = await mcp.send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'bsharp', version: '1.0.0' } });
+      mcp.version = init.protocolVersion;
+      await mcp.send('notifications/initialized', undefined, true);
+      const caps = init.capabilities || {};
+      const get = (on, method, key) => on ? mcp.list(method, key) : [];
+      const [toolList, resources, templates, prompts] = await Promise.all([
+        get(caps.tools, 'tools/list', 'tools'), get(caps.resources, 'resources/list', 'resources'),
+        Promise.resolve(get(caps.resources, 'resources/templates/list', 'resourceTemplates')).catch(() => []),
+        get(caps.prompts, 'prompts/list', 'prompts')]);
+      const server = init.serverInfo || {};
+      if (!spec) { document.title = server.title || server.name || 'MCP'; document.getElementById('side-title').textContent = document.title; }
+      section.replaceChildren(
+        head([$('span', { class: 'pill' }, [server.title || server.name, server.version].filter(Boolean).join(' ') || 'server'), $('span', { class: 'pill' }, 'protocol ' + init.protocolVersion)]),
+        tools(), md(init.instructions));
+      const groups = [
+        ['Tools', toolList.map(t => ({ id: 'mcp-tool-' + t.name, badge: 'post', kind: 'tool', title: t.name, sub: t.title || t.annotations?.title, build: () => [
+          md(t.description),
+          t.annotations && $('p', { class: 'muted small' }, ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'].filter(k => t.annotations[k] !== undefined).map(k => `${k}: ${t.annotations[k]}`).join(' · ')),
+          $('h4', {}, 'Arguments'), Object.keys(t.inputSchema?.properties || {}).length ? schemaView(t.inputSchema, t.inputSchema) : $('p', { class: 'muted small' }, 'None.'),
+          t.outputSchema && [$('h4', {}, 'Structured result'), schemaView(t.outputSchema, t.outputSchema)],
+          runner('Call tool', jsonArea(sample(t.inputSchema || {}, t.inputSchema) ?? {}), readJson, args => mcp.send('tools/call', { name: t.name, arguments: args })),
+        ] }))],
+        ['Resources', [...resources, ...templates].map(r => ({ id: 'mcp-resource-' + (r.uri || r.uriTemplate), badge: 'get', kind: r.uriTemplate ? 'template' : 'resource', title: r.uri || r.uriTemplate, sub: r.title || r.name, build: () => [
+          md(r.description), r.mimeType && $('p', { class: 'muted small' }, r.mimeType),
+          runner('Read', $('input', { type: 'text', value: r.uri || r.uriTemplate }), v => v, uri => mcp.send('resources/read', { uri })),
+        ] }))],
+        ['Prompts', prompts.map(p => ({ id: 'mcp-prompt-' + p.name, badge: 'patch', kind: 'prompt', title: p.name, sub: p.title, build: () => [
+          md(p.description),
+          p.arguments?.length ? [$('h4', {}, 'Arguments'), $('div', { class: 'schema' }, p.arguments.map(a => $('div', { class: 'prop' },
+            $('div', { class: 'pl' }, $('span', { class: 'pn' }, a.name), a.required && $('span', { class: 'req' }, 'required')), $('div', { class: 'pd' }, md(a.description)))))] : null,
+          runner('Get prompt', jsonArea(Object.fromEntries((p.arguments || []).map(a => [a.name, '']))), readJson, args => mcp.send('prompts/get', { name: p.name, arguments: args })),
+        ] }))],
+      ];
+      for (const [title, items] of groups) {
+        if (!items.length) continue;
+        section.append($('section', { class: 'group' }, $('div', { class: 'sub' }, title), items.map(i => card(i.id, i.badge, i.kind, i.title, i.sub, i.build))));
+        navBox.append(navGroup('MCP ' + title.toLowerCase(), items.map(i => [i.id, i.badge, i.kind, i.title, `${i.kind} ${i.title} ${i.sub || ''}`])));
+      }
+      if (!groups.some(g => g[1].length)) section.append($('p', { class: 'muted' }, 'The server offers no tools, resources or prompts.'));
+      openHash();
+    } catch (e) {
+      section.replaceChildren(head(), tools(), errorBox('Could not connect: ' + e.message));
+    }
+  }
+  return connect();
+}
+
+// ---------- start ----------
+(async () => {
+  if (cfg.spec) {
+    try {
+      specUrl = new URL(cfg.spec, location.href);
+      const res = await fetch(specUrl, { headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      let doc;
+      try { doc = await res.json(); } catch { throw new Error('it is not JSON (YAML documents are not supported)'); }
+      if (!/^3\./.test(doc?.openapi || '')) throw new Error('it is not an OpenAPI 3.x document');
+      spec = doc;
+      renderSpec();
+    } catch (e) { content.append(errorBox(`Could not load ${cfg.spec}: ${e.message}.`)); }
+  }
+  if (cfg.mcp) renderMcp();
+  if (!cfg.spec && !cfg.mcp) content.append(errorBox('Nothing is configured: set the api-spec or api-mcp meta tag of this page.'));
+  openHash();
+})();
+</script>
+</body>
+</html>

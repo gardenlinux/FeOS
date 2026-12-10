@@ -50,7 +50,7 @@ internal/                    their packages: sandbox, sandboxapi, fleet, nodes, 
 admin/                       the admin UI (React, Vite), built into internal/admin/ui/dist
 deploy/crds/                 the CRDs
 deploy/feos-system/          the base: controller, roles, admission policies, feos-node
-docs/architecture/           the architecture pages and the API reference
+docs/architecture/           the architecture pages, the API reference and the API explorer (sandbox-api/)
 hack/                        call.sh (one call at the sandbox API), e2e.sh (a check on a cluster),
                              openapi/ (writes the sandbox API's OpenAPI document),
                              apidocs/ (writes api.html's field tables from the CRDs)

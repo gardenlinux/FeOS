@@ -104,9 +104,22 @@ func (s *Server) handleSandboxAPI(w http.ResponseWriter, r *http.Request, sess *
 		writeError(w, http.StatusForbidden, fmt.Errorf("a token of the service account %s/%s: %w", saNs, sa, err))
 		return
 	}
-	pool, err := sess.sandboxAPICA(ctx, ns)
+	path := "/v1/namespaces/" + url.PathEscape(ns) + "/sandboxes/" + url.PathEscape(name) + "/" + rest
+	s.passToSandboxAPI(w, r, sess, ns, path, q.Encode(), "Bearer "+token)
+}
+
+// passToSandboxAPI passes a request to the sandbox API at path and query,
+// with authorization, if any, as its Authorization header, as this
+// session reaches the API: TLS with the roots of the ConfigMap
+// feos-sandboxes-ca of the namespace caNs, to --sandbox-api-url or through
+// the session's port forward. The answer streams back as it comes (MCP's
+// server-sent events too). The browser's cookie, CSRF header, Origin and
+// Referer stay here.
+func (s *Server) passToSandboxAPI(w http.ResponseWriter, r *http.Request, sess *session, caNs, path, query, authorization string) {
+	ctx := r.Context()
+	pool, err := sess.sandboxAPICA(ctx, caNs)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, fmt.Errorf("the sandbox API's CA (ConfigMap feos-sandboxes-ca in %s): %w", ns, err))
+		writeError(w, http.StatusBadGateway, fmt.Errorf("the sandbox API's CA (ConfigMap feos-sandboxes-ca in %s): %w", caNs, err))
 		return
 	}
 	host := "feos-sandbox-api." + s.SandboxAPINamespace + ".svc"
@@ -155,15 +168,16 @@ func (s *Server) handleSandboxAPI(w http.ResponseWriter, r *http.Request, sess *
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme = target.Scheme
 			pr.Out.URL.Host = target.Host
-			pr.Out.URL.Path = strings.TrimRight(target.Path, "/") + "/v1/namespaces/" + url.PathEscape(ns) +
-				"/sandboxes/" + url.PathEscape(name) + "/" + rest
+			pr.Out.URL.Path = strings.TrimRight(target.Path, "/") + path
 			pr.Out.URL.RawPath = ""
-			pr.Out.URL.RawQuery = q.Encode()
+			pr.Out.URL.RawQuery = query
 			pr.Out.Host = target.Host
-			for _, h := range []string{"Cookie", csrfHeader, "Origin", "Referer"} {
+			for _, h := range []string{"Cookie", csrfHeader, "Origin", "Referer", "Authorization"} {
 				pr.Out.Header.Del(h)
 			}
-			pr.Out.Header.Set("Authorization", "Bearer "+token)
+			if authorization != "" {
+				pr.Out.Header.Set("Authorization", authorization)
+			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			writeError(w, http.StatusBadGateway, fmt.Errorf("the sandbox API: %w", err))
