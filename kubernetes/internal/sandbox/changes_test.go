@@ -5,6 +5,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	toolscache "k8s.io/client-go/tools/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sandboxv1 "github.com/gardenlinux/feos/kubernetes/api/v1alpha1"
 )
@@ -149,5 +152,93 @@ func TestTheCacheHoldsTheChangeItWakesFor(t *testing.T) {
 	o, ok, err := inf.GetStore().GetByKey("team-a/box-1")
 	if err != nil || !ok || o.(*sandboxv1.Sandbox).Status.Phase != sandboxv1.PhaseRunning {
 		t.Fatalf("the cache holds %v (%v, %v) when the change wakes the call", o, ok, err)
+	}
+}
+
+// fakeInformers is a manager's cache that records the informers asked of
+// it and the handlers added to them.
+type fakeInformers struct {
+	err      error
+	asked    []client.Object
+	handlers []toolscache.ResourceEventHandler
+}
+
+func (f *fakeInformers) GetInformer(_ context.Context, obj client.Object, _ ...cache.InformerGetOption) (cache.Informer, error) {
+	f.asked = append(f.asked, obj)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return fakeInformer{f: f}, nil
+}
+
+// fakeInformer takes handlers; what else of an informer is asked of it
+// panics, which fails the test.
+type fakeInformer struct {
+	cache.Informer
+	f *fakeInformers
+}
+
+func (i fakeInformer) AddEventHandler(h toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
+	i.f.handlers = append(i.f.handlers, h)
+	return nil, nil
+}
+
+// The manager's Sandbox informer tells the calls that wait for a sandbox of
+// its changes: a call goes on at the informer's update, not at its tick.
+func TestTheSandboxInformerWakesTheCalls(t *testing.T) {
+	noTick(t)
+	s := placedSandbox("box-1", "node-a", sandboxv1.PhasePending, "")
+	r := testReconciler(t, nil)
+	cl := testClient(t, s)
+	r.C, r.API = cl, cl
+	var inf fakeInformers
+	if err := r.changes.listen(context.Background(), &inf); err != nil {
+		t.Fatal(err)
+	}
+	if len(inf.asked) != 1 {
+		t.Fatalf("%d informers asked for, want the Sandbox's", len(inf.asked))
+	}
+	if _, ok := inf.asked[0].(*sandboxv1.Sandbox); !ok {
+		t.Fatalf("the informer of %T asked for, want the Sandbox's", inf.asked[0])
+	}
+	if len(inf.handlers) != 1 {
+		t.Fatalf("%d handlers added to the Sandbox informer, want 1", len(inf.handlers))
+	}
+
+	key := types.NamespacedName{Namespace: s.Namespace, Name: s.Name}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Wake(ctx, key)
+		done <- err
+	}()
+	waitFor(t, "call waiting", func() bool { return r.changes.waiting(key) == 1 })
+	now := s.DeepCopy()
+	if err := cl.Get(context.Background(), key, now); err != nil {
+		t.Fatal(err)
+	}
+	now.Status.Phase = sandboxv1.PhaseRunning
+	if err := cl.Status().Update(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	inf.handlers[0].OnUpdate(s, now)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("woke with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call still waits after the Sandbox informer's update")
+	}
+}
+
+// A cache that hands out no Sandbox informer fails the setup, rather than
+// leave the calls to their tick.
+func TestNoSandboxInformerFailsTheSetup(t *testing.T) {
+	var c changes
+	gone := errors.New("no informer")
+	if err := c.listen(context.Background(), &fakeInformers{err: gone}); !errors.Is(err, gone) {
+		t.Fatalf("listen: %v, want %v", err, gone)
 	}
 }

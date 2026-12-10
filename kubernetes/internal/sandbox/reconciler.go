@@ -177,11 +177,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// The calls that wait for a sandbox hear of its changes from the
 	// informer, whose cache runs on every replica; the controller runs at
 	// the leader alone.
-	inf, err := mgr.GetCache().GetInformer(context.Background(), &sandboxv1.Sandbox{})
-	if err != nil {
-		return err
-	}
-	if _, err := inf.AddEventHandler(r.changes.handler()); err != nil {
+	if err := r.changes.listen(context.Background(), mgr.GetCache()); err != nil {
 		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).

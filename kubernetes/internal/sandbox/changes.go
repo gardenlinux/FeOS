@@ -4,11 +4,16 @@
 package sandbox
 
 import (
+	"context"
 	"sync"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	sandboxv1 "github.com/gardenlinux/feos/kubernetes/api/v1alpha1"
 )
 
 // changes tells the calls that wait for a sandbox when the manager's
@@ -93,6 +98,23 @@ func (c *changes) handler() toolscache.ResourceEventHandler {
 		UpdateFunc: func(_, o any) { f(o) },
 		DeleteFunc: f,
 	}
+}
+
+// informers hands out the informers of the manager's cache, as its
+// cache.Informers does.
+type informers interface {
+	GetInformer(ctx context.Context, obj client.Object, opts ...cache.InformerGetOption) (cache.Informer, error)
+}
+
+// listen has the cache's Sandbox informer tell the calls that wait for a
+// sandbox of its changes (SetupWithManager).
+func (c *changes) listen(ctx context.Context, inf informers) error {
+	i, err := inf.GetInformer(ctx, &sandboxv1.Sandbox{})
+	if err != nil {
+		return err
+	}
+	_, err = i.AddEventHandler(c.handler())
+	return err
 }
 
 // keyOf is the key of an informer's object, or of the last state of a
