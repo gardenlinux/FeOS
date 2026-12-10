@@ -167,6 +167,8 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 enum LogMessage {
     Record {
+        /// Taken where the record is logged, not when the actor gets to it.
+        timestamp: DateTime<Utc>,
         level: Level,
         target: String,
         message: String,
@@ -191,6 +193,7 @@ impl Log for FeosLogger {
         }
 
         let msg = LogMessage::Record {
+            timestamp: Utc::now(),
             level: record.level(),
             target: record.target().to_string(),
             message: format!("{}", record.args()),
@@ -227,8 +230,10 @@ impl LoggerActor {
         loop {
             tokio::select! {
                 Some(msg) = self.log_receiver.recv() => {
-                    let (level, target, message) = match msg {
-                        LogMessage::Record { level, target, message } => (level, target, message),
+                    let (timestamp, level, target, message) = match msg {
+                        LogMessage::Record { timestamp, level, target, message } => {
+                            (timestamp, level, target, message)
+                        }
                         LogMessage::Flush(done) => {
                             let _ = self.stdout_writer.flush();
                             let _ = done.send(());
@@ -239,7 +244,7 @@ impl LoggerActor {
 
                     let entry = LogEntry {
                         seq: self.seq_counter,
-                        timestamp: Utc::now(),
+                        timestamp,
                         level,
                         target,
                         message,
@@ -279,7 +284,7 @@ impl LoggerActor {
         write!(
             &mut self.stdout_writer,
             "[{} ",
-            entry.timestamp.format("%Y-%m-%dT%H:%M:%SZ")
+            entry.timestamp.format("%Y-%m-%dT%H:%M:%S%.3fZ")
         )?;
 
         self.stdout_writer.set_color(&level_spec)?;
