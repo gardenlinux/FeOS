@@ -266,6 +266,9 @@ kubectl -n agents create rolebinding feos-sandboxes-secrets --clusterrole=feos-s
 <!-- ============================================================ -->
 <section id="sandbox-api">
 <h2>Sandbox API</h2>
+<p class="prose">Its contract is <a href="sandbox-api.openapi.json">sandbox-api.openapi.json</a>, an OpenAPI 3.1
+document made from the sandbox API's code; the sandbox API serves it too, at <code>GET /v1/openapi.json</code>, without
+a token. The kinds' schemas are the CRDs' own: <code>kubectl explain sandbox.spec</code>.</p>
 <p class="prose">The sandbox API is part of <code>feos-controller-manager</code>, served by the replica that leads,
 which keeps the sandboxes' last use in memory; a failover moves it with the leadership. Inside the cluster it is the Service <code>feos-sandbox-api</code> in the installation's namespace:</p>
 <pre><code>https://feos-sandbox-api.feos-system.svc/v1/namespaces/{namespace}/sandboxes/{name}/…</code></pre>
@@ -298,6 +301,8 @@ volumes:
 <p class="prose">Below <code>/v1/namespaces/{namespace}/sandboxes/{name}</code>. Each route is one tool of FeOS's
 baseline; the right is the subresource of <code>sandboxes</code> and the verb the SubjectAccessReview asks for. A path
 in a route is absolute: <code>…/files/etc/hosts</code> is <code>/etc/hosts</code>.</p>
+<p class="prose">Each route is an operation of <a href="sandbox-api.openapi.json">sandbox-api.openapi.json</a>, named
+after its tool: its parameters with their types and defaults, its body, its answer and its error codes.</p>
 <div class="tbl"><table>
   <tr><th>Route</th><th>Tool</th><th>Right</th><th>Input</th></tr>
   <tr><td class="nw"><span class="verb post">POST</span><code>/exec</code></td><td>bash</td><td class="nw">exec · create</td><td>JSON <code>{"command", "timeout"?, "uid"?}</code></td></tr>

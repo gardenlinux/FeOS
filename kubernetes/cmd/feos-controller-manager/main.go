@@ -307,7 +307,7 @@ func run(o options, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	api := &sandboxapi.Server{Kube: kube, Sandboxes: sbx, Audience: "sandbox.feos.neonephos.org", Version: version, PortDomain: o.portDomain,
+	api := &sandboxapi.Server{Kube: kube, Sandboxes: sbx, Audience: sandboxapi.Audience, Version: version, PortDomain: o.portDomain,
 		Log: log.With("component", "sandbox-api"), Records: recordLog}
 	if sinkName != "" {
 		certs := sink.NewCerts(kube, iss, sinkNS, sinkName, log.With("component", "sink"))

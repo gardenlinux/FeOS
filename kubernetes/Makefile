@@ -41,7 +41,7 @@ help: ## Show this help.
 
 ##@ Development
 
-.PHONY: build test lint crds
+.PHONY: build test lint crds openapi
 
 build: ## Build every package of the module.
 	$(GO) build ./...
@@ -50,12 +50,15 @@ test: ## All Go tests, with the race detector.
 	$(GO) test -race ./...
 
 lint: ## gofmt and go vet.
-	@out=$$(gofmt -l api cmd internal); \
+	@out=$$(gofmt -l api cmd hack internal); \
 	if [ -n "$$out" ]; then echo "gofmt: $$out"; exit 1; fi
 	$(GO) vet ./...
 
 crds: $(CONTROLLER_GEN) ## Generate the CRDs (deploy/crds) and the deepcopy functions from api/.
 	$(CONTROLLER_GEN) object crd paths=./api/... output:crd:artifacts:config=deploy/crds
+
+openapi: ## Write the sandbox API's OpenAPI document, docs/architecture/sandbox-api.openapi.json, from its routes.
+	$(GO) run ./hack/openapi docs/architecture/sandbox-api.openapi.json
 
 ##@ Admin UI
 

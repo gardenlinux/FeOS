@@ -138,7 +138,7 @@ func TestTheSinkGetsItsCertificate(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("%d %s", code, b)
 	}
-	var a answer
+	var a Answer
 	if err := json.Unmarshal(b, &a); err != nil {
 		t.Fatal(err)
 	}

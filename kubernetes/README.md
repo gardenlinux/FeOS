@@ -14,7 +14,9 @@ for a sandbox's identity in a service mesh
 the architecture pages are [docs/architecture/](docs/architecture/index.html)
 (served by feos-admin at `/docs/`), with the
 [API reference](docs/architecture/api.html): the kinds field by field, the
-sandbox API's routes and tools, MCP, errors; where a sandbox's output goes is
+sandbox API's routes and tools, MCP, errors; the sandbox API's contract is
+[sandbox-api.openapi.json](docs/architecture/sandbox-api.openapi.json), OpenAPI
+3.1 made from its code (`make -C kubernetes openapi`); where a sandbox's output goes is
 [Records and logs](docs/architecture/records.html#output), how a mesh admits
 sandboxes [Network and mesh](docs/architecture/network.html#istio).
 FeChat (`fechat/`) talks to FeRun only, as yet
@@ -49,7 +51,8 @@ admin/                       the admin UI (React, Vite), built into internal/adm
 deploy/crds/                 the CRDs
 deploy/feos-system/          the base: controller, roles, admission policies, feos-node
 docs/architecture/           the architecture pages and the API reference
-hack/                        call.sh (one call at the sandbox API), e2e.sh (a check on a cluster)
+hack/                        call.sh (one call at the sandbox API), e2e.sh (a check on a cluster),
+                             openapi/ (writes the sandbox API's OpenAPI document)
 ```
 
 ## Build and test
@@ -63,6 +66,7 @@ the admin UI; `make` installs controller-gen and ko into `bin/`.
     make -C kubernetes ui           # the admin UI into internal/admin/ui/dist (npm ci, build)
     make -C kubernetes ui-test      # the admin UI's tests (vitest)
     make -C kubernetes crds         # deploy/crds and deepcopy from api/v1alpha1 (controller-gen)
+    make -C kubernetes openapi      # docs/architecture/sandbox-api.openapi.json from the sandbox API's routes
     make -C kubernetes images       # the UI, then the images with ko, not pushed
     make -C kubernetes push-images  # pushed to ghcr.io/gardenlinux/feos, tagged with the
                                     # commit's sha7; from a clean tree only

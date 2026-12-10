@@ -245,5 +245,12 @@ func (srv *Server) exposeRoute(w http.ResponseWriter, r *http.Request, port int3
 		return
 	}
 	srv.Records.Info("expose", "kind", "expose", "caller", c.name(), "namespace", key.Namespace, "sandbox", key.Name, "port", port, "exposed", on, "url", url)
-	writeJSON(w, http.StatusOK, map[string]any{"port": port, "exposed": on, "url": url})
+	writeJSON(w, http.StatusOK, exposed{Exposed: on, Port: port, URL: url})
+}
+
+// exposed is the answer of the expose routes.
+type exposed struct {
+	Exposed bool   `json:"exposed" doc:"Whether the call serves the port now: true after POST, false after DELETE."`
+	Port    int32  `json:"port" doc:"The port."`
+	URL     string `json:"url" doc:"Where the port is served, https://<port>--<sandbox>--<namespace>.<port domain>/; empty when it is not served."`
 }

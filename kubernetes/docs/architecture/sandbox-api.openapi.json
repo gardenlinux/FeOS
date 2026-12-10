@@ -1,0 +1,1918 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "FeOS sandbox API",
+    "description": "FeOS's tools in a sandbox of a Kubernetes cluster, at the control plane's sandbox API (ADR 0070). A sandbox's address is /v1/namespaces/{namespace}/sandboxes/{name}: its tools are REST routes below it, and it is an MCP server at /mcp. The sandbox itself is an object of the cluster's API, sandboxes.sandbox.feos.neonephos.org; the kinds' schemas are the CRDs' own (kubectl explain sandbox.spec).\n\nEvery operation on a sandbox takes a service account's token for the audience sandbox.feos.neonephos.org (sandboxToken) and needs a right on the sandbox, which its x-feos-access names: a subresource of sandboxes and a verb, as a SubjectAccessReview asks. A call to a paused or hibernated sandbox wakes it first and waits up to 3 minutes. A tool that ran answers 200 whatever its exit code; an error is {\"error\": \"…\"} with one of the codes the operation names. A JSON body is taken whatever its Content-Type. A path the API does not serve answers 404, a method a path does not take 405, as text.\n\nThis document is made from the sandbox API's code (kubernetes/internal/sandboxapi); docs/architecture/api.html explains the API.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "v1"
+  },
+  "servers": [
+    {
+      "url": "https://feos-sandbox-api.feos-system.svc",
+      "description": "Inside the cluster: the Service feos-sandbox-api in the installation's namespace, feos-system here; an installation in another namespace is at its own. The certificate is the installation's CA's, whose roots every namespace has in the ConfigMap feos-sandboxes-ca (ca.crt). --external-url names an address outside the cluster, if the installation has one."
+    }
+  ],
+  "security": [
+    {
+      "sandboxToken": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "commands",
+      "description": "Commands in the sandbox's container."
+    },
+    {
+      "name": "files",
+      "description": "The sandbox's files: read, write, edit, list."
+    },
+    {
+      "name": "search",
+      "description": "File contents and file names."
+    },
+    {
+      "name": "processes",
+      "description": "Background processes that outlive a call."
+    },
+    {
+      "name": "network",
+      "description": "The web, through the sandbox's network."
+    },
+    {
+      "name": "mcp",
+      "description": "The sandbox as an MCP server."
+    },
+    {
+      "name": "ports",
+      "description": "The sandbox's ports: forwarded to a caller, or served on the internet."
+    },
+    {
+      "name": "meta",
+      "description": "The sandbox API itself, without a token."
+    },
+    {
+      "name": "sink",
+      "description": "The installation's sink's certificate (ADR 0072)."
+    }
+  ],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": [
+          "meta"
+        ],
+        "summary": "Whether the sandbox API serves",
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "description": "The sandbox API serves."
+          }
+        },
+        "security": []
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/dirs/{path}": {
+      "get": {
+        "tags": [
+          "files"
+        ],
+        "summary": "List directory contents",
+        "description": "List directory contents. Entries sorted alphabetically, '/' suffix for directories, includes dotfiles. Default limit 500.\n\n…/dirs/ lists the root.\n\nRight: get on sandboxes/files.",
+        "operationId": "ls",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "description": "A path in the sandbox, absolute, without its leading slash: …/files/etc/hosts is /etc/hosts. It spans segments, its slashes as they are.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of entries to return (default: 500)",
+            "schema": {
+              "default": 500,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool ran: its answer, whatever its exit code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/files",
+          "verb": "get"
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/exec": {
+      "post": {
+        "tags": [
+          "commands"
+        ],
+        "summary": "Execute a bash command and return its output with exit code: for building, testing, git, package managers and running programs",
+        "description": "Execute a bash command and return its output with exit code: for building, testing, git, package managers and running programs. Do not read, search or change files with it — read, rg, fd, edit and write do that, and their answers are made for you. Output is truncated to 2000 lines / 50KB.\n\nA command that ran answers 200 whatever its exit code: exitCode is the command's.\n\nRight: create on sandboxes/exec.",
+        "operationId": "bash",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The tool's arguments, at most 32 MiB.",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "command": {
+                    "description": "Shell command to execute",
+                    "type": "string"
+                  },
+                  "timeout": {
+                    "default": 120,
+                    "description": "Timeout in seconds (default 120); give more for a long build or test run",
+                    "type": "integer"
+                  },
+                  "uid": {
+                    "default": 0,
+                    "description": "Run as this user id instead of root (default: 0, root); its groups and HOME come from the container's /etc/passwd",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool ran: its answer, whatever its exit code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/exec",
+          "verb": "create"
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/expose": {
+      "post": {
+        "tags": [
+          "ports"
+        ],
+        "summary": "Serve an HTTP server of this sandbox on the internet: anyone with the returned URL reaches the port, for as long as it is exposed",
+        "description": "Serve an HTTP server of this sandbox on the internet: anyone with the returned URL reaches the port, for as long as it is exposed. Start the server first (process_start), listening on 0.0.0.0 or 127.0.0.1. A call to the URL wakes the sandbox when it sleeps. Use it to show what you built; unexpose_port ends it.\n\nIt needs an installation that serves ports (--port-domain), and a sandbox whose exposeByCall is not Denied. It wakes nothing.\n\nRight: create on sandboxes/expose.",
+        "operationId": "expose_port",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The port, as the MCP tool takes it.",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "port": {
+                    "description": "The TCP port an HTTP server in the sandbox listens on, on 0.0.0.0 or 127.0.0.1",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "port"
+                ],
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The port, and where it is served.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Exposed"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/expose",
+          "verb": "create"
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/expose/{port}": {
+      "delete": {
+        "tags": [
+          "ports"
+        ],
+        "summary": "Stop serving a port of this sandbox that expose_port served",
+        "description": "Stop serving a port of this sandbox that expose_port served.\n\nA port the sandbox's spec serves stays served.\n\nRight: create on sandboxes/expose.",
+        "operationId": "unexpose_port",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "port",
+            "in": "path",
+            "description": "The port, 1 to 65535.",
+            "required": true,
+            "schema": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The port, and where it is served.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Exposed"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/expose",
+          "verb": "create"
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/fetch": {
+      "post": {
+        "tags": [
+          "network"
+        ],
+        "summary": "Fetch a web page (http/https) and return its main readable content as text",
+        "description": "Fetch a web page (http/https) and return its main readable content as text. Boilerplate (navigation, ads, footers) is stripped; links are kept. Use for reading documentation, articles and pages the agent needs to research.\n\nThe sandbox fetches the page, through its own network and egress.\n\nRight: create on sandboxes/exec.",
+        "operationId": "webfetch",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The tool's arguments, at most 32 MiB.",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "url": {
+                    "description": "URL to fetch (http/https)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "url"
+                ],
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool ran: its answer, whatever its exit code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/exec",
+          "verb": "create"
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/files/{path}": {
+      "get": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Read a file",
+        "description": "Read a file. Use this instead of cat, head, tail or sed -n in bash. Text comes back numbered like cat -n: each line starts with its number and a tab, which are not part of the file — leave them out of an edit. Up to 2000 lines or 50KB per call; when the file goes on, the answer ends with the offset to continue from. Use offset (1-based)/limit to read a part of a large file. Images (png, jpg, gif, webp — e.g. a screenshot) are returned as an image you can look at, up to 3.75 MB and 8000 px per side.\n\nHere output is the file's text as it is: no line numbers, no line that says where the file goes on; MCP adds them for a model. An image comes as image, with a line in output that names it.\n\nRight: get on sandboxes/files.",
+        "operationId": "read",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "description": "A path in the sandbox, absolute, without its leading slash: …/files/etc/hosts is /etc/hosts. It spans segments, its slashes as they are.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Line number to start reading from (1-indexed)",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of lines to read",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool ran: its answer, whatever its exit code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/files",
+          "verb": "get"
+        }
+      },
+      "put": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Write a whole file: creates it and its parent directories, or replaces it if it exists",
+        "description": "Write a whole file: creates it and its parent directories, or replaces it if it exists. Use this instead of cat <<EOF, echo > or tee in bash. To change part of an existing file, use edit.\n\nThe body is the file's bytes, whatever they hold.\n\nRight: update on sandboxes/files.",
+        "operationId": "write",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "description": "A path in the sandbox, absolute, without its leading slash: …/files/etc/hosts is /etc/hosts. It spans segments, its slashes as they are.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The file's bytes, at most 32 MiB; one write carries at most 4032 KiB into the sandbox. Any Content-Type is taken.",
+          "required": true,
+          "content": {
+            "application/octet-stream": {}
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool ran: its answer, whatever its exit code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/files",
+          "verb": "update"
+        }
+      },
+      "patch": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Change an existing file by exact text replacement",
+        "description": "Change an existing file by exact text replacement. Use this for every change to a file, never sed -i, perl -pi, python or a heredoc in bash. Each entry of edits replaces old with new; old must match the file exactly, whitespace and indentation included, and occur exactly once — take in a line or two around it to make it unique. List several places of one file in one call: they apply to the file as it was and must not overlap. For several files, call edit once per file; several calls in one answer are fine.\n\nThe file is the route's path; a path in the body is not taken.\n\nRight: update on sandboxes/files.",
+        "operationId": "edit",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "description": "A path in the sandbox, absolute, without its leading slash: …/files/etc/hosts is /etc/hosts. It spans segments, its slashes as they are.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The tool's arguments but path, which the path gives.",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "edits": {
+                    "description": "Targeted exact-match replacements",
+                    "items": {
+                      "properties": {
+                        "new": {
+                          "description": "Replacement text for this targeted edit",
+                          "type": "string"
+                        },
+                        "old": {
+                          "description": "Exact text to replace, as it is in the file (without read's line numbers); must occur exactly once",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "old",
+                        "new"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "edits"
+                ],
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool ran: its answer, whatever its exit code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/files",
+          "verb": "update"
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/mcp": {
+      "post": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "The sandbox as an MCP server",
+        "description": "Every sandbox is an MCP server of its own, over MCP's Streamable HTTP transport, stateless: no session outlives a request, so a client reconnects freely. The body is a JSON-RPC message of MCP; the answer is its responses as server-sent events. Accept names both application/json and text/event-stream, Content-Type is application/json. GET and DELETE answer 405 (Allow: POST): there is no session to listen on or to end.\n\ntools/list answers the tools the caller's rights admit, and every call is checked again. bash, process_start, process_list, process_logs, process_stop and webfetch: create on sandboxes/exec; read, ls, rg and fd: get on sandboxes/files; write and edit: update on sandboxes/files; expose_port and unexpose_port: create on sandboxes/expose, when the installation serves ports and the sandbox's exposeByCall is not Denied. A caller with none of them gets 403.\n\nA tool's result is a text rendered for a model (line numbers, a truncation marker, the exit code), and an image when read returned one; isError when the tool failed. A request with a progressToken gets a progress notification every 10 s and for every chunk of output; a cancelled request cancels the call. kubectl sandbox mcp serves the same server on standard input and output.",
+        "operationId": "mcp",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "A JSON-RPC 2.0 message of MCP, or a batch of them.",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": [
+                  "object",
+                  "array"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC responses, and the notifications on the way (progress), as server-sent events.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted: the body held notifications or responses alone."
+          },
+          "400": {
+            "description": "Not a request MCP's handler takes: Accept without both media types, a protocol version it does not speak (MCP-Protocol-Version), a body that is no JSON-RPC message.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "description": "A body larger than 4 MiB.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "A Content-Type other than application/json.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/ports/{port}": {
+      "get": {
+        "tags": [
+          "ports"
+        ],
+        "summary": "Forward a connection to a port of the sandbox",
+        "description": "One connection to a port on the sandbox's loopback, for a person who looks at what an agent built. It is an HTTP/1.1 upgrade: after 101 Switching Protocols the connection is a TCP pipe to the port. The sandbox stays awake while it is open. A server in the sandbox listens on 127.0.0.1 or 0.0.0.0. kubectl sandbox port-forward does this.\n\nRight: create on sandboxes/portforward.",
+        "operationId": "port_forward",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "port",
+            "in": "path",
+            "description": "The port, 1 to 65535.",
+            "required": true,
+            "schema": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "name": "Connection",
+            "in": "header",
+            "description": "Upgrade, as HTTP/1.1 asks of an upgrade.",
+            "required": true,
+            "schema": {
+              "const": "Upgrade",
+              "type": "string"
+            }
+          },
+          {
+            "name": "Upgrade",
+            "in": "header",
+            "description": "The port forward's protocol.",
+            "required": true,
+            "schema": {
+              "const": "feos-portforward",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols: the connection is a TCP pipe to the port until either side closes it.",
+            "headers": {
+              "Connection": {
+                "description": "Upgrade.",
+                "required": true,
+                "schema": {
+                  "const": "Upgrade",
+                  "type": "string"
+                }
+              },
+              "Upgrade": {
+                "description": "The port forward's protocol.",
+                "required": true,
+                "schema": {
+                  "const": "feos-portforward",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "426": {
+            "$ref": "#/components/responses/UpgradeRequired"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/portforward",
+          "verb": "create"
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/processes": {
+      "get": {
+        "tags": [
+          "processes"
+        ],
+        "summary": "List the background processes of this sandbox: id, name, whether they are still running, how long they may still run, and the command behind each",
+        "description": "List the background processes of this sandbox: id, name, whether they are still running, how long they may still run, and the command behind each.\n\noutput is a JSON array of the processes, each {\"id\", \"name\", \"command\", \"running\", \"started_at\", \"timeout\"} and, where they apply, \"exit_code\", \"uid\" and \"seconds_left\"; or the text \"no background processes\".\n\nRight: create on sandboxes/exec.",
+        "operationId": "process_list",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool ran: its answer, whatever its exit code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/exec",
+          "verb": "create"
+        }
+      },
+      "post": {
+        "tags": [
+          "processes"
+        ],
+        "summary": "Start a long-running process (a dev server, a watcher, a queue worker) that keeps running after this call returns, and get a handle for it",
+        "description": "Start a long-running process (a dev server, a watcher, a queue worker) that keeps running after this call returns, and get a handle for it. Use this instead of backgrounding a command inside bash: only a process started here can be listed, read and stopped later. Output goes to a log file, not to this answer. timeout bounds how long the process may run — the sandbox stays awake for that long, so pick what the work needs; 0 means no limit and a sandbox that never falls asleep on its own.\n\noutput is the process's handle, one JSON line {\"id\", \"pgid\", \"log\", \"timeout\", \"name\"}; its id is the {id} of …/processes/{id}.\n\nRight: create on sandboxes/exec.",
+        "operationId": "process_start",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The tool's arguments, at most 32 MiB.",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "command": {
+                    "description": "Shell command to run in the background",
+                    "type": "string"
+                  },
+                  "cwd": {
+                    "description": "Working directory (default: current directory)",
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "Short name shown in process_list, e.g. 'dev server'",
+                    "type": "string"
+                  },
+                  "timeout": {
+                    "description": "Seconds the process may run; 0 = no limit",
+                    "type": "integer"
+                  },
+                  "uid": {
+                    "default": 0,
+                    "description": "Run the process as this user id instead of root (default: 0, root); its groups and HOME come from the container's /etc/passwd",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "command",
+                  "timeout"
+                ],
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The tool ran: its answer, whatever its exit code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/exec",
+          "verb": "create"
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/processes/{id}": {
+      "delete": {
+        "tags": [
+          "processes"
+        ],
+        "summary": "Stop a background process: SIGTERM to its process group, SIGKILL if it is still there a moment later",
+        "description": "Stop a background process: SIGTERM to its process group, SIGKILL if it is still there a moment later.\n\nAn id the sandbox does not know answers exitCode 1 and \"no such process: <id>\".\n\nRight: create on sandboxes/exec.",
+        "operationId": "process_stop",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Process id from process_start or process_list",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool ran: its answer, whatever its exit code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/exec",
+          "verb": "create"
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/processes/{id}/logs": {
+      "get": {
+        "tags": [
+          "processes"
+        ],
+        "summary": "Read the output a background process has produced so far (stdout and stderr together, newest lines last)",
+        "description": "Read the output a background process has produced so far (stdout and stderr together, newest lines last).\n\nAn id the sandbox does not know answers exitCode 1 and \"no such process: <id>\".\n\nRight: create on sandboxes/exec.",
+        "operationId": "process_logs",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Process id from process_start or process_list",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "lines",
+            "in": "query",
+            "description": "How many lines from the end (default: 100)",
+            "schema": {
+              "default": 100,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool ran: its answer, whatever its exit code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/exec",
+          "verb": "create"
+        }
+      }
+    },
+    "/v1/namespaces/{namespace}/sandboxes/{name}/search": {
+      "get": {
+        "tags": [
+          "search"
+        ],
+        "summary": "Search file contents (rg) or file names (fd)",
+        "description": "kind=content (rg): Search file contents with ripgrep syntax. Use this instead of grep or rg in bash. Pattern is a regex (Rust regex, like rg). Returns matching lines with file paths and line numbers. Respects .gitignore, skips hidden and binary files. Truncated to 100 match lines (default) or 50KB.\n\nkind=name (fd): Find files by name with fd syntax. Use this instead of find or ls -R in bash. Pattern is a regex matched against file names, smart-case (all-lowercase = insensitive); use glob=true for glob patterns like '*.go'. Returns matching file paths. Respects .gitignore, skips hidden files. Truncated to 1000 results (default).\n\nRight: get on sandboxes/files.",
+        "operationId": "search",
+        "parameters": [
+          {
+            "name": "namespace",
+            "in": "path",
+            "description": "The sandbox's namespace.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The sandbox's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "What the route calls: content (rg) or name (fd); content when kind names neither.",
+            "schema": {
+              "default": "content",
+              "enum": [
+                "content",
+                "name"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "kind=content (rg): Search pattern (regex, ripgrep syntax); kind=name (fd): Pattern to match file names (fd regex, smart case)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "kind=content (rg): Directory or file to search (default: current directory); kind=name (fd): Directory to search in (default: current directory)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "glob",
+            "in": "query",
+            "description": "kind=content (rg): Filter files, e.g. '*.py' (rg -g); kind=name (fd): Treat pattern as glob, e.g. '*.go' (fd --glob)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ignoreCase",
+            "in": "query",
+            "description": "kind=content (rg): Case-insensitive search (rg -i)",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "literal",
+            "in": "query",
+            "description": "kind=content (rg): Treat pattern as literal string (rg -F)",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "kind=content (rg): Maximum number of match lines (default: 100); kind=name (fd): Maximum number of results (default: 1000)",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "name": "context",
+            "in": "query",
+            "description": "kind=content (rg): Lines of context around each match (rg -C)",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool ran: its answer, whatever its exit code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        },
+        "x-feos-access": {
+          "resource": "sandboxes/files",
+          "verb": "get"
+        },
+        "x-feos-tools": [
+          "rg",
+          "fd"
+        ]
+      }
+    },
+    "/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "meta"
+        ],
+        "summary": "This document",
+        "description": "The sandbox API's OpenAPI document, made from its routes.",
+        "operationId": "openapi",
+        "responses": {
+          "200": {
+            "description": "This document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/v1/service-certificates": {
+      "post": {
+        "tags": [
+          "sink"
+        ],
+        "summary": "The installation's sink's certificate",
+        "description": "For the installation's sink alone (ADR 0072): its service account's token for the audience feos-sink, and its signing request. The answer is its certificate, valid 24 h, whose one URI is spiffe://<trust domain>/sink/<name>, and the roots that verify the nodes' certificates. An installation without a sink (--sink-service-account) does not serve the route.",
+        "operationId": "service_certificate",
+        "requestBody": {
+          "description": "At most 64 KiB.",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServiceCertificateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The sink's certificate.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceCertificate"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "sinkToken": []
+          }
+        ]
+      }
+    },
+    "/v1/tools": {
+      "get": {
+        "tags": [
+          "meta"
+        ],
+        "summary": "The tools, their descriptions and schemas",
+        "description": "FeOS's baseline as MCP's tools/list serves it, and expose_port and unexpose_port when the installation serves ports.",
+        "operationId": "tools",
+        "responses": {
+          "200": {
+            "description": "The tools.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolList"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Error": {
+        "description": "An error.",
+        "properties": {
+          "error": {
+            "description": "What failed, in a sentence.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "Exposed": {
+        "description": "A port of the sandbox, served on the internet or no longer.",
+        "properties": {
+          "exposed": {
+            "description": "Whether the call serves the port now: true after POST, false after DELETE.",
+            "type": "boolean"
+          },
+          "port": {
+            "description": "The port.",
+            "type": "integer"
+          },
+          "url": {
+            "description": "Where the port is served, https://<port>--<sandbox>--<namespace>.<port domain>/; empty when it is not served.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "exposed",
+          "port",
+          "url"
+        ],
+        "type": "object"
+      },
+      "ServiceCertificate": {
+        "description": "The sink's certificate.",
+        "properties": {
+          "bundle": {
+            "description": "The roots that verify the nodes' certificates, PEM.",
+            "type": "string"
+          },
+          "certificate": {
+            "description": "The certificate and its issuer's, PEM: ServerAuth, whose one URI is spiffe://<trust domain>/sink/<name>.",
+            "type": "string"
+          },
+          "notAfter": {
+            "description": "When the certificate ends, RFC 3339; the sink asks again at half its life.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "certificate",
+          "bundle",
+          "notAfter"
+        ],
+        "type": "object"
+      },
+      "ServiceCertificateRequest": {
+        "description": "The sink's request for its certificate.",
+        "properties": {
+          "csr": {
+            "description": "The sink's certificate signing request, PEM (CERTIFICATE REQUEST), for a key the sink made.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "csr"
+        ],
+        "type": "object"
+      },
+      "ToolAnswer": {
+        "description": "A tool that ran, whatever its exit code. output is cut at 50000 bytes.",
+        "properties": {
+          "exitCode": {
+            "description": "The tool's verdict: a command's exit code (bash and the process tools); for rg and fd 1 when nothing matched and 2 for an error; for the other tools 1 when the sandbox refused the call, with the reason in output.",
+            "type": "integer"
+          },
+          "image": {
+            "description": "The picture a read of a PNG, JPEG, GIF or WebP file returned; absent otherwise.",
+            "properties": {
+              "data": {
+                "contentEncoding": "base64",
+                "description": "The picture's bytes.",
+                "type": "string"
+              },
+              "height": {
+                "description": "Its height in pixels.",
+                "type": "integer"
+              },
+              "mediaType": {
+                "description": "The picture's media type, such as image/png.",
+                "type": "string"
+              },
+              "width": {
+                "description": "Its width in pixels.",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "mediaType",
+              "data",
+              "width",
+              "height"
+            ],
+            "type": "object"
+          },
+          "output": {
+            "description": "The tool's own text: a file as it is, a command's stdout and stderr together as they came.",
+            "type": "string"
+          },
+          "truncated": {
+            "description": "The output was cut; absent when it was not.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "exitCode",
+          "output"
+        ],
+        "type": "object"
+      },
+      "ToolList": {
+        "description": "The tools, as MCP's tools/list serves them.",
+        "properties": {
+          "tools": {
+            "description": "FeOS's baseline in its order, then expose_port and unexpose_port when the installation serves ports.",
+            "items": {
+              "properties": {
+                "description": {
+                  "description": "What the tool does, written for a model.",
+                  "type": "string"
+                },
+                "inputSchema": {
+                  "description": "The JSON schema of the tool's arguments."
+                },
+                "name": {
+                  "description": "The tool's name, as MCP's tools/list names it.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "description",
+                "inputSchema"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tools"
+        ],
+        "type": "object"
+      }
+    },
+    "responses": {
+      "BadGateway": {
+        "description": "The access review failed, or the call failed on the sandbox's node or in its guest, or the port forward found nothing listening. At the expose routes: the sandbox's status could not be written, or there is no such sandbox.",
+        "headers": {
+          "Retry-After": {
+            "description": "5 when the node was unavailable or busy: call again.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BadRequest": {
+        "description": "The request is not one the route takes, and nothing ran: arguments the tool does not take or cannot carry (a command or edits larger than one call carries into the sandbox, 4032 KiB), a count that is negative, a body that is no JSON, a port that is none, or none the installation serves.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "The sandbox is Expired, Failed or Lost, and is not woken; its conditions say why. At the expose routes: the sandbox's exposeByCall is Denied.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The caller does not have the right the operation names (x-feos-access) on the sandbox; at /mcp, the right of any tool. At the sink's route: the token is not the sink's.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "GatewayTimeout": {
+        "description": "The tool ran past its timeout, 120 s or bash's own: give a larger timeout, or start the command with process_start.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "No sandbox of that name in the namespace.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "The body is larger than the route takes: a file's write 32 MiB, of which one write carries 4032 KiB into the sandbox; the sink's route 64 KiB.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "ServiceUnavailable": {
+        "description": "The sandbox did not come up within 3 minutes, or its node is not connected: call again; the sandbox's Ready condition says why. At the sink's route: the cluster did not review the token.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "TooManyRequests": {
+        "description": "Too many certificates of the sink.",
+        "headers": {
+          "Retry-After": {
+            "description": "Seconds until the sink may ask again.",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "No token, or one the cluster does not take for the route's audience: sandbox.feos.neonephos.org, or feos-sink at the sink's route.",
+        "headers": {
+          "WWW-Authenticate": {
+            "description": "Bearer realm=\"sandbox.feos.neonephos.org\", from the routes that wake a sandbox and from /mcp.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "UpgradeRequired": {
+        "description": "A port forward that is not an HTTP/1.1 request with Upgrade: feos-portforward.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "sandboxToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "A Kubernetes service account's token for the audience sandbox.feos.neonephos.org, checked by a TokenReview: a projected token in a pod, or kubectl create token <service account> --audience sandbox.feos.neonephos.org. A person calls as a service account of the sandbox's namespace. An operation on a sandbox needs a right on it too, its x-feos-access, checked by a SubjectAccessReview."
+      },
+      "sinkToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "The token of the installation's sink's service account (--sink-service-account) for the audience feos-sink."
+      }
+    }
+  }
+}

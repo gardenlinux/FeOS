@@ -31,7 +31,6 @@ import (
 	"github.com/gardenlinux/feos/go/baseline"
 	"github.com/gardenlinux/feos/kubernetes/internal/metrics"
 	"github.com/gardenlinux/feos/kubernetes/internal/sandbox"
-	"github.com/gardenlinux/feos/kubernetes/internal/sink"
 )
 
 // Server serves the calls.
@@ -53,42 +52,14 @@ type Server struct {
 	Sink http.Handler
 
 	auth *auth
+	// rights are the tools' rights, their routes' (need).
+	rights map[string]right
 }
 
-// Handler is the sandbox API's HTTP handler.
-func (srv *Server) Handler() http.Handler {
-	srv.auth = &auth{kube: srv.Kube, audience: srv.Audience, callers: map[string]caller{}, rights: map[string]rightAnswer{}}
-	if srv.WakeTimeout == 0 {
-		srv.WakeTimeout = 3 * time.Minute
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	mux.HandleFunc("GET /v1/tools", srv.listTools)
-	b := "/v1/namespaces/{namespace}/sandboxes/{name}"
-	mux.HandleFunc("POST "+b+"/exec", srv.route(subExec, "create", baseline.ToolBash, bodyArgs))
-	mux.HandleFunc("GET "+b+"/files/{path...}", srv.route(subFiles, "get", baseline.ToolRead, readArgs))
-	mux.HandleFunc("PUT "+b+"/files/{path...}", srv.write)
-	mux.HandleFunc("PATCH "+b+"/files/{path...}", srv.route(subFiles, "update", baseline.ToolEdit, editArgs))
-	mux.HandleFunc("GET "+b+"/dirs/{path...}", srv.route(subFiles, "get", baseline.ToolLs, dirArgs))
-	mux.HandleFunc("GET "+b+"/search", srv.search)
-	mux.HandleFunc("POST "+b+"/fetch", srv.route(subExec, "create", baseline.ToolWebfetch, bodyArgs))
-	mux.HandleFunc("GET "+b+"/processes", srv.route(subExec, "create", baseline.ToolProcessList, noArgs))
-	mux.HandleFunc("POST "+b+"/processes", srv.route(subExec, "create", baseline.ToolProcessStart, bodyArgs))
-	mux.HandleFunc("GET "+b+"/processes/{id}/logs", srv.route(subExec, "create", baseline.ToolProcessLogs, logsArgs))
-	mux.HandleFunc("DELETE "+b+"/processes/{id}", srv.route(subExec, "create", baseline.ToolProcessStop, idArgs))
-	mux.Handle(b+"/mcp", srv.mcp())
-	mux.HandleFunc("GET "+b+"/ports/{port}", srv.port)
-	mux.HandleFunc("POST "+b+"/expose", srv.expose)
-	mux.HandleFunc("DELETE "+b+"/expose/{port}", srv.unexpose)
-	if srv.Sink != nil {
-		mux.Handle("POST "+sink.Path, srv.Sink)
-	}
-	return mux
-}
+// defaultWakeTimeout is WakeTimeout when it is not set.
+const defaultWakeTimeout = 3 * time.Minute
 
-// argsFunc makes a tool's arguments from a request.
-type argsFunc func(r *http.Request) (json.RawMessage, error)
-
+// maxBody is the largest body the sandbox API reads.
 const maxBody = 32 << 20
 
 func bodyArgs(r *http.Request) (json.RawMessage, error) {
@@ -105,8 +76,6 @@ func bodyArgs(r *http.Request) (json.RawMessage, error) {
 	return b, nil
 }
 
-func noArgs(*http.Request) (json.RawMessage, error) { return json.RawMessage("{}"), nil }
-
 func filePath(r *http.Request) string { return "/" + r.PathValue("path") }
 
 func queryInt(r *http.Request, name string) (int, error) {
@@ -119,73 +88,6 @@ func queryInt(r *http.Request, name string) (int, error) {
 		return 0, fmt.Errorf("%s must be a number that is not negative", name)
 	}
 	return n, nil
-}
-
-func readArgs(r *http.Request) (json.RawMessage, error) {
-	off, err := queryInt(r, "offset")
-	if err != nil {
-		return nil, err
-	}
-	lim, err := queryInt(r, "limit")
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(baseline.ReadParams{Path: filePath(r), Offset: off, Limit: lim})
-}
-
-func dirArgs(r *http.Request) (json.RawMessage, error) {
-	lim, err := queryInt(r, "limit")
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(baseline.LsParams{Path: filePath(r), Limit: lim})
-}
-
-func editArgs(r *http.Request) (json.RawMessage, error) {
-	var p baseline.EditParams
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&p); err != nil {
-		return nil, err
-	}
-	p.Path = filePath(r)
-	return json.Marshal(p)
-}
-
-func logsArgs(r *http.Request) (json.RawMessage, error) {
-	n, err := queryInt(r, "lines")
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(baseline.ProcessLogsParams{ID: r.PathValue("id"), Lines: n})
-}
-
-func idArgs(r *http.Request) (json.RawMessage, error) {
-	return json.Marshal(baseline.ProcessStopParams{ID: r.PathValue("id")})
-}
-
-// search is rg for content (the default) and fd for names.
-func (srv *Server) search(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	b := func(n string) bool { v, _ := strconv.ParseBool(q.Get(n)); return v }
-	lim, err := queryInt(r, "limit")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	if q.Get("kind") == "name" {
-		srv.route(subFiles, "get", baseline.ToolFd, func(*http.Request) (json.RawMessage, error) {
-			return json.Marshal(baseline.FdParams{Pattern: q.Get("q"), Path: q.Get("path"), Glob: b("glob"), Limit: lim})
-		})(w, r)
-		return
-	}
-	ctxLines, err := queryInt(r, "context")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	srv.route(subFiles, "get", baseline.ToolRg, func(*http.Request) (json.RawMessage, error) {
-		return json.Marshal(baseline.RgParams{Pattern: q.Get("q"), Path: q.Get("path"), Glob: q.Get("glob"),
-			IgnoreCase: b("ignoreCase"), Literal: b("literal"), Context: ctxLines, Limit: lim})
-	})(w, r)
 }
 
 // target is a call's sandbox, admitted and woken.
@@ -250,22 +152,25 @@ func (srv *Server) wake(ctx context.Context, key types.NamespacedName, c caller)
 	return &target{key: key, caller: c, t: baseline.Target{Conn: conn, PodID: s.Status.PodID, Workdir: s.Status.Resolved.Workdir}}, 0, nil
 }
 
-func (srv *Server) route(sub, verb, tool string, args argsFunc) http.HandlerFunc {
+// callRoute serves a route that calls a tool: the call ?kind= chooses,
+// with the arguments it makes of the request.
+func (srv *Server) callRoute(rt *route) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		a, err := args(r)
+		c := rt.choose(r)
+		a, err := c.args(r)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		t, ok := srv.admit(w, r, sub, verb)
+		t, ok := srv.admit(w, r, rt.sub, rt.verb)
 		if !ok {
 			return
 		}
 		start := time.Now()
-		res, err := baseline.Call(r.Context(), t.t, tool, a, nil)
+		res, err := baseline.Call(r.Context(), t.t, c.tool, a, nil)
 		srv.Sandboxes.End(t.key)
-		srv.record(t, tool, a, res, err, start)
-		srv.answer(w, tool, res, err)
+		srv.record(t, c.tool, a, res, err, start)
+		srv.answer(w, c.tool, res, err)
 	}
 }
 
@@ -291,18 +196,25 @@ func (srv *Server) write(w http.ResponseWriter, r *http.Request) {
 	srv.answer(w, baseline.ToolWrite, res, err)
 }
 
+// answer is a tool's answer at the REST routes. The doc tags are its
+// schema's descriptions in the OpenAPI document.
 type answer struct {
-	ExitCode  int     `json:"exitCode"`
-	Output    string  `json:"output"`
-	Truncated bool    `json:"truncated,omitempty"`
-	Image     *imageA `json:"image,omitempty"`
+	ExitCode  int     `json:"exitCode" doc:"The tool's verdict: a command's exit code (bash and the process tools); for rg and fd 1 when nothing matched and 2 for an error; for the other tools 1 when the sandbox refused the call, with the reason in output."`
+	Output    string  `json:"output" doc:"The tool's own text: a file as it is, a command's stdout and stderr together as they came."`
+	Truncated bool    `json:"truncated,omitempty" doc:"The output was cut; absent when it was not."`
+	Image     *imageA `json:"image,omitempty" doc:"The picture a read of a PNG, JPEG, GIF or WebP file returned; absent otherwise."`
 }
 
 type imageA struct {
-	MediaType string `json:"mediaType"`
-	Data      []byte `json:"data"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
+	MediaType string `json:"mediaType" doc:"The picture's media type, such as image/png."`
+	Data      []byte `json:"data" doc:"The picture's bytes."`
+	Width     int    `json:"width" doc:"Its width in pixels."`
+	Height    int    `json:"height" doc:"Its height in pixels."`
+}
+
+// apiError is an error's answer.
+type apiError struct {
+	Error string `json:"error" doc:"What failed, in a sentence."`
 }
 
 // answer: a tool that ran is a 200, whatever its exit code (ADR 0070).
@@ -335,23 +247,29 @@ func (srv *Server) answer(w http.ResponseWriter, tool string, res baseline.Resul
 	writeJSON(w, http.StatusOK, out)
 }
 
+// toolList is the answer of GET /v1/tools.
+type toolList struct {
+	Tools []toolSpec `json:"tools" doc:"FeOS's baseline in its order, then expose_port and unexpose_port when the installation serves ports."`
+}
+
+type toolSpec struct {
+	Name        string          `json:"name" doc:"The tool's name, as MCP's tools/list names it."`
+	Description string          `json:"description" doc:"What the tool does, written for a model."`
+	InputSchema json.RawMessage `json:"inputSchema" doc:"The JSON schema of the tool's arguments."`
+}
+
 func (srv *Server) listTools(w http.ResponseWriter, _ *http.Request) {
-	type spec struct {
-		Name        string          `json:"name"`
-		Description string          `json:"description"`
-		InputSchema json.RawMessage `json:"inputSchema"`
-	}
-	var out []spec
+	var out []toolSpec
 	for _, s := range baseline.Specs() {
-		out = append(out, spec{s.Name, s.Description, s.InputSchema})
+		out = append(out, toolSpec{s.Name, s.Description, s.InputSchema})
 	}
 	// The integration's own: a sandbox's MCP server offers them to callers
 	// with sandboxes/expose (ADR 0070), unless the sandbox's spec denies
 	// exposing by call (ADR 0070).
 	if srv.PortDomain != "" {
-		out = append(out, spec{"expose_port", exposeText, exposeSchema}, spec{"unexpose_port", unexposeText, exposeSchema})
+		out = append(out, toolSpec{"expose_port", exposeText, exposeSchema}, toolSpec{"unexpose_port", unexposeText, exposeSchema})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tools": out})
+	writeJSON(w, http.StatusOK, toolList{out})
 }
 
 // record is the sandbox API's line per call (ADR 0070).
@@ -398,7 +316,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeError(w http.ResponseWriter, code int, err error) {
-	writeJSON(w, code, map[string]string{"error": err.Error()})
+	writeJSON(w, code, apiError{err.Error()})
 }
 
 var _ = authnv1.UserInfo{}

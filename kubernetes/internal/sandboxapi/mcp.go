@@ -18,17 +18,6 @@ import (
 	"github.com/gardenlinux/feos/go/baseline"
 )
 
-// need is the right a tool needs (ADR 0070).
-func need(tool string) (sub, verb string) {
-	switch tool {
-	case baseline.ToolRead, baseline.ToolLs, baseline.ToolRg, baseline.ToolFd:
-		return subFiles, "get"
-	case baseline.ToolWrite, baseline.ToolEdit:
-		return subFiles, "update"
-	}
-	return subExec, "create"
-}
-
 type mcpKey struct{}
 
 type mcpCall struct {
@@ -72,7 +61,7 @@ func (srv *Server) mcp() http.Handler {
 		}
 		mc := &mcpCall{key: key, caller: c}
 		for _, sp := range baseline.Specs() {
-			sub, verb := need(sp.Name)
+			sub, verb := srv.need(sp.Name)
 			if ok, err := srv.auth.may(ctx, c, key.Namespace, key.Name, sub, verb); err == nil && ok {
 				mc.tools = append(mc.tools, sp)
 			}
@@ -91,7 +80,7 @@ func (srv *Server) mcp() http.Handler {
 }
 
 func (srv *Server) mcpCall(ctx context.Context, mc *mcpCall, tool string, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	sub, verb := need(tool)
+	sub, verb := srv.need(tool)
 	if ok, err := srv.auth.may(ctx, mc.caller, mc.key.Namespace, mc.key.Name, sub, verb); err != nil || !ok {
 		return errorResult(mc.caller.name() + " may not use " + tool + " any more"), nil
 	}

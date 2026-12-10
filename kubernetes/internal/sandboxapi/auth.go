@@ -50,7 +50,10 @@ type rightAnswer struct {
 	expiry  time.Time
 }
 
-var errUnauthenticated = errors.New("no valid token: send a service account's token for the audience sandbox.feos.neonephos.org")
+// Audience is the audience of a caller's token (ADR 0070).
+const Audience = "sandbox.feos.neonephos.org"
+
+var errUnauthenticated = errors.New("no valid token: send a service account's token for the audience " + Audience)
 
 const (
 	callerTTL = 30 * time.Second

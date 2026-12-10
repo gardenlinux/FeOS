@@ -120,13 +120,20 @@ func (c *Certs) ID() string { return "spiffe://" + c.Issuer.TrustDomain() + "/si
 // user is the name the cluster gives the service account's tokens.
 func (c *Certs) user() string { return "system:serviceaccount:" + c.Namespace + ":" + c.Name }
 
-// maxBody bounds a request: a signing request is a few hundred bytes.
-const maxBody = 64 << 10
+// MaxRequest bounds a request: a signing request is a few hundred bytes.
+const MaxRequest = 64 << 10
 
-type answer struct {
-	Certificate string `json:"certificate"`
-	Bundle      string `json:"bundle"`
-	NotAfter    string `json:"notAfter"`
+// Request is a sink's request for its certificate. The doc tags are the
+// sandbox API's OpenAPI document's descriptions.
+type Request struct {
+	CSR string `json:"csr" doc:"The sink's certificate signing request, PEM (CERTIFICATE REQUEST), for a key the sink made."`
+}
+
+// Answer is the sink's certificate.
+type Answer struct {
+	Certificate string `json:"certificate" doc:"The certificate and its issuer's, PEM: ServerAuth, whose one URI is spiffe://<trust domain>/sink/<name>."`
+	Bundle      string `json:"bundle" doc:"The roots that verify the nodes' certificates, PEM."`
+	NotAfter    string `json:"notAfter" doc:"When the certificate ends, RFC 3339; the sink asks again at half its life."`
 }
 
 func (c *Certs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -136,15 +143,13 @@ func (c *Certs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, "send the sink's service account token for the audience "+Audience)
 		return
 	}
-	var req struct {
-		CSR string `json:"csr"`
-	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	var req Request
+	b, err := io.ReadAll(io.LimitReader(r.Body, MaxRequest+1))
 	if err != nil {
 		fail(w, http.StatusBadRequest, "read the request: "+err.Error())
 		return
 	}
-	if len(b) > maxBody {
+	if len(b) > MaxRequest {
 		fail(w, http.StatusRequestEntityTooLarge, "the request is larger than 64 KiB")
 		return
 	}
@@ -187,7 +192,7 @@ func (c *Certs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.Log.Info("sink certificate issued", "id", cert.GetSpiffeId(), "serial", pki.Serial(leaf),
 		"notAfter", leaf.NotAfter, "peer", r.RemoteAddr)
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(answer{
+	_ = json.NewEncoder(w).Encode(Answer{
 		Certificate: pemOf(cert.GetChain()),
 		Bundle:      pemOf(cert.GetTrustBundle()),
 		NotAfter:    leaf.NotAfter.UTC().Format(time.RFC3339),
