@@ -3965,36 +3965,39 @@ async fn run_container(
         adopt: true,
         pull_token: pull_token.unwrap_or_default().to_string(),
     };
-    // Adopted once at most: one that stops again exited in this boot.
-    let mut adopt = booted;
-    loop {
-        let request = GetContainerRequest {
-            container_id: container_id.clone(),
-        };
-        match guest.get_container(request).await {
-            Err(e) if e.code() == Code::NotFound => {
-                guest.create_container(create.clone()).await?;
+    // A guest that booted holds no container of this boot, only stopped
+    // ones of a boot before, which the create adopts (its dispatcher
+    // stops what did not survive the reboot before it serves): it is not
+    // asked first. One that ran on, after a bring-up that was cut off,
+    // may hold the container in any state.
+    let created = !booted
+        && loop {
+            let request = GetContainerRequest {
+                container_id: container_id.clone(),
+            };
+            match guest.get_container(request).await {
+                Err(e) if e.code() == Code::NotFound => break false,
+                Err(e) => return Err(e),
+                Ok(info) => match info.into_inner().state() {
+                    // A create that a cut-off bring-up made is still pulling.
+                    GuestContainerState::PullingImage => sleep(POLL).await,
+                    GuestContainerState::Created => break true,
+                    // One that stopped exited in this boot.
+                    GuestContainerState::Running | GuestContainerState::Stopped => return Ok(()),
+                    GuestContainerState::Unspecified => {
+                        return Err(Status::internal("the guest reports no state"));
+                    }
+                },
             }
-            Err(e) => return Err(e),
-            Ok(info) => match info.into_inner().state() {
-                // A create that a cut-off bring-up made is still pulling.
-                GuestContainerState::PullingImage => sleep(POLL).await,
-                GuestContainerState::Created => {
-                    let request = StartContainerRequest { container_id };
-                    guest.start_container(request).await?;
-                    return Ok(());
-                }
-                GuestContainerState::Stopped if adopt => {
-                    adopt = false;
-                    guest.create_container(create.clone()).await?;
-                }
-                GuestContainerState::Running | GuestContainerState::Stopped => return Ok(()),
-                GuestContainerState::Unspecified => {
-                    return Err(Status::internal("the guest reports no state"));
-                }
-            },
-        }
+        };
+    // A create returns once the container is created: it is started right
+    // after, without a call in between that says so.
+    if !created {
+        guest.create_container(create).await?;
     }
+    let request = StartContainerRequest { container_id };
+    guest.start_container(request).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5070,5 +5073,204 @@ mod tests {
         let record = dir.path().join(format!("pods/{POD}.pb"));
         assert!(!record.exists(), "the deleted pod's record is back");
         assert!(pods.info(POD).is_err());
+    }
+
+    /// A guest's container service that holds one container, in `state`,
+    /// and records the calls it gets.
+    #[derive(Clone, Default)]
+    struct FakeGuest {
+        state: Arc<Mutex<Option<GuestContainerState>>>,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl FakeGuest {
+        fn called(&self, call: &'static str) -> MutexGuard<'_, Option<GuestContainerState>> {
+            self.calls.lock().unwrap().push(call);
+            self.state.lock().unwrap()
+        }
+    }
+
+    type NoStream<T> = tokio_stream::Empty<Result<T, Status>>;
+
+    #[tonic::async_trait]
+    impl feos_proto::container_service::container_service_server::ContainerService for FakeGuest {
+        type ExecStream = NoStream<feos_proto::container_service::ExecStreamFrame>;
+        type StreamContainerLogsStream = NoStream<LogEntry>;
+        type StreamContainerEventsStream = NoStream<feos_proto::container_service::ContainerEvent>;
+
+        async fn create_container(
+            &self,
+            _: Request<CreateContainerRequest>,
+        ) -> Result<tonic::Response<feos_proto::container_service::CreateContainerResponse>, Status>
+        {
+            let mut state = self.called("create");
+            match *state {
+                None | Some(GuestContainerState::Stopped) => {
+                    *state = Some(GuestContainerState::Created);
+                    Ok(tonic::Response::new(Default::default()))
+                }
+                _ => Err(Status::already_exists("there")),
+            }
+        }
+
+        async fn start_container(
+            &self,
+            _: Request<StartContainerRequest>,
+        ) -> Result<tonic::Response<feos_proto::container_service::StartContainerResponse>, Status>
+        {
+            let mut state = self.called("start");
+            match *state {
+                Some(GuestContainerState::Created) => {
+                    *state = Some(GuestContainerState::Running);
+                    Ok(tonic::Response::new(Default::default()))
+                }
+                _ => Err(Status::failed_precondition("not created")),
+            }
+        }
+
+        async fn get_container(
+            &self,
+            _: Request<GetContainerRequest>,
+        ) -> Result<tonic::Response<feos_proto::container_service::ContainerInfo>, Status> {
+            let mut state = self.called("get");
+            let now = state.ok_or_else(|| Status::not_found("none"))?;
+            // A pull ends after one look.
+            if now == GuestContainerState::PullingImage {
+                *state = Some(GuestContainerState::Created);
+            }
+            Ok(tonic::Response::new(
+                feos_proto::container_service::ContainerInfo {
+                    state: now as i32,
+                    ..Default::default()
+                },
+            ))
+        }
+
+        async fn stop_container(
+            &self,
+            _: Request<StopContainerRequest>,
+        ) -> Result<tonic::Response<feos_proto::container_service::StopContainerResponse>, Status>
+        {
+            Err(Status::unimplemented("stop"))
+        }
+
+        async fn list_containers(
+            &self,
+            _: Request<ListContainersRequest>,
+        ) -> Result<tonic::Response<feos_proto::container_service::ListContainersResponse>, Status>
+        {
+            Err(Status::unimplemented("list"))
+        }
+
+        async fn delete_container(
+            &self,
+            _: Request<feos_proto::container_service::DeleteContainerRequest>,
+        ) -> Result<tonic::Response<feos_proto::container_service::DeleteContainerResponse>, Status>
+        {
+            Err(Status::unimplemented("delete"))
+        }
+
+        async fn exec(
+            &self,
+            _: Request<feos_proto::container_service::ExecRequest>,
+        ) -> Result<tonic::Response<Self::ExecStream>, Status> {
+            Err(Status::unimplemented("exec"))
+        }
+
+        async fn stream_container_logs(
+            &self,
+            _: Request<StreamContainerLogsRequest>,
+        ) -> Result<tonic::Response<Self::StreamContainerLogsStream>, Status> {
+            Err(Status::unimplemented("logs"))
+        }
+
+        async fn stream_container_events(
+            &self,
+            _: Request<feos_proto::container_service::StreamContainerEventsRequest>,
+        ) -> Result<tonic::Response<Self::StreamContainerEventsStream>, Status> {
+            Err(Status::unimplemented("events"))
+        }
+    }
+
+    /// Runs the container on a guest whose container is in `state`, after
+    /// a boot or not; returns the calls it made and the state it left.
+    async fn run_on(
+        state: Option<GuestContainerState>,
+        booted: bool,
+    ) -> (Vec<&'static str>, Option<GuestContainerState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("guest.sock");
+        let guest = FakeGuest {
+            state: Arc::new(Mutex::new(state)),
+            ..Default::default()
+        };
+        let incoming = tokio_stream::wrappers::UnixListenerStream::new(
+            tokio::net::UnixListener::bind(&socket).unwrap(),
+        );
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(
+                    feos_proto::container_service::container_service_server::ContainerServiceServer::new(
+                        guest.clone(),
+                    ),
+                )
+                .serve_with_incoming(incoming),
+        );
+        let channel = tonic::transport::Endpoint::from_static("http://guest")
+            .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+                let socket = socket.clone();
+                async move {
+                    tokio::net::UnixStream::connect(socket)
+                        .await
+                        .map(hyper_util::rt::TokioIo::new)
+                }
+            }))
+            .await
+            .unwrap();
+        let container = ContainerSpec {
+            name: "main".into(),
+            image_ref: "docker.io/library/busybox:1.36".into(),
+            ..Default::default()
+        };
+        let mut client = ContainerServiceClient::new(channel);
+        run_container(&mut client, &container, HashMap::new(), booted, None)
+            .await
+            .unwrap();
+        server.abort();
+        let calls = guest.calls.lock().unwrap().clone();
+        let state = *guest.state.lock().unwrap();
+        (calls, state)
+    }
+
+    #[tokio::test]
+    async fn a_container_is_created_and_started_with_the_calls_its_guest_needs() {
+        use GuestContainerState::*;
+        let running = Some(Running);
+        // A guest that booted is not asked first: a create makes the
+        // container, or adopts the one a boot before left stopped.
+        assert_eq!(run_on(None, true).await, (vec!["create", "start"], running));
+        assert_eq!(
+            run_on(Some(Stopped), true).await,
+            (vec!["create", "start"], running)
+        );
+        // One that ran on is.
+        assert_eq!(
+            run_on(None, false).await,
+            (vec!["get", "create", "start"], running)
+        );
+        assert_eq!(
+            run_on(Some(Created), false).await,
+            (vec!["get", "start"], running)
+        );
+        assert_eq!(
+            run_on(Some(PullingImage), false).await,
+            (vec!["get", "get", "start"], running)
+        );
+        assert_eq!(run_on(Some(Running), false).await, (vec!["get"], running));
+        // Exited in this boot: it stays so.
+        assert_eq!(
+            run_on(Some(Stopped), false).await,
+            (vec!["get"], Some(Stopped))
+        );
     }
 }
