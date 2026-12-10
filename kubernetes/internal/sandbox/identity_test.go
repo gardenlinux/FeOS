@@ -279,6 +279,7 @@ func TestKeyTypeResolvedAndKept(t *testing.T) {
 		Spec: sandboxv1.SandboxSpec{Image: image, Identity: "agent"}}
 	old := placedSandbox("box-0", "node-a", sandboxv1.PhaseHibernated, "agent")
 	r.C = testClient(t, s, old)
+	r.API = r.C // a resolve places, from the API's sandboxes
 	ctx := context.Background()
 	if _, err := r.resolve(ctx, s); err != nil {
 		t.Fatal(err)

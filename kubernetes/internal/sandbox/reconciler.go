@@ -316,7 +316,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 	if s.Status.Resolved == nil {
-		return r.resolve(ctx, &s)
+		res, err := r.resolve(ctx, &s)
+		if err != nil || s.Status.Node == "" {
+			return res, err
+		}
+		// Resolved and placed by one write: the pass goes on to the node
+		// with the sandbox as the write returned it, rather than wait for
+		// the next, which comes through the queue and a cache that may
+		// not hold the write yet.
 	}
 	if err := r.changeInPlace(ctx, &s); err != nil {
 		return ctrl.Result{}, err
@@ -559,7 +566,10 @@ func notFound(err error) bool { return status.Code(err) == codes.NotFound }
 
 // resolve fixes the sandbox's spec at its creation: the installation's
 // defaults where it leaves fields out, the image by digest, a pod ID (ADR
-// 0070).
+// 0070); and places it, with the same write. A sandbox it leaves with a
+// node, without an error, is resolved and placed, and s holds it as the
+// write returned it; one that no node has room for waits resolved, and
+// bringUp places it.
 func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
 	p := s.Spec.DeepCopy()
 	defaults(p)
@@ -593,7 +603,12 @@ func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 		}
 		r.answers.put(q, digest, asked, time.Now())
 	}
-	return ctrl.Result{Requeue: true}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+	// The placement books the memory the resolve fixes: the sandbox counts
+	// on its node from its first write.
+	placing := s.DeepCopy()
+	placing.Status.Resolved = p
+	node, perr := r.place(ctx, placing)
+	if err := r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
 		st.Resolved = p
 		st.Image = digest
 		st.PodID = podid.Mint().String()
@@ -601,10 +616,22 @@ func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 		st.IdentityKeyType = r.newKeyType()
 		st.Incarnation = string(s.UID)
 		st.Phase = sandboxv1.PhasePending
+		st.Node = node
 		st.LastActiveTime = &metav1.Time{Time: time.Now()}
 		r.setEndpoints(s, st, p)
-		setCondition(st, "Ready", false, "Placing", "the sandbox is placed and comes up")
-	})
+		if perr != nil {
+			setCondition(st, "Ready", false, "NoCapacity", perr.Error())
+		} else {
+			setCondition(st, "Ready", false, "Placing", "the sandbox is placed and comes up")
+		}
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	if perr != nil {
+		return ctrl.Result{RequeueAfter: resync}, nil
+	}
+	r.Log.Info("sandbox placed", "namespace", s.Namespace, "name", s.Name, "node", node, "pod", s.Status.PodID)
+	return ctrl.Result{}, nil
 }
 
 func (r *Reconciler) endpoints(s *sandboxv1.Sandbox) *sandboxv1.Endpoints {

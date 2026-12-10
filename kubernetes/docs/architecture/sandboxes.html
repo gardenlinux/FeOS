@@ -32,7 +32,8 @@
 <h2>A sandbox's life</h2>
 <p class="prose">The spec has no field that says "run" or "sleep": a sandbox runs when it is called and sleeps when it is
 not. When it is made, the controller resolves it once: the installation's defaults for what it leaves out, the image to a digest, a
-pod ID. It then <a href="#placement">places</a> it and has that node make the pod. From there on its
+pod ID. It <a href="#placement">places</a> it with the same write of its status and has that node make the pod, in one
+pass. From there on its
 phase follows its idle times and its calls. The last use is kept in the leader's memory and written to the status only
 with the transition it leads to.</p>
 <figure>
