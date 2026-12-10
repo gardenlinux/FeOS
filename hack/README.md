@@ -44,7 +44,11 @@ directly from a kernel and an initramfs, without a root disk:
 The guest kernel (`hack/guest/kernel`) starts from Firecracker's minimal
 microVM config with FeOS's changes on top: virtio-mmio devices, balloon and
 vsock, IPv6 and IPv4, no modules, no RTC sync. `make guest-kernel-config`
-regenerates it. The initramfs (`hack/guest/rootfs/mk-rootfs`) holds
+regenerates it. The kernel builds no Rust, and its make gets no rustc
+(`kernel_make` in `hack/guest/kernel/config.sh`): Kconfig's probes of rustc
+come out 0, and the config does not change with the rustc on the build
+host's PATH or with `rust-toolchain.toml`. The initramfs
+(`hack/guest/rootfs/mk-rootfs`) holds
 feos-guest as `/init`, `mke2fs` for the pods' new volumes, built from
 e2fsprogs with `musl-gcc` and the kernel's headers (Debian: `musl-tools`,
 `linux-libc-dev`), and a static uutils coreutils that containers get as a

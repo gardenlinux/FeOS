@@ -267,7 +267,7 @@ apply --enable  SECURITY_LANDLOCK --enable KEYS --enable KALLSYMS
 apply --enable  KERNEL_LZ4
 
 pushd "${KERNEL_TREE}" >/dev/null
-make olddefconfig >/dev/null
+kernel_make olddefconfig >/dev/null
 popd >/dev/null
 
 cp "${KERNEL_TREE}/.config" "${CFG_DIR}/${KERNEL_CONFIG}"

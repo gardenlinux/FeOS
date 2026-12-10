@@ -39,8 +39,8 @@ fi
 cp "${CFG}" "${TREE}/.config"
 
 echo "[mk-kernel] building bzImage (linux ${KERNEL_VERSION})"
-make -C "${TREE}" olddefconfig
-make -C "${TREE}" -j"$(nproc)" bzImage
+kernel_make -C "${TREE}" olddefconfig
+kernel_make -C "${TREE}" -j"$(nproc)" bzImage
 
 cp "${TREE}/arch/x86/boot/bzImage" "${OUT_DIR}/vmlinuz"
 echo "[mk-kernel] done: ${OUT_DIR}/vmlinuz ($(du -h "${OUT_DIR}/vmlinuz" | cut -f1))"
