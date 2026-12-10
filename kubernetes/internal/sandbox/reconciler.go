@@ -113,6 +113,7 @@ type Reconciler struct {
 	events  chan event.GenericEvent
 	locks   keyed
 	pullers pullers
+	answers answers
 
 	mu       sync.Mutex
 	activity map[types.NamespacedName]*activity
@@ -560,16 +561,26 @@ func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 	if err != nil {
 		return r.waiting(ctx, s, "PullSecretUnavailable", err.Error(), resync)
 	}
-	puller, err := r.pullers.get(auth)
+	creds, err := credentialsKey(auth)
 	if err != nil {
 		return r.waiting(ctx, s, "PullSecretUnavailable", err.Error(), resync)
 	}
-	digest, err := resolveImage(ctx, puller, p.Image)
-	if err != nil {
-		if errors.Is(err, errImageRefused) {
-			return r.fail(ctx, s, "ImageRefused", err.Error())
+	q := question{credentials: creds, image: p.Image}
+	digest, answered := r.answers.get(q, time.Now())
+	if !answered {
+		puller, err := r.pullers.get(creds, auth)
+		if err != nil {
+			return r.waiting(ctx, s, "PullSecretUnavailable", err.Error(), resync)
 		}
-		return r.waiting(ctx, s, "RegistryUnavailable", err.Error(), resync)
+		asked := time.Now()
+		digest, err = resolveImage(ctx, puller, p.Image)
+		if err != nil {
+			if errors.Is(err, errImageRefused) {
+				return r.fail(ctx, s, "ImageRefused", err.Error())
+			}
+			return r.waiting(ctx, s, "RegistryUnavailable", err.Error(), resync)
+		}
+		r.answers.put(q, digest, asked, time.Now())
 	}
 	return ctrl.Result{Requeue: true}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
 		st.Resolved = p

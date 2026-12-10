@@ -52,24 +52,30 @@ const maxPullers = 256
 // those credentials got per repository. A sandbox's question to the
 // registry (ADR 0070) is then one request, the manifest's, where it was
 // three, one round trip each: the challenge, the token and the manifest.
-// The registry still answers every sandbox's question; a token whose
-// credentials it no longer takes still works until it expires, and the
-// client asks for a new one when the registry refuses the old one.
+// A token whose credentials the registry no longer takes still works
+// until it expires, and the client asks for a new one when the registry
+// refuses the old one.
 type pullers struct {
 	mu sync.Mutex
 	m  map[[sha256.Size]byte]*remote.Puller
 }
 
-func (ps *pullers) get(auth authn.Authenticator) (*remote.Puller, error) {
+// credentialsKey names credentials without keeping them: the hash of
+// what they send the registry.
+func credentialsKey(auth authn.Authenticator) ([sha256.Size]byte, error) {
 	cfg, err := auth.Authorization()
 	if err != nil {
-		return nil, err
+		return [sha256.Size]byte{}, err
 	}
 	b, err := json.Marshal(cfg)
 	if err != nil {
-		return nil, err
+		return [sha256.Size]byte{}, err
 	}
-	key := sha256.Sum256(b)
+	return sha256.Sum256(b), nil
+}
+
+// get is the registry client of the credentials auth, whose key is key.
+func (ps *pullers) get(key [sha256.Size]byte, auth authn.Authenticator) (*remote.Puller, error) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	if p, ok := ps.m[key]; ok {
@@ -84,6 +90,70 @@ func (ps *pullers) get(auth authn.Authenticator) (*remote.Puller, error) {
 	}
 	ps.m[key] = p
 	return p, nil
+}
+
+// answerTTL is how long the registry's answer to a sandbox's question
+// (ADR 0070) answers the same question again. It is the life of a Docker
+// Hub token, which a puller uses that long without the registry asking
+// whether its credentials still hold: the answers refuse a revoked
+// credential no later than the token does. A tag pushed anew is seen
+// that late too.
+const answerTTL = 5 * time.Minute
+
+// maxAnswers bounds the answers kept: past it the expired ones go, and
+// if none has expired, all.
+const maxAnswers = 4096
+
+// answers keep the registry's answers to sandboxes' questions, an
+// image's digest, for answerTTL. The question is the image as the
+// sandbox names it, tag and all, with the credentials it is pulled with:
+// other credentials, or the same image named otherwise, ask the registry
+// anew. A sandbox asks nothing when its question was answered a moment
+// ago, where asking is a round trip to the registry, 155 ms across the
+// Atlantic. A refusal or a failure is not kept, and is asked again.
+type answers struct {
+	mu sync.Mutex
+	m  map[question]answer
+}
+
+type question struct {
+	credentials [sha256.Size]byte
+	image       string
+}
+
+type answer struct {
+	digest string
+	// asked is when the registry was asked.
+	asked time.Time
+}
+
+func (a *answers) get(q question, now time.Time) (string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	v, ok := a.m[q]
+	if !ok || now.Sub(v.asked) >= answerTTL {
+		return "", false
+	}
+	return v.digest, true
+}
+
+func (a *answers) put(q question, digest string, asked, now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.m == nil {
+		a.m = map[question]answer{}
+	}
+	if len(a.m) >= maxAnswers {
+		for k, v := range a.m {
+			if now.Sub(v.asked) >= answerTTL {
+				delete(a.m, k)
+			}
+		}
+		if len(a.m) >= maxAnswers {
+			a.m = map[question]answer{}
+		}
+	}
+	a.m[q] = answer{digest: digest, asked: asked}
 }
 
 // resolveImage returns the image's reference by the digest of its

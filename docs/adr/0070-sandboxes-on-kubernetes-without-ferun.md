@@ -339,8 +339,11 @@ service mesh is ADR 0071.
   list.
 - **The registry is asked before every sandbox** whether the
   sandbox's own credentials may pull the image, baked or not, so that a
-  shared layer is no way around a registry's rules. A restore asks
-  nothing.
+  shared layer is no way around a registry's rules. Its answer stands
+  five minutes for the same image, named the same, with the same
+  credentials, as a registry's token does (Docker Hub's): a revoked
+  credential is refused no later than without it, and a tag pushed
+  anew is seen that late. A restore asks nothing.
 
 ### A pool of its own
 

@@ -5,13 +5,17 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -77,8 +81,12 @@ func (r *fakeRegistry) counts() map[string]int {
 func TestTheRegistryIsAskedOnceASandboxWithAToken(t *testing.T) {
 	reg := newRegistry(t)
 	var ps pullers
+	anonymous, err := credentialsKey(authn.Anonymous)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 3; i++ {
-		p, err := ps.get(authn.Anonymous)
+		p, err := ps.get(anonymous, authn.Anonymous)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -93,11 +101,16 @@ func TestTheRegistryIsAskedOnceASandboxWithAToken(t *testing.T) {
 	if got := reg.counts(); got["manifest"] != 3 || got["token"] != 1 || got["challenge"] != 1 {
 		t.Fatalf("three sandboxes asked %v; want the manifest three times, the challenge and the token once", got)
 	}
-	other, err := ps.get(&authn.Basic{Username: "u", Password: "p"})
+	basic := &authn.Basic{Username: "u", Password: "p"}
+	key, err := credentialsKey(basic)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if anon, _ := ps.get(authn.Anonymous); other == anon {
+	other, err := ps.get(key, basic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if anon, _ := ps.get(anonymous, authn.Anonymous); other == anon {
 		t.Fatal("other credentials share the anonymous client")
 	}
 }
@@ -129,5 +142,96 @@ func TestAResolveIsNotRepeatedOnAStaleCache(t *testing.T) {
 	}
 	if now.Status.PodID != resolved.Status.PodID {
 		t.Fatalf("the sandbox's pod became %s, was %s", now.Status.PodID, resolved.Status.PodID)
+	}
+}
+
+// A sandbox whose question the registry answered a moment ago asks
+// nothing: the same image, named the same, with the same credentials.
+// Other credentials ask anew, and so does a question the registry
+// refused.
+func TestARecentAnswerIsNotAskedAgain(t *testing.T) {
+	reg := newRegistry(t)
+	pullSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "pull"},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{"` +
+			strings.TrimPrefix(reg.URL, "http://") + `":{"username":"u","password":"p"}}}`)},
+	}
+	unresolved := func(name, image string, secrets ...string) *sandboxv1.Sandbox {
+		s := &sandboxv1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: name, UID: types.UID("uid-" + name),
+				Finalizers: []string{Finalizer}},
+			Spec: sandboxv1.SandboxSpec{Image: image},
+		}
+		for _, n := range secrets {
+			s.Spec.ImagePullSecrets = append(s.Spec.ImagePullSecrets, corev1.LocalObjectReference{Name: n})
+		}
+		return s
+	}
+	missing := strings.TrimSuffix(reg.image(), ":1") + ":2"
+	boxes := []*sandboxv1.Sandbox{
+		unresolved("box-1", reg.image()),
+		unresolved("box-2", reg.image()),
+		unresolved("box-3", reg.image(), "pull"),
+		unresolved("box-4", reg.image(), "pull"),
+		unresolved("box-5", missing),
+		unresolved("box-6", missing),
+	}
+	objs := []client.Object{pullSecret}
+	for _, s := range boxes {
+		objs = append(objs, s)
+	}
+	r := testReconciler(t, testIssuer(t))
+	r.C = testClient(t, objs...)
+	r.API = r.C
+	r.Conns = connected{}
+	for _, s := range boxes {
+		_, _ = r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(s)})
+	}
+
+	if got := reg.counts(); got["manifest"] != 2 || got["other"] != 2 {
+		t.Fatalf("six sandboxes asked %v; want the manifest twice, once per credentials, and the refused image twice", got)
+	}
+	for _, s := range boxes {
+		var now sandboxv1.Sandbox
+		if err := r.API.Get(context.Background(), client.ObjectKeyFromObject(s), &now); err != nil {
+			t.Fatal(err)
+		}
+		resolved := strings.Contains(now.Status.Image, "/team/app@sha256:")
+		if want := s.Spec.Image != missing; resolved != want {
+			t.Fatalf("%s resolved to %q, phase %s", s.Name, now.Status.Image, now.Status.Phase)
+		}
+	}
+}
+
+// An answer is kept for answerTTL, for its own question alone.
+func TestAnAnswerExpires(t *testing.T) {
+	var a answers
+	t0 := time.Now()
+	q := question{credentials: [32]byte{1}, image: "team/app:1"}
+	a.put(q, "team/app@sha256:1", t0, t0)
+	if d, ok := a.get(q, t0.Add(answerTTL-time.Second)); !ok || d != "team/app@sha256:1" {
+		t.Fatalf("a fresh answer is %q, %v", d, ok)
+	}
+	if _, ok := a.get(q, t0.Add(answerTTL)); ok {
+		t.Fatal("an answer is kept past answerTTL")
+	}
+	if _, ok := a.get(question{credentials: [32]byte{2}, image: q.image}, t0); ok {
+		t.Fatal("other credentials get the answer")
+	}
+	if _, ok := a.get(question{credentials: q.credentials, image: "team/app:2"}, t0); ok {
+		t.Fatal("another tag gets the answer")
+	}
+
+	// Past maxAnswers the expired answers go, and the fresh stay.
+	var full answers
+	for i := 0; i < maxAnswers-1; i++ {
+		full.put(question{image: fmt.Sprint(i)}, "d", t0, t0)
+	}
+	later := t0.Add(answerTTL)
+	full.put(question{image: "fresh"}, "d", later, later)
+	full.put(question{image: "fresher"}, "d", later, later)
+	if _, ok := full.get(question{image: "fresh"}, later); !ok || len(full.m) != 2 {
+		t.Fatalf("past maxAnswers %d answers are kept", len(full.m))
 	}
 }
