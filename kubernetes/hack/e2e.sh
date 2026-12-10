@@ -35,7 +35,9 @@ token=$(k -n "$ns" create token agent --audience sandbox.feos.neonephos.org --du
 tmp=$(mktemp -d)
 k -n feos-system get configmap feos-sandboxes-ca -o jsonpath='{.data.ca\.crt}' > "$tmp/ca.crt"
 port=$((20000 + RANDOM % 10000))
-k -n feos-system port-forward svc/feos-sandbox-api $port:443 >"$tmp/port-forward.log" 2>&1 &
+# kubectl itself, not the function k: $! must be the port forward, or the
+# trap kills a subshell and leaves kubectl running.
+kubectl -n feos-system port-forward svc/feos-sandbox-api $port:443 >"$tmp/port-forward.log" 2>&1 &
 pf=$!
 # On a failure the port forward's log says whether it was the cause.
 trap 'rc=$?; kill $pf 2>/dev/null; [ $rc -eq 0 ] || sed "s/^/port-forward: /" "$tmp/port-forward.log" >&2; rm -rf "$tmp"' EXIT
