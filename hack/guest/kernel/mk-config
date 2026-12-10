@@ -24,11 +24,13 @@ apply() {
 }
 
 # ── FeOS changes on top of the Firecracker guest config ─────────────────────
-# virtio: mmio (firecracker classic, pci=off) + all four devices, built-in
+# virtio: mmio (firecracker classic, pci=off) + all four devices, built-in.
+# Firecracker names the devices in ACPI (LNRO0005), which finds them, and on
+# the command line too, which DIET_MMIO leaves to ACPI
 apply --enable  VIRTIO --enable VIRTIO_MMIO --enable VIRTIO_MMIO_CMDLINE_DEVICES
 apply --enable  VIRTIO_BLK --enable VIRTIO_NET
 apply --enable  VIRTIO_BALLOON            # required: memory hand-back for snapshots
-apply --enable  BALLOON_COMPACTION
+apply --enable  BALLOON_MIGRATION         # once BALLOON_COMPACTION
 apply --enable  VSOCKETS --enable VSOCKETS_LOOPBACK --enable VIRTIO_VSOCKETS
 
 # The guest OS ships as an initramfs (an uncompressed cpio). There is no root disk; the
@@ -71,8 +73,8 @@ apply --enable  IKCONFIG --enable IKCONFIG_PROC
 
 # ── boot-time diet: drop subsystems the guest never uses ────────────────────
 # (the Firecracker CI base config carries a lot of legacy baggage)
-# Two independent groups for bisecting: DIET=0 disables both,
-# DIET_FS=0 / DIET_DEV=0 disable each half.
+# Independent groups for bisecting: DIET=0 disables every group,
+# DIET_FS=0 / DIET_DEV=0 / … each one.
 DIET="${DIET:-1}"
 DIET_FS="${DIET_FS:-${DIET}}"
 DIET_DEV="${DIET_DEV:-${DIET}}"
@@ -92,10 +94,11 @@ apply --disable XFS_FS --disable SQUASHFS --disable FUSE_FS \
 apply --disable QUOTA --disable FS_ENCRYPTION
 fi
 if [ "${DIET_DEV1}" = "1" ]; then
-# legacy bus: PnP (PCI stays ON: VIRTIO_PCI_LIB deps cascade badly and, as
-# bisected, disabling PCI breaks probing of mmio virtio devices → -EINVAL)
-apply --disable PNP --disable PNPACPI
-apply --disable SERIAL_8250_PNP --disable SERIAL_8250_PCI --disable SERIAL_8250_PCILIB
+# legacy bus (PCI stays ON: VIRTIO_PCI_LIB deps cascade badly and, as
+# bisected, disabling PCI breaks probing of mmio virtio devices → -EINVAL).
+# PnP stays too: on Firecracker's hardware-reduced ACPI, ttyS0 and the i8042
+# get their IRQs only through PNPACPI (see the end)
+apply --disable SERIAL_8250_PCI --disable SERIAL_8250_PCILIB
 # Moxa's PCIe cards, part of SERIAL_8250_PCI until Linux 7.3
 apply --disable SERIAL_8250_MOXA_PCIE
 # IPv4 push config: no DHCP/bootp/rarp autoconfig, no NetLabel
@@ -104,15 +107,164 @@ fi
 if [ "${DIET_DEV2}" = "1" ]; then
 # huge pages (containers use plain anon memory)
 apply --disable HUGETLBFS --disable HUGETLB_PAGE --disable CGROUP_HUGETLB
-# PPS, thermal governors, vmclock PTP (the host pushes the time)
-apply --disable PPS --disable PTP_1588_CLOCK_VMCLOCK --disable THERMAL
+# thermal governors, vmclock PTP (the host pushes the time); PPS stays, as
+# ptp_kvm's PTP selects it
+apply --disable PTP_1588_CLOCK_VMCLOCK --disable THERMAL
 # no consoles/GPUs/HID/USB in a microVM
 apply --disable VGA_CONSOLE --disable FB --disable DRM --disable SOUND \
       --disable USB --disable MEDIA_SUPPORT --disable WIRELESS --disable WLAN \
       --disable BT --disable INFINIBAND
 fi
-# smaller kernel image
-apply --enable  KERNEL_ZSTD
+
+# ── boot-time diet, part two: from hack/guest/profile-boot and an audit ─────
+# Each group again on its own for bisecting (DIET_BOOT=0 ...).
+DIET_BOOT="${DIET_BOOT:-${DIET}}"       # the slowest initcalls
+DIET_MMIO="${DIET_MMIO:-${DIET}}"       # virtio devices through ACPI alone
+DIET_NET="${DIET_NET:-${DIET}}"         # protocols and tunnels the guest does without
+DIET_HW="${DIET_HW:-${DIET}}"           # devices, buses, power management
+DIET_SEC="${DIET_SEC:-${DIET}}"         # SELinux, audit, the crypto API, call padding
+DIET_CORE="${DIET_CORE:-${DIET}}"       # debugging aids, hibernation, NUMA, …
+if [ "${DIET_BOOT}" = "1" ]; then
+# jitterentropy's self-test, the slowest initcall (9-17 ms): it comes with
+# the DRBG, which only FIPS needs; the kernel's RNG uses neither
+apply --disable CRYPTO_DRBG --disable CRYPTO_JITTERENTROPY
+# no hotplug helper: the kernel would fork one for each of the boot's
+# uevents, some 270, and there is no /sbin/hotplug
+apply --disable UEVENT_HELPER
+# initcalls of a millisecond or more for nothing the guest uses: BPF's
+# preload (fails), the stream parser, virtio-console (Firecracker has none),
+# loop devices ahead of need (loop-control makes them on demand), the msr
+# and cpuid devices, DAMON
+apply --disable BPF_PRELOAD --disable BPF_STREAM_PARSER --disable VIRTIO_CONSOLE
+apply --set-val BLK_DEV_LOOP_MIN_COUNT 0
+apply --disable X86_MSR --disable X86_CPUID --disable DAMON
+fi
+if [ "${DIET_MMIO}" = "1" ]; then
+# Firecracker passes each virtio device as virtio_mmio.device= as well: ACPI's
+# binds first, the command line's then fails to claim its region (-EBUSY)
+apply --disable VIRTIO_MMIO_CMDLINE_DEVICES
+fi
+if [ "${DIET_NET}" = "1" ]; then
+# the node carries the pod's traffic: no overlays, IPsec, MPTCP, multicast
+# routing, VRF, ECMP or lightweight tunnels, no traffic control, AF_XDP,
+# DCB or MPLS, no DNS resolver keys, vsock loopback or TCP MD5
+apply --disable VXLAN --disable GENEVE
+apply --disable XFRM_USER --disable XFRM_SUB_POLICY --disable XFRM_MIGRATE \
+      --disable XFRM_STATISTICS
+apply --disable MPTCP --disable IP_MROUTE
+apply --disable NET_L3_MASTER_DEV --disable LWTUNNEL --disable IP_ROUTE_MULTIPATH \
+      --disable IP_ROUTE_VERBOSE
+apply --disable NET_SCHED --disable ETHTOOL_NETLINK --disable XDP_SOCKETS \
+      --disable DNS_RESOLVER
+apply --disable NETWORK_PHY_TIMESTAMPING --disable DCB --disable MPLS --disable RFS_ACCEL
+apply --disable CGROUP_NET_PRIO --disable CGROUP_NET_CLASSID
+apply --disable VSOCKETS_LOOPBACK
+apply --disable TCP_MD5SIG --disable PACKET_DIAG --disable NETLINK_DIAG \
+      --disable INET_DIAG_DESTROY
+fi
+if [ "${DIET_HW}" = "1" ]; then
+# devices a microVM does not have: HID, NVDIMM and DAX, hardware RNGs (FeOS attaches
+# no entropy device), evdev and other input, serdev, watchdogs, the firmware
+# loader's helpers, platform drivers, staging, vhost
+apply --disable HID_SUPPORT --disable LIBNVDIMM --disable DEV_DAX --disable FS_DAX \
+      --disable DAX
+apply --disable HW_RANDOM --disable INPUT_EVDEV --disable INPUT_FF_MEMLESS \
+      --disable SERIO_SERPORT --disable INPUT_MISC
+apply --disable SERIAL_DEV_BUS --disable WATCHDOG --disable SYNC_FILE
+apply --disable FW_LOADER_USER_HELPER --disable FW_CACHE --disable DMIID
+apply --disable X86_PLATFORM_DEVICES --disable SURFACE_PLATFORMS --disable STAGING \
+      --disable AUXDISPLAY --disable VHOST_MENU
+apply --disable RAS --disable POWER_RESET --disable PNP_DEBUG_MESSAGES --disable DEVPORT
+# with pci=off: PCIe ports and hotplug, MMCONFIG, virtio-pci, PCI UARTs, DMA
+# engines, USB, IOMMUs, clocks; the host's PMUs, which KVM does not pass
+apply --disable PCIEPORTBUS --disable HOTPLUG_PCI --disable PCI_MMCONFIG \
+      --disable X86_REROUTE_FOR_BROKEN_BOOT_IRQS --disable VIRTIO_PCI
+apply --disable SERIAL_8250_EXAR --disable SERIAL_8250_LPSS --disable SERIAL_8250_MID \
+      --disable SERIAL_8250_PERICOM
+apply --disable DMADEVICES --disable USB_SUPPORT --disable IOMMU_SUPPORT \
+      --disable COMMON_CLK
+apply --disable PERF_EVENTS_INTEL_UNCORE --disable PERF_EVENTS_INTEL_RAPL \
+      --disable PERF_EVENTS_INTEL_CSTATE --disable PERF_EVENTS_AMD_UNCORE
+# CPU frequency, idle states and thermal are the host's (SCHED_MC_PRIO
+# selects the pstate drivers, which select the rest)
+apply --disable SCHED_MC_PRIO --disable CPU_FREQ --disable X86_INTEL_PSTATE \
+      --disable X86_AMD_PSTATE
+apply --disable POWER_SUPPLY --disable MAILBOX --disable PCC
+apply --disable ACPI_PROCESSOR --disable CPU_IDLE --disable ACPI_EC
+apply --disable X86_PKG_TEMP_THERMAL --disable THERMAL_NETLINK
+fi
+if [ "${DIET_SEC}" = "1" ]; then
+# no SELinux policy and no audit daemon in a pod; Landlock stays. Without
+# SELinux, mmap_min_addr keeps the 64 KiB SELinux enforced
+apply --disable SECURITY_SELINUX --disable NETWORK_SECMARK \
+      --disable SECURITY_NETWORK_XFRM --disable AUDIT
+apply --set-val DEFAULT_MMAP_MIN_ADDR 65536
+# the crypto API: with the groups above nothing built in uses it (ext4's
+# checksums and the RNG use the library); the key types that would go too
+apply --disable ENCRYPTED_KEYS --disable ASYMMETRIC_KEY_TYPE \
+      --disable SYSTEM_BLACKLIST_KEYRING
+apply --disable CRYPTO
+# call depth tracking, only for retbleed=stuff and
+# indirect_target_selection=stuff, neither the default: 16 bytes of padding
+# before each of 44,000 functions, 1.3 MB of image
+apply --disable MITIGATION_CALL_DEPTH_TRACKING
+fi
+if [ "${DIET_CORE}" = "1" ]; then
+# debugging aids nobody reads in a pod: debugfs, pstore, /proc/kcore, ext4's
+# and jbd2's debugging, the lockup detector (no NMI watchdog in a VM), scans
+# for BIOS corruption
+apply --disable DEBUG_FS --disable PERCPU_STATS --disable EXT4_DEBUG \
+      --disable JBD2_DEBUG --disable VALIDATE_FS_PARSER
+apply --disable PSTORE --disable PROC_KCORE --disable HARDLOCKUP_DETECTOR \
+      --disable X86_CHECK_BIOS_CORRUPTION
+# Firecracker snapshots the VM: no hibernation; no zswap without a swap
+# device; no KSM
+apply --disable HIBERNATION --disable ZSWAP --disable KSM
+# one NUMA node, no RT group scheduling, BSD accounting, profiling or
+# kexec_file, no autofs or dnotify
+apply --disable NUMA --disable RT_GROUP_SCHED --disable BSD_PROCESS_ACCT \
+      --disable PROFILING --disable KEXEC_FILE --disable AUTOFS_FS --disable DNOTIFY
+# an initramfs is plain or zstd
+apply --disable RD_GZIP --disable RD_BZIP2 --disable RD_LZMA --disable RD_XZ \
+      --disable RD_LZO --disable RD_LZ4
+fi
+
+# ── what the guest relies on, whatever a diet above takes ───────────────────
+# Some of it only EXPERT could turn off; EXPERT stays off. What it alone
+# would drop (the VGA console, DMI, PCI quirks) saves no measurable time,
+# and it turns hidden defaults into switches, the console's
+# SERIAL_8250_PNP among them.
+# the console and Ctrl-Alt-Del: ttyS0 and the i8042 get their IRQs through
+# ACPI's PnP only; the VT's keyboard turns Ctrl-Alt-Del into SIGINT for PID 1
+apply --enable  ACPI --enable PNP --enable PNPACPI
+apply --enable  TTY --enable SERIAL_8250 --enable SERIAL_8250_CONSOLE \
+      --enable  SERIAL_8250_PNP --enable VT
+# the VM: kvm-clock, VMGenID (reseeds the RNG after a restore), the
+# balloon's free page reporting and the compaction before a snapshot,
+# ptp_kvm (ADR 0027)
+apply --enable  KVM_GUEST --enable VMGENID --enable PAGE_REPORTING \
+      --enable  COMPACTION --enable PTP_1588_CLOCK_KVM
+apply --set-val NR_CPUS 64                # pods have up to 32 vCPUs
+# PID 1 and the containers: /proc, sysctls, tmpfs with xattrs, ptys, layers'
+# capabilities and ACLs, the device filter of runc in FeCode's build jobs,
+# IPC for Postgres, loop devices on demand, tun and veth for workloads' own
+# networks
+apply --enable  PROC_FS --enable SYSCTL --enable SYSFS --enable TMPFS \
+      --enable  TMPFS_XATTR --enable UNIX98_PTYS
+apply --enable  EXT4_FS_SECURITY --enable EXT4_FS_POSIX_ACL
+apply --enable  BPF_SYSCALL --enable CGROUP_BPF --enable SYSVIPC --enable POSIX_MQUEUE
+apply --enable  BLK_DEV_LOOP --enable BLOCK_LEGACY_AUTOLOAD --enable TUN --enable VETH
+# what images expect of a Linux: #! scripts, 32-bit binaries, the event and
+# timer fds, io_uring, Landlock, keyrings; initcall names for profile-boot
+apply --enable  BINFMT_SCRIPT --enable IA32_EMULATION --enable EPOLL \
+      --enable  EVENTFD --enable SIGNALFD --enable TIMERFD --enable IO_URING
+apply --enable  SECURITY_LANDLOCK --enable KEYS --enable KALLSYMS
+
+# The bzImage unpacks itself with LZ4: 18 ms sooner than with zstd, for
+# 1.8 MB more. The ELF vmlinux, which Firecracker boots too, would be 12 ms
+# sooner still, but only the bzImage's decompressor places the kernel at a
+# random address (KASLR).
+apply --enable  KERNEL_LZ4
 
 pushd "${KERNEL_TREE}" >/dev/null
 make olddefconfig >/dev/null

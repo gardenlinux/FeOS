@@ -50,7 +50,7 @@ jobs:
       # kernel builds natively.
       run: |
         sudo apt-get update
-        sudo apt-get install -y protobuf-compiler musl-tools cpio zstd file \
+        sudo apt-get install -y protobuf-compiler musl-tools cpio zstd lz4 file \
           flex bison bc libelf-dev libssl-dev
 
     - name: Setup ORAS

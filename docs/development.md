@@ -186,7 +186,8 @@ useful for development.
 You need the toolchain from `rust-toolchain.toml` (rustup installs it on first
 use) and `protoc` with its well-known types (Debian: `protobuf-compiler`,
 `libprotobuf-dev`); for the guest also `musl-gcc` and the kernel's headers
-(Debian: `musl-tools`, `linux-libc-dev`), which build its `mke2fs`.
+(Debian: `musl-tools`, `linux-libc-dev`), which build its `mke2fs`, and
+`lz4`, which packs its kernel.
 
     make clippy          # lint feosd's and feos-guest's features, -D warnings
     make fmt-check
