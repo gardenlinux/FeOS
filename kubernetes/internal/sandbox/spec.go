@@ -28,28 +28,6 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
 
-// overIdle is the idle times own states over base's: each one own
-// states wins.
-func overIdle(own, base *sandboxv1.Idle) *sandboxv1.Idle {
-	if own == nil {
-		return base
-	}
-	i := &sandboxv1.Idle{}
-	if base != nil {
-		*i = *base
-	}
-	if own.PauseAfter != nil {
-		i.PauseAfter = own.PauseAfter
-	}
-	if own.HibernateAfter != nil {
-		i.HibernateAfter = own.HibernateAfter
-	}
-	if own.ExpireAfter != nil {
-		i.ExpireAfter = own.ExpireAfter
-	}
-	return i
-}
-
 // defaults: 2 vCPUs, 2 GiB, the guest's own disk size.
 func defaults(p *sandboxv1.SandboxSpec) {
 	if p.Resources == nil {

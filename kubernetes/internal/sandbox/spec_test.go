@@ -7,26 +7,9 @@ import (
 	"slices"
 	"testing"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	fleetv1 "github.com/gardenlinux/feos/go/gen/feos/fleet/v1"
 	sandboxv1 "github.com/gardenlinux/feos/kubernetes/api/v1alpha1"
 )
-
-func TestOverIdle(t *testing.T) {
-	five, hour := &metav1.Duration{Duration: 5e9}, &metav1.Duration{Duration: 36e11}
-	base := &sandboxv1.Idle{PauseAfter: five, ExpireAfter: hour}
-	got := overIdle(&sandboxv1.Idle{PauseAfter: hour}, base)
-	if got.PauseAfter != hour || got.ExpireAfter != hour || got.HibernateAfter != nil {
-		t.Fatalf("%+v", got)
-	}
-	if base.PauseAfter != five {
-		t.Fatal("overIdle changed the idle times it went over")
-	}
-	if got := overIdle(nil, base); got != base {
-		t.Fatalf("none stated: %+v", got)
-	}
-}
 
 func TestDefaults(t *testing.T) {
 	p := &sandboxv1.SandboxSpec{}

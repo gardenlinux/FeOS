@@ -348,25 +348,20 @@ func (r *Reconciler) idleDefaults(p *sandboxv1.SandboxSpec) {
 }
 
 // changeInPlace takes what may change of a made sandbox from its spec
-// (ADR 0070): its HTTP credentials, idle times, ports and exposeByCall
-// (ADR 0070), over what it was resolved to. Its image, resources, workdir,
+// (ADR 0070): its HTTP credentials, idle times, ports and exposeByCall,
+// each as the spec states it now, the idle times with the installation's
+// defaults for those it leaves out. What the spec leaves out is gone: a
+// credential or port removed from the spec is no longer the sandbox's. Its
+// image, resources, workdir,
 // environment, command and identity stay as made. A running sandbox's pod
 // gets its credentials with the next pass. Egress stays as made: FeOS takes
 // a pod's names at its making.
 func (r *Reconciler) changeInPlace(ctx context.Context, s *sandboxv1.Sandbox) error {
 	res := s.Status.Resolved.DeepCopy()
-	if s.Spec.Credentials != nil {
-		res.Credentials = s.Spec.Credentials
-	}
-	if s.Spec.Idle != nil {
-		res.Idle = overIdle(s.Spec.Idle, res.Idle)
-	}
-	if s.Spec.Ports != nil {
-		res.Ports = s.Spec.Ports
-	}
-	if s.Spec.ExposeByCall != "" {
-		res.ExposeByCall = s.Spec.ExposeByCall
-	}
+	res.Credentials = s.Spec.Credentials
+	res.Ports = s.Spec.Ports
+	res.ExposeByCall = s.Spec.ExposeByCall
+	res.Idle = s.Spec.Idle.DeepCopy()
 	r.idleDefaults(res)
 	probe := s.Status.DeepCopy()
 	r.setEndpoints(s, probe, res)

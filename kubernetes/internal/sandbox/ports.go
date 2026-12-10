@@ -149,14 +149,9 @@ var ErrPort = errors.New("port")
 var ErrExposeDenied = errors.New("the sandbox's spec denies exposing ports by call (exposeByCall: Denied); it serves the ports its spec names")
 
 // callsMayExpose reports whether calls may expose the sandbox's ports
-// (ADR 0070): its own exposeByCall, which changes in place, else what it
-// was resolved to.
+// (ADR 0070): its spec's exposeByCall, which changes in place.
 func callsMayExpose(s *sandboxv1.Sandbox) bool {
-	v := s.Spec.ExposeByCall
-	if v == "" && s.Status.Resolved != nil {
-		v = s.Status.Resolved.ExposeByCall
-	}
-	return v != sandboxv1.ExposeByCallDenied
+	return s.Spec.ExposeByCall != sandboxv1.ExposeByCallDenied
 }
 
 // ExposeByCall returns ErrExposeDenied if the sandbox's spec keeps calls

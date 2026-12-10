@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -35,7 +36,7 @@ func TestCallsMayExpose(t *testing.T) {
 		want bool
 	}{
 		{"nothing stated", sbx("", &empty), true},
-		{"denied when made", sbx("", &denied), false},
+		{"denied when made, left out since: the spec is the whole truth", sbx("", &denied), true},
 		{"the sandbox's own, changed in place", sbx(denied, &allowed), false},
 		{"the sandbox's own Allowed over the resolved", sbx(allowed, &denied), true},
 		{"not made yet, its own", sbx(denied, nil), false},
@@ -142,5 +143,41 @@ func TestExposeRefusedWhenDenied(t *testing.T) {
 	}
 	if err := r.ExposeByCall(ctx, key); err != nil {
 		t.Fatalf("ExposeByCall: %v", err)
+	}
+}
+
+// What the spec no longer states is gone: the last credential and the last
+// port removed, idle times left out (the installation's defaults then),
+// exposeByCall left out (calls may expose again).
+func TestChangeInPlaceTakesTheSpecWhole(t *testing.T) {
+	ctx := context.Background()
+	hour := &metav1.Duration{Duration: time.Hour}
+	s := madeSandbox("")
+	s.Spec.Ports = nil
+	s.Status.ExposedPorts = nil
+	s.Status.Resolved.Credentials = []string{"github"}
+	s.Status.Resolved.ExposeByCall = sandboxv1.ExposeByCallDenied
+	s.Status.Resolved.Idle = &sandboxv1.Idle{PauseAfter: hour, ExpireAfter: hour}
+	r := newExposeReconciler(t, s)
+	r.DefaultIdle = sandboxv1.Idle{HibernateAfter: hour}
+	if err := r.changeInPlace(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	var got sandboxv1.Sandbox
+	if err := r.C.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "a"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	res := got.Status.Resolved
+	if len(res.Credentials) != 0 {
+		t.Errorf("a credential removed from the spec stays: %v", res.Credentials)
+	}
+	if len(res.Ports) != 0 || len(got.Status.Endpoints.Ports) != 0 {
+		t.Errorf("a port removed from the spec stays: %+v, served %+v", res.Ports, got.Status.Endpoints.Ports)
+	}
+	if res.ExposeByCall != "" || !callsMayExpose(&got) {
+		t.Errorf("exposeByCall left out still denies: %q", res.ExposeByCall)
+	}
+	if i := res.Idle; i == nil || i.PauseAfter != nil || i.ExpireAfter != nil || i.HibernateAfter == nil || i.HibernateAfter.Duration != time.Hour {
+		t.Errorf("idle times left out are not the installation's: %+v", i)
 	}
 }
