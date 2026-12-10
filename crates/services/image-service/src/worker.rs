@@ -68,12 +68,15 @@ impl Orchestrator {
                 pull_token,
                 responder,
             } => {
-                let image_ref = match normalize_ref(&image_ref) {
-                    Ok(image_ref) => image_ref,
-                    Err(e) => {
-                        let _ = responder.send(Err(e));
-                        return;
-                    }
+                let image_ref = match stored_ref(&self.store, &image_ref) {
+                    Some(image_ref) => image_ref,
+                    None => match normalize_ref(&image_ref) {
+                        Ok(image_ref) => image_ref,
+                        Err(e) => {
+                            let _ = responder.send(Err(e));
+                            return;
+                        }
+                    },
                 };
                 // Images are immutable: a pull of a reference that is there
                 // or on its way joins it, unless either pull is exclusive.
@@ -273,6 +276,19 @@ impl Orchestrator {
     }
 }
 
+/// `image_ref` as the store holds it, if it does as it is: without a
+/// parse, whose regex takes a fresh guest a hundred milliseconds and more
+/// to compile, before its first container. The store holds normalized
+/// references only, which a normalization gives back as they are, and the
+/// control planes pin references in that form.
+fn stored_ref(store: &HashMap<String, ImageInfo>, image_ref: &str) -> Option<String> {
+    let image_ref = image_ref.trim();
+    store
+        .values()
+        .any(|info| info.image_ref == image_ref)
+        .then(|| image_ref.to_string())
+}
+
 /// Pulls an image into its pull directory and hands the result back to the
 /// orchestrator.
 pub async fn pull_oci_image(
@@ -378,5 +394,44 @@ pub async fn watch_image_status_stream(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_reference_is_taken_as_it_is() {
+        let pinned = "docker.io/library/busybox@sha256:\
+                      0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let tagged = "ghcr.io/gardenlinux/feos/test/busybox:1.36";
+        let store: HashMap<String, ImageInfo> = [pinned, tagged]
+            .into_iter()
+            .enumerate()
+            .map(|(i, image_ref)| {
+                let info = ImageInfo {
+                    image_uuid: i.to_string(),
+                    image_ref: image_ref.to_string(),
+                    ..Default::default()
+                };
+                (info.image_uuid.clone(), info)
+            })
+            .collect();
+        for image_ref in [pinned, tagged] {
+            // What a normalization gives back.
+            assert_eq!(normalize_ref(image_ref).unwrap(), image_ref);
+            assert_eq!(stored_ref(&store, image_ref).as_deref(), Some(image_ref));
+            assert_eq!(
+                stored_ref(&store, &format!(" {image_ref} ")).as_deref(),
+                Some(image_ref)
+            );
+        }
+        // Not normalized: parsed.
+        assert_eq!(stored_ref(&store, "busybox:1.36"), None);
+        assert_eq!(
+            stored_ref(&store, "ghcr.io/gardenlinux/feos/test/busybox"),
+            None
+        );
     }
 }
