@@ -3107,9 +3107,7 @@ impl Pods {
                     self.delete_vm(pod_id).await?;
                 }
                 Some(VmState::Created | VmState::Stopped) => {
-                    self.rules_written(pod_id).await;
-                    let request = Request::new(StartVmRequest { vm_id });
-                    self.inner.vms.start_vm(request).await?;
+                    self.start_vm(pod_id).await?;
                     return Ok(true);
                 }
                 Some(VmState::Running) => return Ok(false),
@@ -3183,6 +3181,17 @@ impl Pods {
             // Its sender goes when the writing ended: never a value.
             let _ = rules.changed().await;
         }
+    }
+
+    /// Starts the pod's created or stopped microVM, which opens its TAP
+    /// device, once its rules are written (`rules_written`).
+    async fn start_vm(&self, pod_id: &str) -> Result<(), Status> {
+        self.rules_written(pod_id).await;
+        let request = Request::new(StartVmRequest {
+            vm_id: pod_id.to_string(),
+        });
+        self.inner.vms.start_vm(request).await?;
+        Ok(())
     }
 
     /// Puts the pod on the network, if it has one: its TAP device, its
@@ -4748,6 +4757,66 @@ mod tests {
             "the pod is {:?} and has no bring-up",
             pods.info(POD).map(|info| info.state())
         );
+    }
+
+    /// A new pod's bring-up opens its disk while its create writes the
+    /// pods' rules, and starts its microVM, which opens its TAP device,
+    /// only once that writing ended: no StartVm before. A pod whose rules
+    /// had it before its bring-up began waits for nothing.
+    #[tokio::test]
+    async fn a_new_pods_microvm_starts_once_its_rules_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pods = bare_pods(dir.path());
+        let (vms, mut asked) = tokio::sync::mpsc::channel(1);
+        Arc::get_mut(&mut pods.inner).unwrap().vms = VmApiHandler::new(vms);
+        let pending = |pod_id: &str| {
+            Pod::new(PodInfo {
+                pod_id: pod_id.to_string(),
+                state: PodState::Pending as i32,
+                spec: Some(PodSpec::default()),
+                ..Default::default()
+            })
+        };
+        // As the create has it while it writes the rules.
+        let (written, rules) = watch::channel(());
+        let mut pod = pending(POD);
+        pod.rules = Some(rules);
+        pods.pods().insert(POD.to_string(), pod);
+        pods.pods().insert("other".to_string(), pending("other"));
+
+        let short = Duration::from_millis(200);
+        assert!(
+            timeout(short, pods.rules_written(POD)).await.is_err(),
+            "the rules are still being written"
+        );
+        let start = tokio::spawn({
+            let pods = pods.clone();
+            async move { pods.start_vm(POD).await }
+        });
+        assert!(
+            timeout(short, asked.recv()).await.is_err(),
+            "StartVm before the pod's rules were written"
+        );
+        assert!(!start.is_finished());
+
+        drop(written);
+        timeout(short, pods.rules_written(POD))
+            .await
+            .expect("the rules were written");
+        let asked = timeout(Duration::from_secs(5), asked.recv()).await.unwrap();
+        let Some(microvm_service::Command::StartVm(request, reply)) = asked else {
+            panic!("asked {asked:?} instead of StartVm");
+        };
+        assert_eq!(request.vm_id, POD);
+        reply.send(Ok(Default::default())).unwrap();
+        timeout(Duration::from_secs(5), start)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        timeout(short, pods.rules_written("other"))
+            .await
+            .expect("a pod without rules to wait for waited");
     }
 
     /// A create's log labels are kept in the pod's record, across a
