@@ -47,7 +47,7 @@ jobs:
             ~/.cargo/git/db/
             target/*
             !target/guest
-          key: ${{ runner.os }}-guest-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-guest-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: ${{ runner.os }}-guest-cargo-
 
       - name: Set up guest kernel cache
