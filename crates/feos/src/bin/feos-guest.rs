@@ -105,10 +105,9 @@ async fn run() -> Result<()> {
             let argv: Vec<CString> = env::args()
                 .map(|arg| CString::new(arg).unwrap_or_default())
                 .collect();
-            let _ = execv(&argv[0], &argv)
-                .map_err(|e| anyhow::anyhow!("[feos-guest] execv failed: {e}"))?;
-
-            return Err(anyhow::anyhow!("execv failed to replace process"));
+            // execv returns only with an error: its Ok is Infallible.
+            let Err(e) = execv(&argv[0], &argv);
+            return Err(anyhow::anyhow!("[feos-guest] execv failed: {e}"));
         }
     } else {
         prctl::set_child_subreaper(true).map_err(|e| {
