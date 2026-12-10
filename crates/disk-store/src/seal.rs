@@ -533,10 +533,17 @@ fn seal_top_inner(
 /// of ADR 0011. Domain is the whole file; every non-zero chunk a data
 /// entry, every zero chunk an explicit `zero` entry. Idempotent like
 /// `seal_top` (same content → same layer id).
-#[instrument(skip(path, cache, hook), fields(chunk_size))]
+///
+/// Every chunk the layer has, new or in the cache already, is held from
+/// its admission on, as [`seal_top_held`] holds them: a memory layer is
+/// in no device's chain, so nothing else keeps its chunks until its
+/// manifest is committed, nor until it is pushed. The caller keeps `hold`
+/// until it has pushed the layer, or until its call ends.
+#[instrument(skip(path, cache, hold, hook), fields(chunk_size))]
 pub fn seal_file(
     path: &Path,
     cache: &Cache,
+    hold: &Hold,
     state_dir: &Path,
     chunk_size: u32,
     mut hook: Option<&mut SealHook<'_>>,
@@ -556,7 +563,7 @@ pub fn seal_file(
         ..Default::default()
     };
     let mut manifest = Manifest::new(chunk_size, logical_size, None);
-    let mut pending = Pending::new(None, None);
+    let mut pending = Pending::new(Some(hold), None);
 
     for ci in 0..n_chunks {
         let off = ci * cs;
@@ -575,8 +582,11 @@ pub fn seal_file(
                 stats.bytes_dedup_pool += blen as u64;
             } else {
                 stats.bytes_new += blen as u64;
-                pending.push(cache, h, std::mem::take(&mut buf))?;
             }
+            // A chunk in the cache already is held as a new one is, and
+            // written again if it was evicted meanwhile: the push needs it
+            // as much, and the object store may lack it.
+            pending.push(cache, h, std::mem::take(&mut buf))?;
             manifest
                 .entries
                 .push(Entry::data(off, *h.as_bytes(), blen, comp_len));
@@ -753,6 +763,40 @@ mod tests {
         assert!(matches!(cancelled, Err(Error::SealCancelled)));
         assert_eq!(d.cache.stats().unwrap().entries, before.entries);
         assert_eq!(files(&d.state, "layers").len(), 1, "L0's alone");
+    }
+
+    /// A memory layer is in no device's chain: its seal's hold is all that
+    /// keeps its chunks, the ones it found in the cache too, until it is
+    /// pushed. The budget here is a chunk, and the seal admits in waves of
+    /// four: unheld, each wave evicted the ones before.
+    #[test]
+    fn a_file_seal_holds_every_chunk_of_its_layer() {
+        use crate::cache::EvictTarget;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let cache = Cache::open(&state, CHUNK as u64).unwrap();
+        let mem = |i: u8| vec![i + 1; CHUNK as usize];
+        let path = dir.path().join("memory");
+        fs::write(&path, (0..10).flat_map(mem).collect::<Vec<u8>>()).unwrap();
+        cache.admit(&chunk::hash(&mem(0)), &mem(0)).unwrap();
+
+        let hold = cache.hold();
+        // Evict, at every step there is between the admissions and the
+        // commit.
+        let mut evict = |_: SealStep| cache.evict(EvictTarget::All).map(|_| ());
+        let sealed = seal_file(&path, &cache, &hold, &state, CHUNK, Some(&mut evict)).unwrap();
+        assert_eq!(sealed.stats.chunks_pool_hit, 1);
+        assert_eq!(sealed.manifest.entries.len(), 10);
+        let held = cache.stats().unwrap();
+        assert_eq!((held.entries, held.pinned_entries), (10, 10));
+        for e in &sealed.manifest.entries {
+            assert!(cache.contains(&Hash::from_bytes(e.hash)));
+        }
+
+        // Pushed, the caller drops the hold: the budget's again.
+        drop(hold);
+        let released = cache.stats().unwrap();
+        assert_eq!((released.entries, released.pinned_entries), (1, 0));
     }
 
     #[test]

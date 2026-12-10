@@ -73,12 +73,12 @@ pub struct DiskSvc {
     /// The journals of unheaded disks and memory layers: an append and
     /// its markers, or an expiry, at a time.
     journal_mu: Arc<tokio::sync::Mutex<()>>,
-    /// Runs in Seal's closure, under the disk's lock, at each `SealPoint`.
+    /// Runs in the closures of Seal and SealFile at each `SealPoint`.
     #[cfg(test)]
     seal_hook: Option<Arc<dyn Fn(SealPoint) + Send + Sync>>,
 }
 
-/// Where Seal's closure runs a test's hook.
+/// Where the closures of Seal and SealFile run a test's hook.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SealPoint {
@@ -86,6 +86,11 @@ enum SealPoint {
     Locked,
     /// The new layer's manifest is committed; the row does not name it yet.
     Committed,
+    /// SealFile: the layer's chunks are admitted, its manifest is not
+    /// committed yet.
+    FileAdmitted,
+    /// SealFile: the layer is committed, its push has not begun.
+    FileSealed,
 }
 
 /// How long a call waits for the lock of its disk: a local seal of a
@@ -985,7 +990,9 @@ impl DiskSvc {
 
     /// The chunks to pin: those of every device row's layers that are not
     /// uploaded, and of an unheaded disk's own layer. Rows only: a memory
-    /// or baked layer is in no row, and stays evictable.
+    /// or baked layer is in no row, and is evictable once the call that
+    /// sealed it, and pushed it if it did, has ended; until then it holds
+    /// the layer's chunks.
     fn pinned_row_chunks(&self) -> Result<HashSet<Hash>, String> {
         let st = State::load(&self.state_dir).map_err(|e| e.to_string())?;
         let mut layers: BTreeSet<&str> = BTreeSet::new();
@@ -1072,15 +1079,20 @@ impl DiskService for DiskSvc {
                 } else {
                     req.chunk_size
                 };
-                disk_store::seal::seal_top(
+                // The layer's chunks, new or in the cache already, until
+                // its manifest names it, which Evict keeps as a layer not
+                // pushed.
+                let hold = this.cache.hold();
+                disk_store::seal::seal_top_held(
                     &image,
                     &[],
                     None,
                     &this.cache,
+                    &hold,
                     &this.state_dir,
                     logical,
                     chunk_size,
-                    None,
+                    &|| false,
                 )
                 .map_err(|e| e.to_string())
             })();
@@ -1571,6 +1583,11 @@ impl DiskService for DiskSvc {
         let this = self.clone();
         let pod = req.pod_id.clone();
         let pod_log = pod.clone();
+        // The layer's chunks, new or in the cache already, from their
+        // admission until the call ends: until its upload, or until its
+        // manifest names it, which Evict keeps as a layer not pushed.
+        let hold = Arc::new(self.cache.hold());
+        let held = hold.clone();
         let res = tokio::task::spawn_blocking(
             move || -> Result<disk_store::seal::SealOutcome, String> {
                 let st = State::load(&this.state_dir).map_err(|e| e.to_string())?;
@@ -1585,15 +1602,16 @@ impl DiskService for DiskSvc {
                 if !top.is_file() {
                     return Err("no mutable top; nothing to bake".into());
                 }
-                disk_store::seal::seal_top(
+                disk_store::seal::seal_top_held(
                     &top,
                     &parents,
                     None, // never merge: the row chain is not mutated
                     &this.cache,
+                    &held,
                     &this.state_dir,
                     row.logical_size,
                     row.chunk_size,
-                    None,
+                    &|| false,
                 )
                 .map_err(|e| e.to_string())
             },
@@ -1617,6 +1635,7 @@ impl DiskService for DiskSvc {
                 .map_err(|e| Status::internal(format!("bake sealed but push failed: {e}")))?;
             self.refresh_pins_now().await;
         }
+        drop(hold);
         info!(pod = %pod_log, layer = %res.layer_id, upload = req.upload, "bake");
         Ok(Response::new(pb::Layer {
             layer_id: res.layer_id.hex(),
@@ -1649,15 +1668,41 @@ impl DiskService for DiskSvc {
         };
         let this = self.clone();
         let path = req.path.clone();
+        // The layer's chunks, new or in the cache already, from their
+        // admission until the call ends: the push needs every one, and a
+        // memory layer is in no row, so nothing else keeps them.
+        let hold = Arc::new(self.cache.hold());
+        let held = hold.clone();
         let res = tokio::task::spawn_blocking(move || {
-            disk_store::seal::seal_file(
+            #[cfg(test)]
+            let mut admitted = |step| {
+                if step == disk_store::seal::SealStep::ChunksCommitted
+                    && let Some(hook) = &this.seal_hook
+                {
+                    hook(SealPoint::FileAdmitted);
+                }
+                Ok(())
+            };
+            #[cfg(test)]
+            let hook: Option<&mut disk_store::seal::SealHook<'_>> = Some(&mut admitted);
+            #[cfg(not(test))]
+            let hook = None;
+            let sealed = disk_store::seal::seal_file(
                 std::path::Path::new(&path),
                 &this.cache,
+                &held,
                 &this.state_dir,
                 chunk_size,
-                None,
+                hook,
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+            #[cfg(test)]
+            if sealed.is_ok()
+                && let Some(hook) = &this.seal_hook
+            {
+                hook(SealPoint::FileSealed);
+            }
+            sealed
         })
         .await
         .map_err(internal)?
@@ -1683,6 +1728,9 @@ impl DiskService for DiskSvc {
                 })?;
             unuploaded.armed = false;
         }
+        // Uploaded, the chunks are the budget's again; not uploaded, Evict
+        // keeps them as a layer not pushed (tenure_protected).
+        drop(hold);
         info!(path = %req.path, layer = %res.layer_id, upload = req.upload, "seal_file");
         Ok(Response::new(pb::Layer {
             layer_id: res.layer_id.hex(),
@@ -1807,12 +1855,15 @@ impl DiskService for DiskSvc {
             Ok(pb::evict_request::Target::All) => disk_store::cache::EvictTarget::All,
             _ => disk_store::cache::EvictTarget::Budget,
         };
-        let keep = if req.force {
-            std::collections::HashSet::new()
+        let st = if req.force {
+            self.cache
+                .evict_skip(target, &std::collections::HashSet::new())
         } else {
-            self.tenure_protected()
-        };
-        let st = self.cache.evict_skip(target, &keep).map_err(internal)?;
+            // A seal that commits its manifest and ends its hold while
+            // tenure is read ends it after the eviction.
+            self.cache.evict_keeping(target, || self.tenure_protected())
+        }
+        .map_err(internal)?;
         Ok(Response::new(pb::EvictStats {
             removed_entries: st.removed_entries,
             freed_bytes: st.freed_bytes,
@@ -2737,6 +2788,24 @@ mod tests {
         tokio::task::JoinHandle<Result<pb::Layer, Status>>,
         std::sync::mpsc::Sender<()>,
     ) {
+        held_at(svc, point, |svc| async move { seal(&svc).await }).await
+    }
+
+    /// Starts `call` of `svc`, whose closure stops at `point` until the
+    /// test sends on the returned channel; returns once it is there.
+    async fn held_at<C, F>(
+        svc: &mut DiskSvc,
+        point: SealPoint,
+        call: C,
+    ) -> (
+        tokio::task::JoinHandle<F::Output>,
+        std::sync::mpsc::Sender<()>,
+    )
+    where
+        C: FnOnce(DiskSvc) -> F,
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = Mutex::new(release_rx);
@@ -2746,10 +2815,7 @@ mod tests {
                 let _ = release_rx.lock().unwrap().recv();
             }
         }));
-        let sealing = tokio::spawn({
-            let svc = svc.clone();
-            async move { seal(&svc).await }
-        });
+        let sealing = tokio::spawn(call(svc.clone()));
         tokio::task::spawn_blocking(move || {
             entered_rx
                 .recv_timeout(Duration::from_secs(10))
@@ -3230,5 +3296,205 @@ mod tests {
         remove().await.unwrap();
         assert!(State::load(&svc.state_dir).unwrap().devices.is_empty());
         assert!(!journal.exists());
+    }
+
+    /// The objects of an `object_store`, by their path.
+    type Objects = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+    /// An object store in the test: PUT keeps an object, HEAD and GET
+    /// answer with what was put, or 404.
+    async fn object_store() -> (Arc<disk_store::s3::S3>, Objects) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let objects = Objects::default();
+        let kept = objects.clone();
+        tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                let objects = kept.clone();
+                tokio::spawn(async move {
+                    let mut conn = tokio::io::BufReader::new(conn);
+                    loop {
+                        let mut line = String::new();
+                        if conn.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut words = line.split_whitespace();
+                        let method = words.next().unwrap_or_default().to_string();
+                        let path = words.next().unwrap_or_default();
+                        let key = path.split('?').next().unwrap_or_default().to_string();
+                        let mut len = 0;
+                        loop {
+                            let mut header = String::new();
+                            conn.read_line(&mut header).await.unwrap();
+                            let Some((name, value)) = header.trim_end().split_once(':') else {
+                                break;
+                            };
+                            if name.eq_ignore_ascii_case("content-length") {
+                                len = value.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; len];
+                        conn.read_exact(&mut body).await.unwrap();
+                        let found = objects.lock().unwrap().get(&key).cloned();
+                        let (status, object) = match (method.as_str(), found) {
+                            ("PUT", _) => {
+                                objects.lock().unwrap().insert(key, body);
+                                ("200 OK", Vec::new())
+                            }
+                            (_, Some(object)) => ("200 OK", object),
+                            (_, None) => ("404 Not Found", Vec::new()),
+                        };
+                        let mut answer = format!(
+                            "HTTP/1.1 {status}\r\nETag: \"e\"\r\n\
+                             Last-Modified: Thu, 10 Dec 2026 21:00:00 GMT\r\n\
+                             Content-Length: {}\r\n\r\n",
+                            object.len()
+                        )
+                        .into_bytes();
+                        if method == "GET" {
+                            answer.extend_from_slice(&object);
+                        }
+                        conn.get_mut().write_all(&answer).await.unwrap();
+                    }
+                });
+            }
+        });
+        let store = object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name("lab")
+            .with_region("us-east-1")
+            .with_endpoint(format!("http://{addr}"))
+            .with_allow_http(true)
+            .with_access_key_id("key")
+            .with_secret_access_key("secret")
+            .build()
+            .unwrap();
+        (Arc::new(disk_store::s3::S3::new(store, "")), objects)
+    }
+
+    /// The chunks in the object store.
+    fn chunk_objects(objects: &Objects) -> usize {
+        let objects = objects.lock().unwrap();
+        objects.keys().filter(|k| k.contains("/chunks/")).count()
+    }
+
+    /// diskd over `object_store`, with a cache of `budget` bytes.
+    async fn svc_with_store(dir: &Path, budget: u64) -> (DiskSvc, Objects) {
+        let (s3, objects) = object_store().await;
+        let cache = disk_store::cache::Cache::open(dir, budget).unwrap();
+        let svc = DiskSvc::new(dir.to_path_buf(), Arc::new(cache), Some(s3), 4, 0);
+        (svc, objects)
+    }
+
+    const MEM_CHUNK: u32 = 64 * 1024;
+
+    /// Chunk `i` of a memory dump: each its own.
+    fn mem_chunk(i: u32) -> Vec<u8> {
+        let mut c = vec![0x6d; MEM_CHUNK as usize];
+        c[..4].copy_from_slice(&i.to_le_bytes());
+        c
+    }
+
+    /// A memory dump of `chunks` chunks.
+    fn dump(svc: &DiskSvc, chunks: u32) -> PathBuf {
+        let path = svc.state_dir.join("memory");
+        std::fs::write(&path, (0..chunks).flat_map(mem_chunk).collect::<Vec<u8>>()).unwrap();
+        path
+    }
+
+    /// SealFile of `path`, uploaded, as a hibernation calls it.
+    async fn seal_memory(svc: &DiskSvc, path: &Path) -> Result<pb::Layer, Status> {
+        svc.seal_file(Request::new(pb::SealFileRequest {
+            path: path.display().to_string(),
+            upload: true,
+            chunk_size: MEM_CHUNK,
+        }))
+        .await
+        .map(Response::into_inner)
+    }
+
+    async fn evict_all(svc: &DiskSvc, force: bool) -> pb::EvictStats {
+        svc.evict(Request::new(pb::EvictRequest {
+            target: pb::evict_request::Target::All as i32,
+            force,
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+    }
+
+    /// The flake of test-pods (test_resume_abandons_the_local_seal): another
+    /// test's Evict came while SealFile sealed a pod's memory, after its
+    /// chunks were admitted and before its manifest was committed. Nothing
+    /// kept them: no manifest named the layer yet, a memory layer is in no
+    /// row, and the seal held none of them. Its push then found a chunk
+    /// neither in the cache nor in the object store. One chunk the seal
+    /// finds in the cache already, and the object store lacks it: left by
+    /// a SealFile whose call went away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_evict_while_seal_file_seals_takes_none_of_its_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut svc, objects) = svc_with_store(dir.path(), 1 << 30).await;
+        let memory = dump(&svc, 8);
+        let orphan = mem_chunk(0);
+        let orphan_hash = disk_store::chunk::hash(&orphan);
+        svc.cache.admit(&orphan_hash, &orphan).unwrap();
+
+        let (sealing, release) = held_at(&mut svc, SealPoint::FileAdmitted, |svc| async move {
+            seal_memory(&svc, &memory).await
+        })
+        .await;
+        let evicted = evict_all(&svc, false).await;
+        release.send(()).unwrap();
+        let layer = sealing.await.unwrap().expect("SealFile uploads its layer");
+        assert_eq!(
+            evicted.removed_entries, 0,
+            "the evict took chunks of the layer"
+        );
+        assert_eq!(layer.chunks_pool_hit, 1);
+        assert_eq!(chunk_objects(&objects), 8);
+
+        // Once uploaded, they are the cache's again.
+        assert_eq!(svc.cache.stats().unwrap().pinned_entries, 0);
+        assert_eq!(evict_all(&svc, false).await.removed_entries, 8);
+    }
+
+    /// An Evict with force, once SealFile committed its layer and before
+    /// its push.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forced_evict_before_seal_files_push_takes_none_of_its_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut svc, objects) = svc_with_store(dir.path(), 1 << 30).await;
+        let memory = dump(&svc, 8);
+        let (sealing, release) = held_at(&mut svc, SealPoint::FileSealed, |svc| async move {
+            seal_memory(&svc, &memory).await
+        })
+        .await;
+        let evicted = evict_all(&svc, true).await;
+        release.send(()).unwrap();
+        sealing.await.unwrap().expect("SealFile uploads its layer");
+        assert_eq!(
+            evicted.removed_entries, 0,
+            "the evict took chunks of the layer"
+        );
+        assert_eq!(chunk_objects(&objects), 8);
+    }
+
+    /// A memory dump larger than the cache's budget: the first chunks its
+    /// seal admitted were the least recently used ones once it admitted
+    /// more, and the budget took them before the push.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seal_file_uploads_a_memory_dump_larger_than_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = 4 * MEM_CHUNK as u64;
+        let (svc, objects) = svc_with_store(dir.path(), budget).await;
+        let memory = dump(&svc, 12);
+        seal_memory(&svc, &memory)
+            .await
+            .expect("SealFile uploads its layer");
+        assert_eq!(chunk_objects(&objects), 12);
+        // Once uploaded, they are the budget's again.
+        let st = svc.cache.stats().unwrap();
+        assert_eq!((st.pinned_entries, st.bytes), (0, budget));
     }
 }

@@ -263,7 +263,7 @@ fn seal_file_flat_layer_shape() {
             (2 * CHUNK as u64, d2.clone()),
         ],
     );
-    let out = seal_file(&f, &cache, &state, CHUNK, None).unwrap();
+    let out = seal_file(&f, &cache, &cache.hold(), &state, CHUNK, None).unwrap();
 
     assert_eq!(out.manifest.parent, None, "flat layer");
     assert_eq!(
@@ -295,7 +295,7 @@ fn seal_file_flat_layer_shape() {
     assert_eq!(view, expected, "materialize == original file");
 
     // Idempotent: same content → same layer id.
-    let out2 = seal_file(&f, &cache, &state, CHUNK, None).unwrap();
+    let out2 = seal_file(&f, &cache, &cache.hold(), &state, CHUNK, None).unwrap();
     assert_eq!(out2.layer_id, out.layer_id);
     assert_eq!(out2.stats.chunks_pool_hit, 2, "second seal fully dedups");
 }
@@ -314,7 +314,7 @@ fn seal_file_trailing_short_chunk() {
         CHUNK as u64 + 123,
         &[(0, d.clone())],
     );
-    let out = seal_file(&f, &cache, &state, CHUNK, None).unwrap();
+    let out = seal_file(&f, &cache, &cache.hold(), &state, CHUNK, None).unwrap();
     let view = materialize_bytes(&[&out.manifest], &cache).unwrap();
     assert_eq!(view, d, "trailing short chunk survives");
 }

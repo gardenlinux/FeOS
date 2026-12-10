@@ -14,9 +14,9 @@
 //! The budget is one of reconstructible bytes. A chunk the node holds the
 //! only durable copy of is pinned instead: never evicted, and outside the
 //! budget. The caller names those ([`Cache::pin`], which replaces the set);
-//! a seal holds the chunks of its new layer from their admission on
-//! ([`Cache::hold`]), until the caller has pinned them, so that no admit in
-//! between can evict them.
+//! a seal holds the chunks of its layer, new or in the cache already, from
+//! their admission on ([`Cache::hold`]), until the caller has pinned or
+//! pushed them, so that no admit or evict in between can evict them.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -85,6 +85,11 @@ enum Msg {
     Release {
         id: u64,
     },
+    /// An evict reads what it keeps: the holds that end from here on end
+    /// after it ([`Cache::evict_keeping`]).
+    Freeze,
+    /// That evict is done.
+    Thaw,
     Evict {
         target: EvictTarget,
         keep: std::collections::HashSet<Hash>,
@@ -116,8 +121,8 @@ pub struct Cache {
 
 /// Chunks admitted under a hold ([`Cache::admit_batch`]) stay in the cache,
 /// outside the budget, until the hold is dropped. A seal holds the chunks
-/// of its new layer so, from their admission until the caller has pinned
-/// them ([`Cache::pin`]) or given the layer up.
+/// of its layer so, from their admission until the caller has pinned them
+/// ([`Cache::pin`]), pushed them, or given the layer up.
 pub struct Hold {
     id: u64,
     tx: mpsc::Sender<Msg>,
@@ -126,6 +131,15 @@ pub struct Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         let _ = self.tx.send(Msg::Release { id: self.id });
+    }
+}
+
+/// Ends what [`Cache::evict_keeping`] froze, also when it unwinds.
+struct Thaw(mpsc::Sender<Msg>);
+
+impl Drop for Thaw {
+    fn drop(&mut self) {
+        let _ = self.0.send(Msg::Thaw);
     }
 }
 
@@ -355,6 +369,23 @@ impl Cache {
             .map_err(|_| Error::Head("budget actor gone".into()))
     }
 
+    /// Evict like [`Self::evict_skip`], keeping what `keep` returns: what
+    /// the caller reads from its own state, such as the layers it has not
+    /// pushed. A hold that ends while `keep` reads ends after the eviction,
+    /// so that a seal that names its layer and then drops its hold is in
+    /// what `keep` read, or held throughout.
+    pub fn evict_keeping(
+        &self,
+        target: EvictTarget,
+        keep: impl FnOnce() -> HashSet<Hash>,
+    ) -> Result<EvictStats> {
+        self.tx
+            .send(Msg::Freeze)
+            .map_err(|_| Error::Head("budget actor gone".into()))?;
+        let _thaw = Thaw(self.tx.clone());
+        self.evict_skip(target, &keep())
+    }
+
     pub fn stats(&self) -> Result<CacheStats> {
         let (rtx, rrx) = mpsc::channel();
         self.tx
@@ -388,11 +419,27 @@ struct Budget {
     pins: HashSet<Hash>,
     /// The open holds, with the chunks each of them holds.
     holds: HashMap<u64, HashSet<Hash>>,
+    /// Evicts that read what they keep now (`Freeze`), and the holds that
+    /// ended meanwhile, to end once none does.
+    frozen: u32,
+    ended: Vec<u64>,
     evicted_entries: u64,
     evicted_bytes: u64,
 }
 
 impl Budget {
+    /// Ends holds: their chunks are pinned, or the budget's again.
+    fn end_holds(&mut self, ids: impl IntoIterator<Item = u64>) {
+        let mut ended = false;
+        for id in ids {
+            ended |= self.holds.remove(&id).is_some();
+        }
+        if ended {
+            self.unpin_unwanted();
+            self.evict_to(self.budget, &HashSet::new());
+        }
+    }
+
     fn wanted(&self, h: &Hash) -> bool {
         self.pins.contains(h) || self.holds.values().any(|held| held.contains(h))
     }
@@ -517,6 +564,8 @@ fn actor_loop(
         pinned_bytes: 0,
         pins: HashSet::new(),
         holds: HashMap::new(),
+        frozen: 0,
+        ended: Vec::new(),
         evicted_entries: 0,
         evicted_bytes: 0,
     };
@@ -552,10 +601,14 @@ fn actor_loop(
                 b.holds.entry(id).or_default().extend(hashes);
                 let _ = reply.send(());
             }
-            Msg::Release { id } => {
-                if b.holds.remove(&id).is_some() {
-                    b.unpin_unwanted();
-                    b.evict_to(b.budget, &nothing);
+            Msg::Release { id } if b.frozen > 0 => b.ended.push(id),
+            Msg::Release { id } => b.end_holds([id]),
+            Msg::Freeze => b.frozen += 1,
+            Msg::Thaw => {
+                b.frozen = b.frozen.saturating_sub(1);
+                if b.frozen == 0 {
+                    let ended = std::mem::take(&mut b.ended);
+                    b.end_holds(ended);
                 }
             }
             Msg::Evict {
@@ -765,6 +818,39 @@ mod tests {
         let st = settled(&cache);
         assert!(cache.contains(&a));
         assert_eq!(st.pinned_entries, 1);
+    }
+
+    /// diskd reads what an evict keeps (the layers it has not pushed)
+    /// beside the actor. A seal that commits its layer once that was read,
+    /// and drops its hold before the eviction, would lose its chunks to it.
+    #[test]
+    fn a_hold_that_ends_while_an_evict_reads_what_it_keeps_ends_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 1 << 30).unwrap();
+        let hold = cache.hold();
+        let held: Vec<(Hash, Vec<u8>)> = (0..3)
+            .map(|i| {
+                let d = data(i);
+                (chunk::hash(&d), d)
+            })
+            .collect();
+        cache.admit_batch(&held, Some(&hold)).unwrap();
+        let other = admit(&cache, 10);
+
+        let st = cache
+            .evict_keeping(EvictTarget::All, || {
+                drop(hold);
+                HashSet::new()
+            })
+            .unwrap();
+        assert_eq!(st.removed_entries, 1);
+        assert!(!cache.contains(&other));
+        for (h, _) in &held {
+            assert!(cache.contains(h), "a chunk held while keep was read went");
+        }
+        // Then the hold is over.
+        assert_eq!(settled(&cache).pinned_entries, 0);
+        assert_eq!(cache.evict(EvictTarget::All).unwrap().removed_entries, 3);
     }
 
     #[test]

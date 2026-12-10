@@ -126,7 +126,11 @@ the disk unheaded (`unheaded/<disk>`) until `PutHead` or `RemoveDevice`
 of the disk, or an `OpenDisk` from a head, and holds its new layer's
 chunks from their admission on. A hibernation that was abandoned or
 failed leaves the disk so until its next head: the node has the only copy
-of what the pod wrote.
+of what the pod wrote. `SealFile`, `Bake` and `ImportBase` seal layers
+that are in no device's chain: each holds its layer's chunks, those it
+writes and those it finds in the cache, from their admission until its
+call ends, through its upload. Held chunks are outside the budget, and no
+`Evict` takes them.
 
 A marker (`uploaded/chunks/<hh>/<chunk>`, `uploaded/<layer>`) says a chunk
 or a layer is in the bucket, and a push skips what has one. The markers
