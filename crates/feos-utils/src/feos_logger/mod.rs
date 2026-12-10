@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::Write;
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
-use termcolor::{Color, ColorChoice, ColorSpec, StandardStream, WriteColor};
+use termcolor::{Buffer, BufferWriter, Color, ColorChoice, ColorSpec, WriteColor};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[derive(Clone, Debug)]
@@ -88,6 +88,7 @@ impl Builder {
         let (log_tx, log_rx) = mpsc::channel::<LogMessage>(self.mpsc_capacity);
         let (history_tx, history_rx) = mpsc::channel(32);
         let (broadcast_tx, _) = broadcast::channel(self.broadcast_capacity);
+        let stdout_writer = BufferWriter::stdout(ColorChoice::Auto);
 
         let logger_frontend = FeosLogger {
             sender: log_tx,
@@ -102,7 +103,8 @@ impl Builder {
             max_history: self.max_history,
             seq_counter: 0,
             log_to_stdout: self.log_to_stdout,
-            stdout_writer: StandardStream::stdout(ColorChoice::Auto),
+            line: stdout_writer.buffer(),
+            stdout_writer,
         };
 
         tokio::spawn(actor.run());
@@ -222,7 +224,10 @@ struct LoggerActor {
     max_history: usize,
     seq_counter: u64,
     log_to_stdout: bool,
-    stdout_writer: StandardStream,
+    stdout_writer: BufferWriter,
+    /// A record's line, colours and all, which `stdout_writer` writes in
+    /// one write.
+    line: Buffer,
 }
 
 impl LoggerActor {
@@ -235,7 +240,7 @@ impl LoggerActor {
                             (timestamp, level, target, message)
                         }
                         LogMessage::Flush(done) => {
-                            let _ = self.stdout_writer.flush();
+                            let _ = std::io::stdout().flush();
                             let _ = done.send(());
                             continue;
                         }
@@ -271,7 +276,17 @@ impl LoggerActor {
         }
     }
 
+    /// Writes the record's line in one write: on a console that other
+    /// processes write to too, as the guest's serial one, none of their
+    /// lines comes between its parts.
     fn write_log_entry_to_stdout(&mut self, entry: &LogEntry) -> std::io::Result<()> {
+        self.line.clear();
+        Self::write_line(&mut self.line, entry)?;
+        self.stdout_writer.print(&self.line)
+    }
+
+    /// The record's line, with its level's colour where `out` has colours.
+    fn write_line(out: &mut impl WriteColor, entry: &LogEntry) -> std::io::Result<()> {
         let mut level_spec = ColorSpec::new();
         match entry.level {
             Level::Error => level_spec.set_fg(Some(Color::Red)).set_bold(true),
@@ -282,21 +297,53 @@ impl LoggerActor {
         };
 
         write!(
-            &mut self.stdout_writer,
+            out,
             "[{} ",
             entry.timestamp.format("%Y-%m-%dT%H:%M:%S%.3fZ")
         )?;
 
-        self.stdout_writer.set_color(&level_spec)?;
-        write!(&mut self.stdout_writer, "{:<5}", entry.level.to_string())?;
+        out.set_color(&level_spec)?;
+        write!(out, "{:<5}", entry.level.to_string())?;
 
-        self.stdout_writer.reset()?;
+        out.reset()?;
         writeln!(
-            &mut self.stdout_writer,
+            out,
             " {target}] {message}",
             target = entry.target,
             message = entry.message
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record's line is made whole, with the colour codes of its level,
+    /// before it is written.
+    #[test]
+    fn a_records_line_is_made_whole_with_its_colours() {
+        let entry = LogEntry {
+            seq: 1,
+            timestamp: DateTime::parse_from_rfc3339("2026-12-10T18:07:21.123Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            level: Level::Warn,
+            target: "feos::pods".to_string(),
+            message: "slow".to_string(),
+        };
+        let mut line = Buffer::ansi();
+        LoggerActor::write_line(&mut line, &entry).unwrap();
+        assert_eq!(
+            String::from_utf8(line.into_inner()).unwrap(),
+            "[2026-12-10T18:07:21.123Z \x1b[0m\x1b[1m\x1b[33mWARN \x1b[0m feos::pods] slow\n"
+        );
+        let mut line = Buffer::no_color();
+        LoggerActor::write_line(&mut line, &entry).unwrap();
+        assert_eq!(
+            String::from_utf8(line.into_inner()).unwrap(),
+            "[2026-12-10T18:07:21.123Z WARN  feos::pods] slow\n"
+        );
     }
 }
