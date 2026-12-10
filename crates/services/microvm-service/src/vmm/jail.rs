@@ -767,8 +767,8 @@ mod tests {
     }
 
     /// Without a cgroup: what the child is given, and its failed exec.
-    /// Into a cgroup needs root, which `make test-pods` covers: the pods'
-    /// Firecracker is in its cgroup.
+    /// Into a cgroup needs root: `a_child_is_made_in_its_cgroup`, and
+    /// `make test-pods`, whose pods' jailers are made in their cgroups.
     #[test]
     fn a_spawned_child_gets_its_streams_a_session_and_default_signals() {
         let dir = tempfile::tempdir().unwrap();
@@ -829,6 +829,49 @@ mod tests {
             [&stdin, &stdout, &stderr],
         );
         assert!(matches!(nowhere, Err(Spawn::Refused(_))), "{nowhere:?}");
+    }
+
+    /// As root, with cgroup v2: `sudo <the test binary> --ignored
+    /// a_child_is_made_in_its_cgroup`. The child is made in the cgroup it
+    /// is given, one below this process's that the test makes and
+    /// removes: clone3 with CLONE_INTO_CGROUP, not the jailer's move.
+    #[test]
+    #[ignore = "needs root and cgroup v2"]
+    fn a_child_is_made_in_its_cgroup() {
+        assert!(nix::unistd::geteuid().is_root(), "run this as root");
+        let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let own = own
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .expect("cgroup v2");
+        let relative = format!(
+            "{}/feos-spawn-test-{}",
+            own.trim_end_matches('/'),
+            std::process::id()
+        );
+        let cgroup = Path::new(CGROUP_ROOT).join(relative.trim_start_matches('/'));
+        fs::create_dir(&cgroup).unwrap();
+        let null = File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let spawned = spawn_in_cgroup(
+            Path::new("/bin/sleep"),
+            &["60".into()],
+            Some(&cgroup),
+            [&null, &null, &null],
+        );
+        let seen = spawned.as_ref().ok().map(|&pid| {
+            let seen = fs::read_to_string(format!("/proc/{pid}/cgroup"));
+            let pid = nix::unistd::Pid::from_raw(pid);
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+            let _ = nix::sys::wait::waitpid(pid, None);
+            seen
+        });
+        fs::remove_dir(&cgroup).unwrap();
+        let seen = seen.unwrap_or_else(|| panic!("nothing was made: {spawned:?}"));
+        assert_eq!(seen.unwrap(), format!("0::{relative}\n"));
     }
 
     #[test]

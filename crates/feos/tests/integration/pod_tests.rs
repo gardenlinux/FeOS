@@ -25,7 +25,7 @@ use feos_utils::nft;
 use feos_utils::vsock::API_PORT;
 use futures::TryStreamExt;
 use log::info;
-use microvm_service::vmm::{fc_api, jail};
+use microvm_service::vmm::{fc_api, firecracker, jail};
 use microvm_service::{vm_dir, vsock_path};
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
@@ -52,9 +52,14 @@ fn process_uid(pid: i64) -> Result<u32> {
 }
 
 /// Checks that the pod's Firecracker runs in the pod's cgroup, with the
-/// pod's share of the CPU, and returns the most memory the cgroup has
-/// accounted, in MiB.
+/// pod's share of the CPU, where its jailer was made, and returns the most
+/// memory the cgroup has accounted, in MiB.
 fn check_cgroup(pod_id: &str, pid: i64, vcpus: u32) -> Result<u64> {
+    // A jailer that moves gets there too, only later.
+    assert!(
+        !firecracker::jailer_moved(),
+        "a jailer was not made in its cgroup and moved there (clone3 refused)"
+    );
     let cgroup = jail::cgroup(pod_id);
     let read = |file: &str| -> Result<String> {
         Ok(std::fs::read_to_string(cgroup.join(file))?

@@ -56,7 +56,7 @@ use feos_proto::microvm::{
     ShutdownVmRequest, ShutdownVmResponse, StartVmRequest, VmConfig, VmState, VmStateChangedEvent,
 };
 use feos_utils::pod_id::PodId;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal};
 use nix::sys::stat::Mode;
@@ -124,8 +124,15 @@ const DATA_DISK: &str = "data";
 const VOLUME_DISK: &str = "volume";
 
 /// Set once the jailer could not be started in a VM's cgroup, which is
-/// logged once.
+/// logged once as a warning, again only for debugging.
 static CLONE_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a jailer of this process could not be started in its VM's
+/// cgroup and moved there, which takes longer: for the tests, which a
+/// slow start would not fail.
+pub fn jailer_moved() -> bool {
+    CLONE_REFUSED.load(Ordering::Relaxed)
+}
 
 /// How a VMM process ended: its exit code, 128 + the signal when signalled,
 /// or `None` when it was not this process's child and the code is unknown.
@@ -989,7 +996,9 @@ impl FirecrackerAdapter {
                     )))
                 }
                 Err(jail::Spawn::Refused(e)) => {
-                    if !CLONE_REFUSED.swap(true, Ordering::Relaxed) {
+                    if CLONE_REFUSED.swap(true, Ordering::Relaxed) {
+                        debug!("FirecrackerAdapter ({vm_id}): The jailer cannot start in the VM's cgroup, and moves there: {e}");
+                    } else {
                         warn!("FirecrackerAdapter ({vm_id}): The jailer cannot start in the VM's cgroup, and moves there, which takes longer: {e}");
                     }
                 }
@@ -1032,7 +1041,11 @@ impl FirecrackerAdapter {
             }
         };
         let exit = self.watch_process(vm_id, pid, true);
-        info!("FirecrackerAdapter ({vm_id}): Started Firecracker (pid {pid})");
+        let cgroup = match spawned {
+            Some(_) => " in its cgroup",
+            None => ", which moves into its cgroup",
+        };
+        info!("FirecrackerAdapter ({vm_id}): Started Firecracker (pid {pid}){cgroup}");
         Ok(Spawned {
             pid,
             exit,

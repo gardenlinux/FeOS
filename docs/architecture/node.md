@@ -1124,9 +1124,10 @@ cgroup and enables `cpu` and `memory` in the cgroup they go below and in
 `CLONE_INTO_CGROUP`; the jailer is given no cgroup and changes none.
 Moving a process into a cgroup, by a write of its pid to `cgroup.procs`,
 waits for an RCU grace period, which took ~30 ms of every start. Where the
-kernel (before 5.7) or a seccomp filter refuses clone3, `feosd` logs it
-once and the jailer moves Firecracker into the cgroup, as before
-(`--parent-cgroup`). A cgroup
+kernel (before 5.7) or a seccomp filter refuses clone3, `feosd` warns of
+it once, logs it again only at debug, and the jailer moves Firecracker
+into the cgroup, as before (`--parent-cgroup`); the log line of each
+start of Firecracker says which. A cgroup
 whose children use controllers may hold no processes, so `feosd` moves
 into the leaf `feosd` of its cgroup, where systemd starts it already with
 `DelegateSubgroup=feosd`. Only the real root of the hierarchy may hold
