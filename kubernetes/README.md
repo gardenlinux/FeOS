@@ -11,7 +11,12 @@ the control plane's state is the cluster's objects. Why and how:
 [ADR 0070](../docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md), and
 for a sandbox's identity in a service mesh
 [ADR 0071](../docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md);
-the architecture page is [docs/architecture/](docs/architecture/index.html).
+the architecture pages are [docs/architecture/](docs/architecture/index.html)
+(served by feos-admin at `/docs/`), with the
+[API reference](docs/architecture/api.html): the kinds field by field, the
+sandbox API's routes and tools, MCP, errors; where a sandbox's output goes is
+[Records and logs](docs/architecture/records.html#output), how a mesh admits
+sandboxes [Network and mesh](docs/architecture/network.html#istio).
 FeChat (`fechat/`) talks to FeRun only, as yet
 ([BACKLOG](../docs/adr/BACKLOG.md#adr-0070)).
 
@@ -43,7 +48,7 @@ internal/                    their packages: sandbox, sandboxapi, fleet, nodes, 
 admin/                       the admin UI (React, Vite), built into internal/admin/ui/dist
 deploy/crds/                 the CRDs
 deploy/feos-system/          the base: controller, roles, admission policies, feos-node
-docs/architecture/           the architecture page
+docs/architecture/           the architecture pages and the API reference
 hack/                        call.sh (one call at the sandbox API), e2e.sh (a check on a cluster)
 ```
 

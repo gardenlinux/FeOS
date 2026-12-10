@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Running an installation · FeOS sandboxes on Kubernetes</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<svg class="defs" aria-hidden="true"><defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-cp" class="m-cp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-os" class="m-os" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-k8s" class="m-k8s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-net" class="m-net" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+</defs></svg>
+<div class="wrap">
+<header class="top sub">
+  <button class="theme" type="button" id="theme">Light</button>
+  <nav class="site"><a href="index.html">Overview</a><a href="sandboxes.html">Sandboxes</a><a href="network.html">Network and mesh</a><a href="credentials.html">Credentials and rights</a><a href="records.html">Records and logs</a><a href="operations.html" aria-current="page">Operations</a><a href="api.html">API reference</a></nav>
+  <p class="eyebrow">Architecture · FeOS sandboxes on Kubernetes</p>
+  <h1>Running an installation</h1>
+  <p class="lede">How nodes join, what runs inside the controller manager, the two clients that come with it, and how a version reaches a cluster.</p>
+  <nav class="toc"><a href="#join">Joining</a>
+    <a href="#controller">Inside the controller manager</a>
+    <a href="#clients">Two clients</a>
+    <a href="#delivery">Delivery</a></nav>
+</header>
+
+<!-- ============================================================ -->
+<section id="join">
+<h2>Joining</h2>
+<p class="prose">A worker has to prove to the control plane that it is a node of this cluster, and the cluster can
+already say so. The pod <code>feos-node</code> mounts a projected service account token for the audience
+<code>feos-join</code>, and the CA's root from a ConfigMap as the pin of the control plane. The control plane has the
+cluster review the token; the review names the service account and the Kubernetes node the pod is bound to, and the
+FeOS node is that node or nothing (ADR 0068). The deployment base sets <code>--join=pod</code>.</p>
+<figure>
+<svg class="seq" viewBox="0 0 1000 250" role="img" aria-label="A node joins as its pod">
+  <g font-size="13" font-weight="700" text-anchor="middle">
+    <text x="110" y="28" class="t-k8s">kubelet</text><text x="360" y="28" class="t-os">feosd</text>
+    <text x="640" y="28" class="t-cp">controller (leader)</text><text x="890" y="28" class="t-k8s">Kubernetes API</text>
+  </g>
+  <g class="l dash"><path d="M110,38 L110,240"/><path d="M360,38 L360,240"/><path d="M640,38 L640,240"/><path d="M890,38 L890,240"/></g>
+  <g font-size="12">
+    <text x="120" y="54" class="t-k8s">projected token (feos-join), 1 h</text>
+    <text x="370" y="84" class="t-os">root from the ConfigMap → pin</text>
+    <text x="370" y="104" class="t-os">Join {token, name, CSR}</text>
+    <text x="650" y="132" class="t-k8s">TokenReview</text>
+    <text x="650" y="178" class="t-k8s">feos-system:feos-node, node-name</text>
+    <text x="628" y="200" class="t-os" text-anchor="end">certificate, the replicas</text>
+    <text x="370" y="232" class="t-m">then JoinMesh: its /96</text>
+    <path d="M110,60 L356,60" class="l-k8s" marker-end="url(#a-k8s)"/>
+    <path d="M360,110 L636,110" class="l-os" marker-end="url(#a-os)"/>
+    <path d="M640,138 L886,138" class="l-k8s" marker-end="url(#a-k8s)"/>
+    <path d="M886,160 L644,160" class="l-k8s" marker-end="url(#a-k8s)"/>
+    <path d="M636,206 L364,206" class="l-os" marker-end="url(#a-os)"/>
+  </g>
+</svg>
+<figcaption><span class="fig-no">Fig. 1</span><b>No join tokens to hand out: the cluster attests the pod and its node.</b>
+A replaced worker joins when its pod starts. A node that lost its key joins again the same way, and every certificate
+it had before is out of force. The control plane is the installation's CA, its key a Secret of
+<code>feos-system</code> that the first replica makes. A node's certificate lives a day and is renewed over the uplink
+while the node's object exists; a certificate whose serial that object does not hold is refused at the next accept.</figcaption>
+</figure>
+</section>
+
+<!-- ============================================================ -->
+<section id="controller">
+<h2>Inside the controller manager</h2>
+<p class="prose">One binary on controller-runtime. Both replicas run the nodes' port and hold node connections, so a
+failover finds the connections already there. Everything that decides or writes runs on the leader, which makes
+placement a matter of one bookkeeper and needs no lock. The leader labels its own pod
+<code>sandbox.feos.neonephos.org/leader: "true"</code>, and the Services of the sandbox API, the served ports, the entrance
+and the nodes' first dial select that label.</p>
+<div class="tbl"><table>
+  <tr><th>Part</th><th>Runs on</th><th>Does</th></tr>
+  <tr><td class="nw">sandbox controller</td><td>leader</td><td>Resolves a sandbox's spec, places it, has its node make, suspend, hibernate, restore and delete the pod, puts its security group, gives its credentials, records bakes, emits Events. Looks at a running sandbox at least every 15 seconds, and at once when its node publishes an event of its pod. A finalizer holds the object until the pod is gone from its node.</td></tr>
+  <tr><td class="nw">node keeper</td><td>leader</td><td>A SandboxNode per worker that <code>--pool-selector</code> selects, <code>sandbox.feos.neonephos.org/pool=default</code> in the deployment base; marks cordoned nodes as draining and silent ones as not ready, every 10 seconds.</td></tr>
+  <tr><td class="nw">fleet service</td><td>every replica; the uplink only at the leader</td><td>Join, renew, telemetry, events, credentials, each node's /96. Reports are kept in memory and written to the node's object every few minutes.</td></tr>
+  <tr><td class="nw">nodes' port</td><td>every replica</td><td>FeOS's <code>nodelink</code>: TLS 1.3, routing by ALPN, a node's certificate checked against its object at every accept.</td></tr>
+  <tr><td class="nw">sandbox API, served ports, entrance</td><td>leader</td><td>Calls, MCP, port forwards, the served ports and the ports that name their clients, with the caches of the token and access reviews.</td></tr>
+  <tr><td class="nw">records streamer</td><td>leader</td><td>Every node's traffic records to stdout.</td></tr>
+  <tr><td class="nw">sweep</td><td>leader, every 6 h</td><td>The object store's sweep, as under <a href="sandboxes.html#life">A sandbox's life</a>.</td></tr>
+  <tr><td class="nw">CA publisher</td><td>leader</td><td>The CA's roots as the ConfigMap <code>feos-sandboxes-ca</code> in every namespace, so that a workload mounts them beside its token to trust the sandbox API.</td></tr>
+</table></div>
+<p class="prose"><b>What lives where.</b> Objects and statuses in etcd. The CA's key and each sandbox's interception CA in
+Secrets of <code>feos-system</code>. The nodes' reports, the sandboxes' last use and the counts of their calls in the
+leader's memory, written with the transition they lead to. A failover therefore loses seconds of idle time and
+nothing else, and a standby that takes over calls the nodes over connections it already holds: the new leader counts a sandbox's idleness from its status, and a node's silence from its own start, so
+it gives up on no node it has not yet heard from. Calls in flight at the old leader break; running sandboxes do not
+notice.</p>
+</section>
+
+<!-- ============================================================ -->
+<section id="clients">
+<h2>Two clients</h2>
+<p class="prose">Two clients come with the control plane, the admin panel and the <code>kubectl</code> plugin. Neither has
+a private way in: each uses the two APIs the way any agent's harness would, which makes them the proof that the two
+APIs are enough.</p>
+<figure>
+<svg viewBox="0 0 1000 270" role="img" aria-label="The admin panel between a browser, the Kubernetes API and the sandbox API">
+  <g font-size="13" text-anchor="middle">
+    <rect x="20" y="100" width="150" height="80" rx="10" class="b-in"/><text x="95" y="134" font-weight="700">browser</text><text x="95" y="156" font-size="12" class="t-m">a sealed kubeconfig</text>
+    <rect x="215" y="100" width="150" height="80" rx="10" class="b-ext"/><text x="290" y="134" font-weight="700" class="t-ext">Gateway</text><text x="290" y="156" font-size="12" class="t-m">TLS for its host</text>
+    <rect x="410" y="100" width="200" height="80" rx="10" class="b-cp"/><text x="510" y="130" font-weight="700" class="t-cp">feos-admin</text><text x="510" y="150" font-size="12" class="t-m">SPA and Go backend</text><text x="510" y="166" font-size="12" class="t-m">sessions in memory, 12 h</text>
+    <rect x="740" y="30" width="240" height="80" rx="10" class="b-k8s"/><text x="860" y="58" font-weight="700" class="t-k8s">Kubernetes API</text><text x="860" y="78" font-size="12" class="t-m">with the kubeconfig's credentials:</text><text x="860" y="94" font-size="12" class="t-m">RBAC decides what is seen</text>
+    <rect x="740" y="170" width="240" height="80" rx="10" class="b-cp"/><text x="860" y="198" font-weight="700" class="t-cp">the sandbox API</text><text x="860" y="218" font-size="12" class="t-m">with a service account's token,</text><text x="860" y="234" font-size="12" class="t-m">requested as that person</text>
+  </g>
+  <path d="M170,140 L211,140" class="l" marker-end="url(#a)"/>
+  <path d="M365,140 L406,140" class="l" marker-end="url(#a)"/>
+  <path d="M610,125 L705,125 L705,70 L736,70" class="l-k8s" marker-end="url(#a-k8s)"/>
+  <text x="618" y="116" font-size="11" class="t-k8s mono">/api/kube/…</text>
+  <path d="M610,155 L705,155 L705,210 L736,210" class="l-cp" marker-end="url(#a-cp)"/>
+  <text x="618" y="174" font-size="11" class="t-cp mono">/api/sandbox-api/…</text>
+</svg>
+<figcaption><span class="fig-no">Fig. 2</span><b>The admin panel adds no rights of its own.</b> A person signs in with one
+context of a kubeconfig. The backend passes the UI's requests to that cluster's API server with the context's
+credentials, so what a person sees and may do is what RBAC gives them. A call into a sandbox goes to the sandbox API as a
+service account of the sandbox's namespace, with a short-lived token the backend requests with the person's
+credentials: the sandbox API takes no person's credentials.</figcaption>
+</figure>
+<ul class="facts">
+  <li><b>feos-admin</b> shows namespaces and who has access to them, sandboxes with their events, files and tools, credentials, Secrets and nodes, and serves this page at <code>/docs/</code>. It takes only kubeconfigs that name an allowed API server and carry their credentials in them: it runs no command and reads no file for one. It passes on only what the UI uses: no subresource that reaches into a workload, lists of Secrets without their values, role bindings only of the sandboxes' roles. A browser can keep a kubeconfig without holding it: the backend encrypts it under its own key, bound to a key pair the browser made and cannot export, and the browser signs a fresh challenge to sign in again.</li>
+  <li><b>kubectl sandbox</b> runs on a person's machine with their kubeconfig. It forwards a local port to the sandbox API's Service, requests a short-lived token of a service account of the sandbox's namespace (<code>--as-sa</code>, <code>agent</code> by default) for the sandbox API's audience, and calls: <code>exec</code> runs a command, <code>mcp</code> serves the sandbox as an MCP server on standard input and output for clients that start a command rather than dial an address, and <code>port-forward</code> forwards a port of the sandbox.</li>
+</ul>
+<p class="prose">An agent's harness in the cluster does the same with its pod's identity: it makes Sandbox objects from templates of
+its own with its service account, calls them at the sandbox API's MCP endpoint with a projected token, and reads the tool
+schemas from <code>GET /v1/tools</code>. A user's API credentials become HTTPCredentials and Secrets that the harness
+may write but not read.</p>
+</section>
+
+<!-- ============================================================ -->
+<section id="delivery">
+<h2>Delivery</h2>
+<p class="prose">One commit, one version. <code>kubernetes/go.mod</code> requires FeOS's Go module and replaces it by
+<code>../go</code>, so the control plane always builds against the node's protocol and packages of its own commit.
+Its images are published beside the node's, as <code>ghcr.io/gardenlinux/feos/&lt;name&gt;:&lt;FeOS commit sha7&gt;</code>,
+the node's <code>feos-node</code> under the same tag. <code>kubernetes/deploy/</code> is the deployment base:
+<code>crds/</code>, then <code>feos-system/</code> with the controller manager, the DaemonSet, the admission policies
+and the roles. It names no image tag, domain, bucket or cluster: an installation names one version
+for its nodes and its control plane with kustomize's <code>images</code> field, and adds what it has, a bucket for
+<code>diskd</code>, its cluster's ranges as denied prefixes, <code>--port-domain</code> behind its Gateway, and with a
+mesh <code>--peer-roots</code>, <code>--entrance-domain</code> and <code>--identity-key-type=p256</code>. The Gateway,
+its certificate and DNS, and the admin panel are the installation's. <code>hack/e2e.sh</code> checks an installation
+end to end: a namespace with an agent's service account, a sandbox, calls over REST and MCP, a
+pause, a hibernation and a restore.</p>
+</section>
+
+<nav class="pager"><a href="records.html">← Records and logs</a><a href="api.html">API reference →</a></nav>
+
+<footer>These pages are <code>kubernetes/docs/architecture/</code> in
+<a href="https://github.com/gardenlinux/FeOS">FeOS</a>; <code>feos-admin</code> serves them at <code>/docs/</code>. The
+decisions are <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md">ADR 0070</a>,
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a>
+and <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a>
+among <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/README.md">FeOS's ADRs</a>, their open
+questions in the <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/BACKLOG.md">BACKLOG</a>.</footer>
+</div>
+<script src="theme.js"></script>
+</body>
+</html>

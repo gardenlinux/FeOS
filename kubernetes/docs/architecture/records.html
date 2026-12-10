@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Records and logs · FeOS sandboxes on Kubernetes</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<svg class="defs" aria-hidden="true"><defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-cp" class="m-cp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-os" class="m-os" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-k8s" class="m-k8s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-net" class="m-net" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+</defs></svg>
+<div class="wrap">
+<header class="top sub">
+  <button class="theme" type="button" id="theme">Light</button>
+  <nav class="site"><a href="index.html">Overview</a><a href="sandboxes.html">Sandboxes</a><a href="network.html">Network and mesh</a><a href="credentials.html">Credentials and rights</a><a href="records.html" aria-current="page">Records and logs</a><a href="operations.html">Operations</a><a href="api.html">API reference</a></nav>
+  <p class="eyebrow">Architecture · FeOS sandboxes on Kubernetes</p>
+  <h1>Records and logs</h1>
+  <p class="lede">What a sandbox did, answerable afterwards without asking it: the control plane's records, Events and metrics, and where a sandbox's own output and its callers' output end up.</p>
+  <nav class="toc"><a href="#records">Records</a>
+    <a href="#output">Output and logs</a></nav>
+</header>
+
+<!-- ============================================================ -->
+<section id="records">
+<h2>Records</h2>
+<p class="prose">What a sandbox did must be answerable afterwards without asking the sandbox. Three channels carry it, and
+each uses what the cluster already has: the logging for volume, Events for what a person reads beside the object,
+metrics for monitoring.</p>
+<div class="tbl"><table>
+  <tr><th>Channel</th><th>What</th><th>How</th></tr>
+  <tr><td class="nw">JSON lines on stdout</td><td>Every flow, drop, DNS answer and server name of every sandbox; every call at the sandbox API with its tool, caller, outcome and duration; port forwards, served requests and exposures; the nodes' own events.</td><td>The leader streams each node's TrafficService and adds the sandbox's namespace, name and UID. The control plane's own log goes to stderr, so the two do not mix.</td></tr>
+  <tr><td class="nw">Events of the Sandbox</td><td>Every change of phase with how and how fast (<code>restored in 817ms, with its memory</code>; <code>Hibernated</code> with its checkpoint and sizes), and the beginning of the operation that leads to it (<code>Starting</code>, <code>Restoring</code>, <code>Resuming</code>, <code>Pausing</code>, <code>Hibernating</code>); <code>ToolCall</code> per call, with the command or path but never a file's content or a body; warnings for a step that failed and is tried again.</td><td>Read with <code>kubectl describe</code> or in the admin panel, by whoever may read the namespace's events. Call events are bounded: a burst of 120, then 2 a second per sandbox, and what is dropped is counted in a <code>ToolCallsDropped</code> event.</td></tr>
+  <tr><td class="nw">Prometheus metrics</td><td><code>feos_sandbox_calls_total</code>, <code>feos_sandbox_call_seconds</code>, <code>feos_sandbox_wake_seconds</code> by the phase a call found, <code>feos_sandbox_transitions_total</code>, <code>feos_sandboxes</code> by phase, <code>feos_nodes</code> by readiness.</td><td>On the controller manager's metrics port, beside controller-runtime's own.</td></tr>
+</table></div>
+<p class="prose">A sandbox's own output is not a record: where it goes, and where its callers' output goes, is
+<a href="#output">the next section</a>.</p>
+<p class="prose">A sandbox's status carries three conditions: <code>Ready</code>, whose reason and message say why a
+sandbox waits or failed; <code>CredentialsServed</code>; and <code>MemoryRestored</code>, false when a restore had to
+boot from the disk because the node could not use the checkpoint's memory.</p>
+</section>
+
+<!-- ============================================================ -->
+<section id="output">
+<h2>Output and logs</h2>
+<p class="prose">A sandbox is not a pod of the kubelet's, so the cluster's log agent does not see its output: the output
+is a file inside a microVM's disk, and only the node reads it. What a sandbox and its callers produce goes to four
+places, and only one of them is the cluster's logging by way of the sink.</p>
+<figure>
+<svg viewBox="0 0 1000 420" role="img" aria-label="Where a sandbox's output goes">
+  <g font-size="13" text-anchor="middle">
+    <rect x="20" y="20" width="420" height="272" rx="12" class="b-os" fill-opacity=".35"/>
+    <text x="40" y="44" text-anchor="start" font-weight="700" class="t-os">the microVM</text>
+    <rect x="40" y="60" width="180" height="70" rx="8" class="b-in"/><text x="130" y="88" font-weight="700">main container</text><text x="130" y="108" font-size="12" class="t-m">stdout, stderr of its command</text>
+    <rect x="240" y="60" width="180" height="70" rx="8" class="b-in"/><text x="330" y="88" font-weight="700">feos-authn</text><text x="330" y="108" font-size="12" class="t-m">requests via credentials</text>
+    <rect x="40" y="170" width="380" height="40" rx="8" class="b-os"/><text x="230" y="195" font-size="12" class="mono">logs/container.log · on the pod's disk</text>
+    <rect x="40" y="224" width="380" height="54" rx="8" class="b-in"/><text x="230" y="246" font-size="12" class="mono">/var/lib/sandbox-processes/&lt;id&gt;/log</text><text x="230" y="266" font-size="12" class="t-m">process_start's output; process_logs reads it</text>
+    <rect x="500" y="165" width="150" height="70" rx="10" class="b-os"/><text x="575" y="193" font-weight="700" class="t-os">feosd</text><text x="575" y="213" font-size="12" class="t-m">follows each log</text>
+    <rect x="780" y="165" width="200" height="70" rx="10" class="b-ext"/><text x="880" y="193" font-weight="700" class="t-ext">the installation's sink</text><text x="880" y="213" font-size="12" class="t-m mono">--sink-endpoint</text>
+    <rect x="520" y="40" width="170" height="70" rx="10" class="b-cp"/><text x="605" y="68" font-weight="700" class="t-cp">sandbox API</text><text x="605" y="88" font-size="12" class="t-m">bash and the other tools</text>
+    <rect x="780" y="40" width="200" height="70" rx="10" class="b-in"/><text x="880" y="68" font-weight="700">the caller</text><text x="880" y="88" font-size="12" class="t-m">the answer, and only there</text>
+    <rect x="520" y="320" width="170" height="80" rx="10" class="b-cp"/><text x="605" y="348" font-weight="700" class="t-cp">controller's stdout</text><text x="605" y="368" font-size="12" class="t-m">calls, ports, traffic</text><text x="605" y="384" font-size="12" class="t-m">as JSON lines</text>
+    <rect x="780" y="320" width="200" height="80" rx="10" class="b-ext"/><text x="880" y="348" font-weight="700" class="t-ext">the cluster's logging</text><text x="880" y="368" font-size="12" class="t-m">OpenSearch, Loki, a vendor's;</text><text x="880" y="384" font-size="12" class="t-m">its own retention and access</text>
+  </g>
+  <path d="M130,130 L130,166" class="l-os" marker-end="url(#a-os)"/>
+  <path d="M330,130 L330,166" class="l-os" marker-end="url(#a-os)"/>
+  <text x="140" y="154" font-size="11.5" class="t-os">the guest writes CRI lines</text>
+  <path d="M420,190 L496,190" class="l-os" marker-end="url(#a-os)"/>
+  <text x="428" y="182" font-size="11.5" class="t-os">offsets</text>
+  <path d="M650,200 L776,200" class="l-os" marker-end="url(#a-os)"/>
+  <text x="702" y="192" font-size="11.5" class="t-os">OTLP</text>
+  <path d="M880,235 L880,316" class="l" marker-end="url(#a)"/>
+  <text x="890" y="282" font-size="11.5" class="t-m">its own bridge</text>
+  <path d="M690,360 L776,360" class="l" marker-end="url(#a)"/>
+  <text x="698" y="352" font-size="11.5" class="t-m">log agent</text>
+  <path d="M690,75 L776,75" class="l-cp" marker-end="url(#a-cp)"/>
+  <path d="M670,110 L670,316" class="l-cp dash" marker-end="url(#a-cp)"/>
+  <text x="678" y="280" font-size="11.5" class="t-cp">records</text>
+</svg>
+<figcaption><span class="fig-no">Fig. 1</span><b>Four places, one of them the sink.</b> The containers' own output is a
+log in the guest, which feosd ships to the installation's sink and the sink hands to the cluster's logging. What a
+call's tool prints goes back to the caller and nowhere else; a background process writes to a file in the container.
+What the control plane saw, every call and every connection, is JSON lines on the controller manager's stdout, which
+the cluster's log agent collects like any pod's.</figcaption>
+</figure>
+<div class="tbl"><table>
+  <tr><th>What</th><th>Kept where</th><th>Read with</th></tr>
+  <tr><td>The main container's stdout and stderr: what its <code>command</code> or the image's own process writes</td><td>A log in the guest, on the sandbox's disk, moving with its checkpoints; shipped to the sink when the installation has one</td><td>The cluster's logging, by the labels <code>namespace</code>, <code>sandbox</code>, <code>kind=sandbox</code> and the node's <code>ferun.container=main</code>, <code>ferun.pod</code>, <code>ferun.log_id</code>, <code>ferun.node</code>. Without a sink: nothing reads it.</td></tr>
+  <tr><td>Requests the node made for HTTP credentials</td><td>The log of the container <code>feos-authn</code>, the same way</td><td>The cluster's logging, <code>ferun.container=feos-authn</code>, <code>ferun.source=egress</code></td></tr>
+  <tr><td>The output of <code>bash</code> and of every other tool</td><td>Nowhere: it is the answer</td><td>The caller. The call's record keeps the command (512 bytes at most) and the exit code, not the output.</td></tr>
+  <tr><td>The output of a <code>process_start</code> process</td><td><code>/var/lib/sandbox-processes/&lt;id&gt;/log</code> in the container's disk, as long as the sandbox lives</td><td><code>process_logs</code>, or <code>read</code> on that path</td></tr>
+  <tr><td>Calls, port forwards, served requests, exposures; every flow, drop, DNS answer and TLS server name of every sandbox</td><td>JSON lines on <code>feos-controller-manager</code>'s stdout (its own log is on stderr)</td><td>The cluster's logging, as the controller pod's log: <code>kind</code> is <code>call</code>, <code>portforward</code>, <code>http</code>, <code>expose</code> or a traffic kind, with the sandbox's namespace, name and UID</td></tr>
+  <tr><td>Changes of phase, <code>ToolCall</code> per call</td><td>Events of the Sandbox, as long as the cluster keeps Events</td><td><code>kubectl describe sbx</code>, the admin panel</td></tr>
+</table></div>
+<div class="note"><p>An agent's work mostly happens in tool calls, and their output is the answer to the caller, not a
+line in a log. A sandbox that sleeps until it is called writes nothing to its stdout; what reaches the cluster's
+logging from it is the record of each call and connection, and the requests made for its credentials. A harness that
+wants the output of its calls kept keeps it itself.</p></div>
+
+<h3>The sink</h3>
+<p class="prose">FeOS brings no sink for Kubernetes: the sink is a small program of the installation's that serves the
+node's ingest and hands the lines to whatever logging the cluster has (ADR 0072). The contract, in full in
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/architecture/sink.md#on-kubernetes"><code>docs/architecture/sink.md</code>, "On Kubernetes"</a>:</p>
+<ul class="facts">
+  <li><b>Named by the control plane.</b> <code>--sink-endpoint=&lt;host&gt;:&lt;port&gt;</code> goes to every node in its report's answer; without it nothing is shipped. <code>--sink-service-account=&lt;namespace&gt;/&lt;name&gt;</code> names the one service account whose pods may hold the sink's identity.</li>
+  <li><b>Its certificate from the sandbox API.</b> <code>POST https://feos-sandbox-api.feos-system.svc/v1/service-certificates</code>, with a token of that account for the audience <code>feos-sink</code> and <code>{"csr": "&lt;PEM&gt;"}</code> (Ed25519 or P-256), answers a server certificate for <code>spiffe://&lt;trust domain&gt;/sink/&lt;name&gt;</code>, valid 24 h, and the installation's roots; the sink asks again at half its life. The key never leaves the sink.</li>
+  <li><b>What the node sends.</b> OTLP <code>LogsService/Export</code> and FeOS's <code>SinkService</code> (<code>Positions</code>, <code>EndStreams</code>), gRPC over TLS 1.3 with the node's certificate. Lines carry the guest's time; at most 1 MiB/s a stream; what a sandbox wrote is sent before it pauses, hibernates or is deleted.</li>
+  <li><b>What the sink owes the node.</b> Answer an Export once its lines are kept; refuse one it cannot keep yet with <code>UNAVAILABLE</code>, and the node sends it again, the guest's log being the buffer; <code>RESOURCE_EXHAUSTED</code> only for lines it will never keep. Keep the positions across its own restarts, so that a sandbox that resumes goes on where it was. Answer within 30 s.</li>
+</ul>
+</section>
+
+<nav class="pager"><a href="credentials.html">← Credentials and rights</a><a href="operations.html">Running an installation →</a></nav>
+
+<footer>These pages are <code>kubernetes/docs/architecture/</code> in
+<a href="https://github.com/gardenlinux/FeOS">FeOS</a>; <code>feos-admin</code> serves them at <code>/docs/</code>. The
+decisions are <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md">ADR 0070</a>,
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a>
+and <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a>
+among <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/README.md">FeOS's ADRs</a>, their open
+questions in the <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/BACKLOG.md">BACKLOG</a>.</footer>
+</div>
+<script src="theme.js"></script>
+</body>
+</html>
