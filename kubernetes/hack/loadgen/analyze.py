@@ -176,13 +176,15 @@ def placement_curve(R):
         busy = work / ((b['t'] - a['t']) / 1e9)
         if busy < 0.9:
             continue  # the worker had time to spare: not its ceiling
+        if any(r['delete_sent'] and r['delete_sent'] <= b['t'] and not (r['gone'] and r['gone'] <= a['t']) for r in R.rows):
+            continue  # a delete held the worker: not the placements' cost
         k = in_cluster(R, b['t']) // 500 * 500
         bins.setdefault(k, []).append((n / ((b['t'] - a['t']) / 1e9), work / n * 1000))
     if not bins:
         return
     rows = [[f'{k}-{k + 499}', str(len(v)), fmt(st.median(x[0] for x in v), 1), fmt(st.median(x[1] for x in v))]
             for k, v in sorted(bins.items())]
-    print('Placements while the worker was busy (10 s intervals with it busy 90 % or more), by the sandboxes in the cluster: '
+    print('Placements while the worker was busy (10 s intervals with it busy 90 % or more and no delete under way), by the sandboxes in the cluster: '
           'placements a second, and the worker\'s time per placement (ms, every pass of the interval, looks included), '
           'medians over the intervals:\n')
     table(['sandboxes in the cluster', 'intervals', 'placed/s', 'worker ms per placement'], rows)

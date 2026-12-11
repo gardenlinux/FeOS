@@ -9,7 +9,7 @@
 #   hack/loadgen/run.sh <out-dir> <series> [repeats]
 #
 # Each repeat writes <out-dir>/<series>-<n>/, n the next free number (a
-# POP other than the series' own makes the series <series>p<POP>):
+# POP or RATES other than the series' own names it after them, below):
 # loadgen's rows (sandboxes.csv, metrics.jsonl, meta.json), its progress,
 # the controller's log, the commit (commit) and the tables (summary.txt).
 #
@@ -26,7 +26,8 @@
 #       create every 5 s for 60 s, nothing deleted
 #
 # Environment: as bench.sh (LOADTEST_DIR, KUBEBUILDER_ASSETS, NODES, ...),
-# and POP for the population of W0, W2, W3 and W5. Afterwards the bench
+# POP for the population of W0, W2, W3 and W5, and RATES for W1's rates
+# (W1r<rates> then, 7,8 makes W1r7-8). Afterwards the bench
 # runs on, without controller and nodes; bench.sh down ends it.
 set -euo pipefail
 out=${1:?usage: run.sh <out-dir> <series> [repeats]}
@@ -40,7 +41,7 @@ base=${PORT_BASE:-21000}
 
 case $series in
 W0) args=(-pop "${POP:-60}" -pop-rate 10 -pop-phase Running -quiet 30s -rates 0.2 -step 60s -delete none -settle 10m) ;;
-W1) args=(-rates 5,10,20,40 -step 60s -delete none -settle 5m) ;;
+W1) args=(-rates "${RATES:-5,10,20,40}" -step 60s -delete none -settle 5m) ;;
 W2) args=(-pop "${POP:-60}" -pop-rate 10 -pop-phase Running -pop-delete -rates 0.2 -step 60s -until-pop-gone -delete none -settle 15m) ;;
 W3) args=(-pop "${POP:-60}" -pop-rate 10 -pop-phase Paused -pop-pause-after 2s -pop-delete -rates 0.2 -step 60s -until-pop-gone -delete none -settle 10m) ;;
 W4) args=(-rates 1 -step 300s -delete ready -settle 0) ;;
@@ -57,6 +58,9 @@ esac
 label=$series
 if [ -n "${POP:-}" ] && [ -n "$own" ] && [ "$POP" != "$own" ]; then
   label=${series}p$POP
+fi
+if [ "$series" = W1 ] && [ -n "${RATES:-}" ] && [ "$RATES" != 5,10,20,40 ]; then
+  label=W1r${RATES//,/-}
 fi
 
 "$here/bench.sh" build
