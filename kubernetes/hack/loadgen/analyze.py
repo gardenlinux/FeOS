@@ -11,7 +11,9 @@ slope; the population's delete until gone and the creates sent meanwhile;
 the churn's throughput; the controller's worker (reconciles a second,
 reconcile time, the share of the time its one worker was busy, queue wait)
 and the CPU of the controller, the API server, etcd and the fake nodes;
---timeline adds the queue over time. --json writes the numbers compare.py
+the worker's time per placement by the sandboxes in the cluster, from the
+controller's log; --timeline adds the queue over time. A create counts as
+Ready only up to 5 minutes (HORIZON) after the load's end. --json writes the numbers compare.py
 reads.
 """
 import csv, json, math, os, statistics as st, sys
@@ -95,6 +97,12 @@ class Run:
         self.end = T['end']
         self.load_end = T.get('load_end', self.end)
         self.load = [r for r in self.rows if r['kind'] == 'load']
+        # Runs wait for the load to settle as long as their series says; a
+        # create Ready later than HORIZON after the load's end counts as never
+        # Ready, so runs that waited longer compare with the others.
+        for r in self.load:
+            if r['ready'] and r['ready'] > self.load_end + HORIZON * 10 ** 9:
+                r['ready'] = None
         self.pop = [r for r in self.rows if r['kind'] == 'pop']
         self.out = {}  # the numbers compare.py reads: name -> list of values, or a number
 
@@ -126,6 +134,10 @@ class Run:
         my = st.mean(p[1] for p in pts)
         den = sum((p[0] - mx) ** 2 for p in pts)
         return sum((p[0] - mx) * (p[1] - my) for p in pts) / den if den else float('nan')
+
+
+# How long after the load's end a create may become Ready and count, s.
+HORIZON = 300
 
 
 def parse_time(s):
@@ -174,7 +186,8 @@ def placement_curve(R):
           'placements a second, and the worker\'s time per placement (ms, every pass of the interval, looks included), '
           'medians over the intervals:\n')
     table(['sandboxes in the cluster', 'intervals', 'placed/s', 'worker ms per placement'], rows)
-    R.out['placement_ms_by_population'] = {k: st.median(x[1] for x in v) for k, v in bins.items()}
+    for k, v in bins.items():
+        R.out[f'placement_ms@{k}'] = st.median(x[1] for x in v)
 
 
 def hist_quantile(b0, b1, q):

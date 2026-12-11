@@ -22,7 +22,7 @@ spec.loader.exec_module(an)
 # The numbers first that the work plan's bars read.
 FIRST = ['create_to_ready', 'create_to_ready@', 'ready_per_s@', 'create_to_ready_during_deletes', 'pop_delete_span_s', 'pop_delete_to_gone_s',
          'through_per_s', 'backlog_slope', 'notready_slope', 'ready_per_s', 'depth_slope@', 'backlog_end@', 'worker_busy',
-         'reconciles_per_s', 'reconcile_mean_ms', 'queue_wait_mean_ms', 'depth_max', 'longest_running_s']
+         'reconciles_per_s', 'reconcile_mean_ms', 'queue_wait_mean_ms', 'depth_max', 'longest_running_s', 'placement_ms@']
 
 
 def order(k):
