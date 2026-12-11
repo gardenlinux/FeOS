@@ -8,19 +8,22 @@
 #
 #   hack/loadgen/run.sh <out-dir> <series> [repeats]
 #
-# Each repeat writes <out-dir>/<series>-<n>/, n the next free number:
+# Each repeat writes <out-dir>/<series>-<n>/, n the next free number (a
+# POP other than the series' own makes the series <series>p<POP>):
 # loadgen's rows (sandboxes.csv, metrics.jsonl, meta.json), its progress,
 # the controller's log, the commit (commit) and the tables (summary.txt).
 #
-#   W1  creates at 5, 10, 20, 40 a second, 60 s each, from empty, no deletes
+#   W1  creates at 5, 10, 20, 40 a second, 60 s each, from empty, no
+#       deletes; it stops 5 minutes after the last step, drained or not
 #   W2  POP (60) running sandboxes, all deleted at once; meanwhile a create
 #       every 5 s until the last is gone, at least 60 s
 #   W3  the same with POP (60) paused sandboxes
 #   W4  a create a second for 5 minutes, each deleted when the watch sees
 #       it Ready; the run stops at the end of the 5 minutes
-#   W5  POP (2000) running sandboxes, then creates at 5 a second for 60 s
-#   W0  the control of W2: POP (60) running sandboxes, a create every 5 s
-#       for 60 s, nothing deleted
+#   W5  POP (2000) running sandboxes, 30 s quiet, then creates at 5 a
+#       second for 60 s
+#   W0  the control of W2: POP (60) running sandboxes, 30 s quiet, a
+#       create every 5 s for 60 s, nothing deleted
 #
 # Environment: as bench.sh (LOADTEST_DIR, KUBEBUILDER_ASSETS, NODES, ...),
 # and POP for the population of W0, W2, W3 and W5. Afterwards the bench
@@ -36,14 +39,25 @@ export LOADTEST_DIR=$dir
 base=${PORT_BASE:-21000}
 
 case $series in
-W0) args=(-pop "${POP:-60}" -pop-rate 10 -pop-phase Running -rates 0.2 -step 60s -delete none -settle 10m) ;;
-W1) args=(-rates 5,10,20,40 -step 60s -delete none -settle 15m) ;;
+W0) args=(-pop "${POP:-60}" -pop-rate 10 -pop-phase Running -quiet 30s -rates 0.2 -step 60s -delete none -settle 10m) ;;
+W1) args=(-rates 5,10,20,40 -step 60s -delete none -settle 5m) ;;
 W2) args=(-pop "${POP:-60}" -pop-rate 10 -pop-phase Running -pop-delete -rates 0.2 -step 60s -until-pop-gone -delete none -settle 15m) ;;
 W3) args=(-pop "${POP:-60}" -pop-rate 10 -pop-phase Paused -pop-pause-after 2s -pop-delete -rates 0.2 -step 60s -until-pop-gone -delete none -settle 10m) ;;
 W4) args=(-rates 1 -step 300s -delete ready -settle 0) ;;
-W5) args=(-pop "${POP:-2000}" -pop-rate 15 -pop-phase Running -rates 5 -step 60s -delete none -settle 15m) ;;
+W5) args=(-pop "${POP:-2000}" -pop-rate 15 -pop-phase Running -quiet 30s -rates 5 -step 60s -delete none -settle 15m) ;;
 *) echo "series: W0, W1, W2, W3, W4 or W5, not $series" >&2; exit 2 ;;
 esac
+
+# A population other than the series' own is a series of its own.
+case $series in
+W0 | W2 | W3) own=60 ;;
+W5) own=2000 ;;
+*) own= ;;
+esac
+label=$series
+if [ -n "${POP:-}" ] && [ -n "$own" ] && [ "$POP" != "$own" ]; then
+  label=${series}p$POP
+fi
 
 "$here/bench.sh" build
 "$here/bench.sh" up
@@ -51,10 +65,10 @@ trap '"$here/bench.sh" stop' EXIT
 export KUBECONFIG=$dir/bench/kubeconfig
 for _ in $(seq 1 "$repeats"); do
   n=1
-  while [ -e "$out/$series-$n" ]; do n=$((n + 1)); done
-  d=$out/$series-$n
+  while [ -e "$out/$label-$n" ]; do n=$((n + 1)); done
+  d=$out/$label-$n
   mkdir -p "$d"
-  echo "== $series-$n: $d"
+  echo "== $label-$n: $d"
   "$here/bench.sh" start
   bench_pid=$(cat "$dir/run/bench.pid")
   pids=(-pid "controller=$(cat "$dir/run/controller.pid")")
@@ -70,7 +84,7 @@ for _ in $(seq 1 "$repeats"); do
   done
   { git -C "$root" rev-parse HEAD; git -C "$root" status --short -- kubernetes go | head -20; } >"$d/commit"
   printf '%s\n' "${CTRL_ARGS:-}" >"$d/ctrl-args"
-  "$dir/bin/loadgen" -out "$d" -series "$series" -image "$(cat "$dir/bench/image")" -prefix "$(echo "$series" | tr 'A-Z' 'a-z')" \
+  "$dir/bin/loadgen" -out "$d" -series "$label" -image "$(cat "$dir/bench/image")" -prefix "$(echo "$series" | tr 'A-Z' 'a-z')" \
     -metrics "http://127.0.0.1:$((base + 80))/metrics" "${pids[@]}" "${args[@]}" 2> >(tee "$d/progress.log" >&2)
   "$here/bench.sh" stop
   cp "$dir/run/controller.log" "$d/controller.log"

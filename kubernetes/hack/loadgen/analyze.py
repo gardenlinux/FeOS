@@ -71,6 +71,19 @@ class Run:
             for line in f:
                 if line.strip():
                     self.samples.append(json.loads(line))
+        # The controller's placements, from its log: when each sandbox was
+        # placed on a node.
+        self.placed = []
+        log = os.path.join(d, 'controller.log')
+        if os.path.exists(log):
+            for line in open(log, errors='replace'):
+                if '"msg":"sandbox placed"' not in line:
+                    continue
+                try:
+                    self.placed.append(parse_time(json.loads(line)['time']))
+                except (ValueError, KeyError):
+                    pass
+            self.placed.sort()
         self.commit = ''
         if os.path.exists(os.path.join(d, 'commit')):
             self.commit = open(os.path.join(d, 'commit')).readline().strip()[:10]
@@ -113,6 +126,55 @@ class Run:
         my = st.mean(p[1] for p in pts)
         den = sum((p[0] - mx) ** 2 for p in pts)
         return sum((p[0] - mx) * (p[1] - my) for p in pts) / den if den else float('nan')
+
+
+def parse_time(s):
+    """An RFC 3339 time with up to nanoseconds as unix ns."""
+    import datetime
+    s = s.replace('Z', '+00:00')
+    main, _, rest = s.partition('.')
+    frac, tz = rest, ''
+    for sign in '+-':
+        if sign in rest:
+            frac, tz = rest.split(sign, 1)
+            tz = sign + tz
+            break
+    t = datetime.datetime.fromisoformat(main + tz)
+    return int(t.timestamp()) * 10 ** 9 + int((frac + '000000000')[:9]) if frac else int(t.timestamp()) * 10 ** 9
+
+
+def in_cluster(R, t):
+    """Sandboxes that exist at t, by the generator's rows."""
+    return sum(1 for r in R.rows if r['create_sent'] and r['create_sent'] <= t and not (r['gone'] and r['gone'] <= t))
+
+
+def placement_curve(R):
+    """The worker's time per placement against the sandboxes in the
+    cluster, over 10 s intervals with placements."""
+    xs = [s for s in R.samples if 'm' in s]
+    if len(R.placed) < 20 or len(xs) < 12:
+        return
+    bins = {}
+    for a, b in zip(xs[::10], xs[10::10]):
+        n = sum(1 for t in R.placed if a['t'] < t <= b['t'])
+        if n < 3:
+            continue
+        work = (R.m(b, 'workqueue_work_duration_seconds_sum') + R.m(b, 'workqueue_unfinished_work_seconds')
+                - R.m(a, 'workqueue_work_duration_seconds_sum') - R.m(a, 'workqueue_unfinished_work_seconds'))
+        busy = work / ((b['t'] - a['t']) / 1e9)
+        if busy < 0.9:
+            continue  # the worker had time to spare: not its ceiling
+        k = in_cluster(R, b['t']) // 500 * 500
+        bins.setdefault(k, []).append((n / ((b['t'] - a['t']) / 1e9), work / n * 1000))
+    if not bins:
+        return
+    rows = [[f'{k}-{k + 499}', str(len(v)), fmt(st.median(x[0] for x in v), 1), fmt(st.median(x[1] for x in v))]
+            for k, v in sorted(bins.items())]
+    print('Placements while the worker was busy (10 s intervals with it busy 90 % or more), by the sandboxes in the cluster: '
+          'placements a second, and the worker\'s time per placement (ms, every pass of the interval, looks included), '
+          'medians over the intervals:\n')
+    table(['sandboxes in the cluster', 'intervals', 'placed/s', 'worker ms per placement'], rows)
+    R.out['placement_ms_by_population'] = {k: st.median(x[1] for x in v) for k, v in bins.items()}
 
 
 def hist_quantile(b0, b1, q):
@@ -175,6 +237,22 @@ def analyze(R, timeline=False):
               [[f'create until {"Paused" if target == "paused" else "Ready"}'] + dist_cells(dist(c2t))])
         R.out['pop_create_to_' + target] = c2t
         R.out['pop_held_s'] = held
+
+    # The population alone: what holding it costs the controller.
+    if 'quiet_start' in T:
+        q0, q1 = R.window(T['quiet_start'], T['quiet_end'] - 1.5e9)
+        if q0:
+            dt = (q1['t'] - q0['t']) / 1e9
+            d = lambda k: R.m(q1, k) - R.m(q0, k)
+            rc = d('controller_runtime_reconcile_time_seconds_count')
+            busy = (d('workqueue_work_duration_seconds_sum') + d('workqueue_unfinished_work_seconds')) / dt
+            cpu = (q1['procs'].get('controller', {}).get('cpu', 0) - q0['procs'].get('controller', {}).get('cpu', 0)) / dt
+            mean = d('controller_runtime_reconcile_time_seconds_sum') / rc * 1000 if rc else float('nan')
+            print(f"The population alone, {dt:.0f} s quiet before the load: {rc / dt:.1f} reconciles a second "
+                  f"(a look at each running sandbox every 15 s is {len(R.pop) / 15:.1f}), {mean:.2f} ms each, "
+                  f"the worker busy {busy:.2f}, the controller {cpu:.2f} cores.\n")
+            R.out.update({'quiet_reconciles_per_s': rc / dt, 'quiet_reconcile_mean_ms': mean, 'quiet_worker_busy': busy,
+                          'quiet_ctrl_cpu': cpu})
 
     # The load's creates, by step.
     if R.load and M.get('steps'):
@@ -299,6 +377,7 @@ def analyze(R, timeline=False):
                       'depth_max': depth_max, 'longest_running_s': longest, 'ctrl_cpu': cpu('controller'),
                       'apiserver_cpu': cpu('apiserver'), 'machine_busy': mach, 'load1_mean': st.mean(loads)})
 
+    placement_curve(R)
     if timeline:
         print_timeline(R)
 
@@ -322,10 +401,12 @@ def print_timeline(R):
                      fmt(rc / dt, 1), fmt(d('controller_runtime_reconcile_time_seconds_sum') / rc * 1000 if rc else float('nan'), 1),
                      fmt((d('workqueue_work_duration_seconds_sum') + d('workqueue_unfinished_work_seconds')) / dt, 2),
                      fmt(d('workqueue_queue_duration_seconds_sum') / qc * 1000 if qc else float('nan')), fmt(cpu, 2),
-                     str(b['counts']['sent']), str(b['counts']['ready']), str(b['counts']['gone'])])
+                     str(sum(1 for t in R.placed if a['t'] < t <= b['t'])),
+                     str(in_cluster(R, b['t'])), str(b['counts']['ready']), str(b['counts']['gone'])])
     print('Over time (s from the load\'s start; per interval: reconciles a second, their mean ms, the worker busy, mean queue wait ms, '
-          'controller CPU cores; at its end: depth, longest running reconcile s, and the generator\'s sent, Ready, gone):\n')
-    table(['t', 'depth', 'longest s', 'rec/s', 'rec ms', 'busy', 'wait ms', 'cpu', 'sent', 'Ready', 'gone'], rows)
+          'controller CPU cores, placements; at its end: depth, longest running reconcile s, the sandboxes in the cluster, '
+          'and of the load\'s Ready and of all gone):\n')
+    table(['t', 'depth', 'longest s', 'rec/s', 'rec ms', 'busy', 'wait ms', 'cpu', 'placed', 'sandboxes', 'Ready', 'gone'], rows)
 
 
 def pooled(series, runs):

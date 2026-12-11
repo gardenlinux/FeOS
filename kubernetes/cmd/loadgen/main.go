@@ -94,6 +94,7 @@ type options struct {
 	deleteRule       string
 	pause, hibernate string
 	settle           time.Duration
+	quiet            time.Duration
 }
 
 type list []string
@@ -120,6 +121,7 @@ func parse(args []string) (options, error) {
 	fs.StringVar(&o.popPause, "pop-pause-after", "24h", "the population's pauseAfter")
 	fs.StringVar(&o.popHibernate, "pop-hibernate-after", "48h", "the population's hibernateAfter")
 	fs.BoolVar(&o.popDelete, "pop-delete", false, "delete the whole population at once as the load starts")
+	fs.DurationVar(&o.quiet, "quiet", 0, "how long to wait between the population held and the load: the controller's cost of the population alone")
 	fs.DurationVar(&o.popTimeout, "pop-timeout", 20*time.Minute, "how long the population may take to reach its phase")
 	fs.StringVar(&rates, "rates", "", "the load's creates a second, one step each, comma separated; empty: no creates")
 	fs.DurationVar(&o.step, "step", time.Minute, "how long each rate is sent")
@@ -521,6 +523,11 @@ func run(args []string) error {
 			m.Notes = append(m.Notes, fmt.Sprintf("the population did not reach %s in %v", o.popPhase, o.popTimeout))
 		}
 		fmt.Fprintf(os.Stderr, "population: %d %s after %v\n", o.pop, o.popPhase, time.Duration(m.T["pop_held"]-m.T["pop_start"]).Round(time.Millisecond))
+		if o.quiet > 0 {
+			m.T["quiet_start"] = now()
+			time.Sleep(o.quiet)
+			m.T["quiet_end"] = now()
+		}
 	}
 
 	// The load.
