@@ -52,6 +52,7 @@ deploy/crds/                 the CRDs
 deploy/feos-system/          the base: controller, roles, admission policies, feos-node
 docs/architecture/           the architecture pages, the API reference and the API explorer (sandbox-api/)
 hack/                        call.sh (one call at the sandbox API), e2e.sh (a check on a cluster),
+                             startupbench/ (times sandbox starts step by step),
                              openapi/ (writes the sandbox API's OpenAPI document),
                              apidocs/ (writes api.html's field tables from the CRDs)
 ```
@@ -153,7 +154,10 @@ credentials) and gives the control plane leave to read its Secrets:
       --clusterrole=feos-sandboxes-secret-reader \
       --serviceaccount=feos-system:feos-controller-manager
 
-`hack/e2e.sh [namespace]` then checks a sandbox end to end.
+`hack/e2e.sh [namespace]` then checks a sandbox end to end, and
+`hack/startupbench/run.sh <out-dir> [ready|eager] [runs]` times how long
+sandboxes take to start, step by step (mean, median, sd, p99); its
+`compare.py` sets two such series side by side.
 
 ## Workers
 

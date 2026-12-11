@@ -23,6 +23,10 @@ first process in the microVM 524 ms after its Create (median), from
 - All times in ms. n = 30, so p99 is interpolated between the two
   largest values: read it as "the worst run or so", not as a stable
   percentile.
+- The tools: `kubernetes/cmd/startupbench` and
+  `kubernetes/hack/startupbench/` (`run.sh <out-dir> [ready|eager] [runs]`
+  runs a series and prints these tables; `compare.py` sets two series
+  side by side).
 
 ## Now (series H: at Ready, after 655ed57)
 
