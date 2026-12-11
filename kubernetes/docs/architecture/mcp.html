@@ -34,7 +34,7 @@
         <li><a href="#endpoint">Endpoint</a></li>
         <li><a href="#tools">Tools</a></li>
         <li><a href="#results">Results</a></li>
-        <li><a href="#clients">Clients without HTTP</a></li>
+        <li><a href="#local">From your machine</a></li>
         <li><a href="#refusals">Refusals</a></li>
         </ul></li>
     </ul>
@@ -54,7 +54,7 @@
   <nav class="toc"><a href="#endpoint">Endpoint</a>
     <a href="#tools">Tools</a>
     <a href="#results">Results</a>
-    <a href="#clients">Clients without HTTP</a>
+    <a href="#local">From your machine</a>
     <a href="#refusals">Refusals</a></nav>
 </header>
 
@@ -76,21 +76,29 @@ in several gets several servers.</p>
 
 <section id="tools">
 <h2>Tools</h2>
-<p class="prose"><code>tools/list</code> answers the tools the caller's rights admit, and no others; a caller with none
-gets 403, and every call is checked again. They are FeOS's baseline tools, the same as the REST routes: each tool's
-parameters and behaviour are on <a href="sandbox-api/">OpenAPI</a>, and <code>GET /v1/tools</code> returns their
-descriptions and JSON schemas without a token.</p>
+<p class="prose">FeOS's baseline tools, the same as the REST routes on <a href="sandbox-api/">OpenAPI</a>.
+<code>tools/list</code> answers only those the caller's roles grant; a caller with none gets 403, and every call is
+checked again. <code>GET /v1/tools</code> returns the full descriptions and JSON schemas a model sees, without a token.</p>
 <div class="tbl"><table>
-  <tr><th>Right on <code>sandboxes/…</code></th><th>Tools</th><th>Granted by</th></tr>
-  <tr><td class="f">files · get</td><td>read, ls, rg, fd</td><td><code>sandbox-reader</code>, <code>sandbox-user</code></td></tr>
-  <tr><td class="f">files · update</td><td>write, edit</td><td><code>sandbox-user</code></td></tr>
-  <tr><td class="f">exec · create</td><td>bash, webfetch, process_start, process_list, process_logs, process_stop</td><td><code>sandbox-user</code></td></tr>
-  <tr><td class="f">expose · create</td><td>expose_port, unexpose_port</td><td><code>sandbox-user</code></td></tr>
+  <tr><th>Tool</th><th>What it does</th><th>Granted by</th></tr>
+  <tr><td class="f">read</td><td>Read a file, numbered like <code>cat -n</code>: up to 2000 lines or 50 KB a call, with the offset to go on from. Images come back as images.</td><td class="nw"><code>sandbox-reader</code>, <code>sandbox-user</code></td></tr>
+  <tr><td class="f">ls</td><td>List a directory: sorted, <code>/</code> after directories, dotfiles included.</td><td class="nw"><code>sandbox-reader</code>, <code>sandbox-user</code></td></tr>
+  <tr><td class="f">rg</td><td>Search file contents with ripgrep: matching lines with their paths and line numbers. Respects <code>.gitignore</code>.</td><td class="nw"><code>sandbox-reader</code>, <code>sandbox-user</code></td></tr>
+  <tr><td class="f">fd</td><td>Find files by name, a regex or a glob. Respects <code>.gitignore</code>.</td><td class="nw"><code>sandbox-reader</code>, <code>sandbox-user</code></td></tr>
+  <tr><td class="f">write</td><td>Write a whole file, with its parent directories, or replace it.</td><td class="nw"><code>sandbox-user</code></td></tr>
+  <tr><td class="f">edit</td><td>Change a file by exact text replacement; each old text must occur exactly once.</td><td class="nw"><code>sandbox-user</code></td></tr>
+  <tr><td class="f">bash</td><td>Run a bash command: its output, up to 2000 lines or 50 KB, and its exit code.</td><td class="nw"><code>sandbox-user</code></td></tr>
+  <tr><td class="f">webfetch</td><td>Fetch a web page and return its readable text, through the sandbox's network.</td><td class="nw"><code>sandbox-user</code></td></tr>
+  <tr><td class="f">process_start</td><td>Start a long-running process, a dev server or a watcher, that outlives the call; its output goes to a log.</td><td class="nw"><code>sandbox-user</code></td></tr>
+  <tr><td class="f">process_list</td><td>The background processes: id, name, whether they run, time left, command.</td><td class="nw"><code>sandbox-user</code></td></tr>
+  <tr><td class="f">process_logs</td><td>The output of a background process so far.</td><td class="nw"><code>sandbox-user</code></td></tr>
+  <tr><td class="f">process_stop</td><td>Stop a background process: SIGTERM, SIGKILL a moment later.</td><td class="nw"><code>sandbox-user</code></td></tr>
+  <tr><td class="f">expose_port</td><td>Serve an HTTP server of the sandbox on the internet; answers the URL. Listed only where the installation serves ports and the sandbox's <code>exposeByCall</code> is not <code>Denied</code>.</td><td class="nw"><code>sandbox-user</code></td></tr>
+  <tr><td class="f">unexpose_port</td><td>Stop serving a port that expose_port served.</td><td class="nw"><code>sandbox-user</code></td></tr>
 </table></div>
-<ul class="facts">
-  <li><b>expose_port and unexpose_port</b> are listed only where the installation serves ports (<code>--port-domain</code>) and the sandbox's <code>exposeByCall</code> is not <code>Denied</code>. The answer is the port's URL.</li>
-  <li><b>An access review the cluster does not answer</b> fails the request with 502, and a call's result with an error that says so: no tool is dropped silently.</li>
-</ul>
+<p class="prose">Tools run in the sandbox's container, as root, in its <code>workdir</code>. A call is bounded by 120 s
+unless it names its own timeout. <code>bash</code> needs bash in the image, the process tools bash and python3; the
+others need nothing of the image.</p>
 </section>
 
 <section id="results">
@@ -102,12 +110,19 @@ descriptions and JSON schemas without a token.</p>
 </ul>
 </section>
 
-<section id="clients">
-<h2>Clients without HTTP</h2>
-<p class="prose">A client that starts a command rather than dial a URL uses the kubectl plugin, which serves the same server
-on standard input and output, as a service account of the namespace (<code>--as-sa</code>, <code>agent</code> by default):</p>
+<section id="local">
+<h2>From your machine</h2>
+<p class="prose">The sandbox API is reachable inside the cluster only. To give a sandbox to an MCP client on your own
+machine, an IDE or a desktop app, let the client start the kubectl plugin as a local MCP server instead of dialing a
+URL. The plugin reaches the sandbox API through the cluster's API server, as <code>kubectl port-forward</code> does,
+takes a short-lived token of a service account of the sandbox's namespace, and speaks MCP on standard input and
+output.</p>
 <pre><code>{ "mcpServers": { "sandbox": {
-    "command": "kubectl", "args": ["sandbox", "mcp", "agent-1", "-n", "agents"] } } }</code></pre>
+    "command": "kubectl",
+    "args": ["sandbox", "mcp", "agent-1", "-n", "agents"] } } }</code></pre>
+<p class="prose">Your kubeconfig needs <code>create</code> on <code>serviceaccounts/token</code> in that namespace; the
+service account, <code>agent</code> unless <code>--as-sa</code> names another, needs <code>sandbox-user</code>.
+Installing the plugin: <a href="guide.html#call">Using sandboxes</a>.</p>
 </section>
 
 <section id="refusals">

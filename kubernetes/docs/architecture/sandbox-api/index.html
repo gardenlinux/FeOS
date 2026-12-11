@@ -27,9 +27,11 @@
    operations in a column on the right. */
 :root{--soft:var(--surface);--accent:var(--k8s);--bad:var(--warn);--good:var(--net);--type:var(--cp);--amber:var(--os)}
 *{box-sizing:border-box}
-.explorer{display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:40px;align-items:start}
-.explorer .main-col{min-width:0;padding-top:40px;font-size:15px;line-height:1.55}
-.ops{position:sticky;top:0;height:100vh;overflow:auto;padding:40px 2px 16px 0;font-size:14px}
+main.wrap.explorer{max-width:none;padding-right:316px}
+.explorer .main-col{max-width:1100px;padding-top:40px;font-size:15px;line-height:1.55}
+.ops{position:fixed;top:0;right:0;width:272px;height:100vh;overflow-y:auto;padding:40px 16px 16px;font-size:14px;
+  background:var(--surface);border-left:1px solid var(--line);scrollbar-width:thin;scrollbar-color:transparent transparent}
+.ops:hover{scrollbar-color:var(--line) transparent}
 .ops .title{font-weight:650;margin:0 4px 10px;overflow-wrap:anywhere}
 input,select,textarea,button{font:inherit;color:inherit}
 input,select,textarea{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 9px;width:100%;min-width:0}
@@ -129,7 +131,7 @@ dialog{border:1px solid var(--line);border-radius:10px;background:var(--bg);colo
 dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog h3{margin:0 0 12px}dialog label{display:block;margin:12px 0 4px;font-weight:600}
 [hidden]{display:none!important}
-@media(max-width:960px){.explorer{display:block}.ops{position:static;height:auto;padding:0}.ops nav{display:none}.explorer .main-col{padding-top:24px}
+@media(max-width:960px){main.wrap.explorer{padding-right:16px}.ops{position:static;width:auto;height:auto;padding:0;border:0;background:none}.ops nav{display:none}.explorer .main-col{padding-top:24px}
   .body{padding:6px 12px 14px}.fields{grid-template-columns:minmax(0,1fr);gap:4px}.fields input,.fields select{margin-bottom:6px}
   .prop{grid-template-columns:minmax(0,1fr)}.op>summary{flex-wrap:wrap;gap:6px 10px}.op .sum{flex-basis:100%;white-space:normal}}
 </style>
