@@ -301,29 +301,18 @@ const share = 0.6
 
 // place picks the node with the most memory left that the sandbox fits:
 // the sum of what the sandboxes on it have, against its share. The leader
-// books (ADR 0070), and its workers book one at a time: the caller holds
-// the placement lock (lockPlacement) from the placement until the status
-// write that books its result. The sandboxes are read from the API, not
-// from the cache: the placement a moment before wrote its sandbox's
-// status, which the cache may not hold yet, and that room would be booked
-// twice.
+// books (ADR 0070), and its workers place one at a time: the caller holds
+// the placement lock (lockPlacement), and notes the booking it decides
+// (book) before it releases the lock. The sandboxes are counted from the
+// cache with the bookings it may not hold yet (bookedByNode).
 func (r *Reconciler) place(ctx context.Context, s *sandboxv1.Sandbox) (string, error) {
 	var nodes sandboxv1.SandboxNodeList
 	if err := r.C.List(ctx, &nodes); err != nil {
 		return "", err
 	}
-	var all sandboxv1.SandboxList
-	if err := r.API.List(ctx, &all); err != nil {
+	booked, err := r.bookedByNode(ctx, s.UID)
+	if err != nil {
 		return "", err
-	}
-	booked := map[string]int64{}
-	for _, o := range all.Items {
-		switch o.Status.Phase {
-		case sandboxv1.PhasePending, sandboxv1.PhaseRunning, sandboxv1.PhasePaused:
-			if o.Status.Resolved != nil && o.Status.Resolved.Resources.Memory != nil && o.UID != s.UID {
-				booked[o.Status.Node] += o.Status.Resolved.Resources.Memory.Value()
-			}
-		}
 	}
 	need := s.Status.Resolved.Resources.Memory.Value()
 	best, bestFree := "", int64(-1)
@@ -346,10 +335,10 @@ func (r *Reconciler) place(ctx context.Context, s *sandboxv1.Sandbox) (string, e
 }
 
 // lockPlacement takes the placement lock and returns its release, which
-// the caller calls once. Every placement holds it together with the status
-// write that books its result, and so does every other write that books a
+// the caller calls once. Every placement holds it until it noted the
+// booking it decided (book), and so does every other write that books a
 // node's memory (a restore on the node it hibernated from, a lost sandbox
-// found): no booking comes between a placement's count and its write.
+// found): the next placement counts the booking, written or not.
 func (r *Reconciler) lockPlacement() func() {
 	begin := time.Now()
 	r.placing.Lock()

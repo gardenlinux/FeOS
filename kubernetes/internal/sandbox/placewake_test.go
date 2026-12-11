@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sandboxv1 "github.com/gardenlinux/feos/kubernetes/api/v1alpha1"
@@ -34,27 +35,108 @@ func withMemory(s *sandboxv1.Sandbox, q string) *sandboxv1.Sandbox {
 }
 
 // A placement counts the room that the placement a moment before booked,
-// although the cache does not hold its sandbox's status yet: the
-// sandboxes are read from the API.
-func TestPlaceBooksWhatTheAPIHasPlaced(t *testing.T) {
-	node := func(name string) *sandboxv1.SandboxNode {
-		return &sandboxv1.SandboxNode{ObjectMeta: metav1.ObjectMeta{Name: name},
-			Status: sandboxv1.SandboxNodeStatus{MemoryBytes: 10 << 30}}
+// although the cache does not hold its sandbox's status yet: the booking
+// was noted before its write. Two nodes with room for one sandbox each
+// take one each, and the third waits, on a cache that never catches up.
+func TestPlaceBooksWhatTheCacheDoesNotShowYet(t *testing.T) {
+	ctx := context.Background()
+	reg := newRegistry(t)
+	objs := func() []client.Object {
+		return []client.Object{nodeWith("node-a", 4<<30), nodeWith("node-b", 4<<30), // 60 %: room for one of 2Gi each
+			newSandbox("box-1", reg.image()), newSandbox("box-2", reg.image()), newSandbox("box-3", reg.image())}
 	}
-	// Placed on node-a a moment ago, with 4Gi of node-a's 6Gi share.
+	api := testClient(t, objs()...)
+	r := testReconciler(t, testIssuer(t))
+	r.Workers = 4
+	r.C = cached{Client: api, cache: testClient(t, objs()...)}
+	r.API, r.Conns = api, &podNode{}
+	r.Fleet = fleet.New(fleet.Config{}, api, api, nil)
+
+	nodes := map[string]int{}
+	for _, name := range []string{"box-1", "box-2", "box-3"} {
+		key := client.ObjectKey{Namespace: "team-a", Name: name}
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatal(err)
+		}
+		var s sandboxv1.Sandbox
+		if err := api.Get(ctx, key, &s); err != nil {
+			t.Fatal(err)
+		}
+		nodes[s.Status.Node]++
+	}
+	if nodes["node-a"] != 1 || nodes["node-b"] != 1 || nodes[""] != 1 {
+		t.Fatalf("placed %v; want one on each node and one waiting", nodes)
+	}
+}
+
+// A booking the cache does not show yet counts until the cache shows its
+// sandbox past the version the booking's write was made against; then
+// the cache's sandbox counts, here released. A sandbox the cache no longer
+// has books nothing.
+func TestABookingCountsUntilTheCacheShowsIt(t *testing.T) {
+	ctx := context.Background()
+	at := func(s *sandboxv1.Sandbox, rv string) *sandboxv1.Sandbox { s.ResourceVersion = rv; return s }
+	r := testReconciler(t, nil)
+	r.Conns = connected{}
+	r.bookings.seeded = true
+	unplaced := at(withMemory(placedSandbox("box-1", "", sandboxv1.PhasePending, ""), "4Gi"), "100")
+	next := withMemory(placedSandbox("box-2", "", sandboxv1.PhasePending, ""), "4Gi")
+	r.book(unplaced, "node-a", 4<<30)
+
+	for _, c := range []struct {
+		name  string
+		cache *sandboxv1.Sandbox // box-1 as the cache shows it; nil: gone
+		want  string
+	}{
+		{"before the write", unplaced, "node-b"},
+		{"still before the write", unplaced.DeepCopy(), "node-b"},
+		{"released after the write", at(withMemory(placedSandbox("box-1", "node-a", sandboxv1.PhaseFailed, ""), "4Gi"), "101"), "node-a"},
+	} {
+		objs := []client.Object{nodeWith("node-a", 10<<30), nodeWith("node-b", 8<<30), next}
+		if c.cache != nil {
+			objs = append(objs, c.cache)
+		}
+		r.C = testClient(t, objs...)
+		r.Fleet = fleet.New(fleet.Config{}, r.C, r.C, nil)
+		got, err := r.place(ctx, next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != c.want {
+			t.Fatalf("%s: placed on %s, want %s", c.name, got, c.want)
+		}
+	}
+	if len(r.bookings.m) != 0 {
+		t.Fatalf("bookings kept after the cache showed them: %v", r.bookings.m)
+	}
+
+	// Noted again, for a sandbox the cache does not have: deleted.
+	r.book(unplaced, "node-a", 4<<30)
+	r.C = testClient(t, nodeWith("node-a", 10<<30), nodeWith("node-b", 8<<30), next)
+	if got, err := r.place(ctx, next); err != nil || got != "node-a" {
+		t.Fatalf("with box-1 gone: placed on %s (%v), want node-a", got, err)
+	}
+}
+
+// The leader's first placement reads the bookings from the API once: a
+// booking the leader before it wrote, which the cache does not show yet,
+// counts.
+func TestTheFirstPlacementReadsTheAPI(t *testing.T) {
+	ctx := context.Background()
 	placed := withMemory(placedSandbox("box-1", "node-a", sandboxv1.PhasePending, ""), "4Gi")
-	// The cache's view: not placed yet.
+	placed.ResourceVersion = "200"
 	stale := placed.DeepCopy()
 	stale.Status.Phase, stale.Status.Node = sandboxv1.PhaseHibernated, ""
+	stale.ResourceVersion = "150"
 	next := withMemory(placedSandbox("box-2", "", sandboxv1.PhasePending, ""), "4Gi")
 
 	r := testReconciler(t, nil)
-	r.C = testClient(t, node("node-a"), node("node-b"), stale, next)
-	r.API = testClient(t, node("node-a"), node("node-b"), placed, next)
+	r.C = testClient(t, nodeWith("node-a", 10<<30), nodeWith("node-b", 8<<30), stale, next)
+	r.API = testClient(t, nodeWith("node-a", 10<<30), nodeWith("node-b", 8<<30), placed, next)
 	r.Conns = connected{}
 	r.Fleet = fleet.New(fleet.Config{}, r.C, r.API, nil)
 
-	got, err := r.place(context.Background(), next)
+	got, err := r.place(ctx, next)
 	if err != nil {
 		t.Fatal(err)
 	}

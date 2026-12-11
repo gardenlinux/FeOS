@@ -122,10 +122,10 @@ type Reconciler struct {
 	pullers pullers
 	answers answers
 	changes changes
-	// placing is the placement lock: a placement and the status write that
-	// books its result are one step, which no other booking interleaves
-	// (place).
-	placing sync.Mutex
+	// placing is the placement lock: placements and the bookings they
+	// count are one at a time (place). It guards bookings.
+	placing  sync.Mutex
+	bookings bookings
 
 	mu       sync.Mutex
 	activity map[types.NamespacedName]*activity
@@ -442,7 +442,8 @@ func (r *Reconciler) found(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Resu
 	r.Log.Info("lost sandbox found on its node", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node)
 	// It books its node's memory again, beside the placements.
 	unlock := r.lockPlacement()
-	defer unlock()
+	r.book(s, s.Status.Node, memoryOf(s.Status.Resolved))
+	unlock()
 	return ctrl.Result{RequeueAfter: resync}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
 		st.Phase = phase
 		setCondition(st, "Ready", phase == sandboxv1.PhaseRunning, "Found", "its node is back with its pod")
@@ -624,12 +625,16 @@ func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 		r.answers.put(q, digest, asked, time.Now())
 	}
 	// The placement books the memory the resolve fixes: the sandbox counts
-	// on its node from its first write, which the placement lock makes one
-	// step with the placement.
+	// on its node from its first write, and for the placements after it
+	// from the moment it is placed.
 	placing := s.DeepCopy()
 	placing.Status.Resolved = p
 	unlock := r.lockPlacement()
 	node, perr := r.place(ctx, placing)
+	if perr == nil {
+		r.book(s, node, memoryOf(p))
+	}
+	unlock()
 	err = r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
 		st.Resolved = p
 		st.Image = digest
@@ -647,7 +652,6 @@ func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 			setCondition(st, "Ready", false, "Placing", "the sandbox is placed and comes up")
 		}
 	})
-	unlock()
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -678,9 +682,9 @@ func (r *Reconciler) bringUp(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 			unlock()
 			return r.waiting(ctx, s, "NoCapacity", err.Error(), resync)
 		}
-		err = r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { st.Node = node })
+		r.book(s, node, memoryOf(s.Status.Resolved))
 		unlock()
-		if err != nil {
+		if err := r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { st.Node = node }); err != nil {
 			return ctrl.Result{}, err
 		}
 		r.Log.Info("sandbox placed", "namespace", s.Namespace, "name", s.Name, "node", node, "pod", s.Status.PodID)
@@ -1215,21 +1219,22 @@ func (r *Reconciler) wakeStep(ctx context.Context, key types.NamespacedName) (*s
 			a.upHow, a.upSince = "restored", time.Now()
 		}
 		r.mu.Unlock()
+		// The same node if it can, which keeps the record; another one
+		// otherwise (place). Kept on its node, it books that node's memory
+		// again, beside the placements.
 		node := s.Status.Node
-		// Kept on its node, it books that node's memory again, beside the
-		// placements.
-		unlock := r.lockPlacement()
-		err := r.setStatus(ctx, &s, func(st *sandboxv1.SandboxStatus) {
+		if !r.usable(node) {
+			node = ""
+		} else {
+			unlock := r.lockPlacement()
+			r.book(&s, node, memoryOf(s.Status.Resolved))
+			unlock()
+		}
+		if err := r.setStatus(ctx, &s, func(st *sandboxv1.SandboxStatus) {
 			st.Phase = sandboxv1.PhasePending
-			// The same node if it can, which keeps the record; another one
-			// otherwise (place).
-			if !r.usable(node) {
-				st.Node = ""
-			}
+			st.Node = node
 			setCondition(st, "Ready", false, "Restoring", "restored from the object store for a call")
-		})
-		unlock()
-		if err != nil {
+		}); err != nil {
 			return &s, false, nil
 		}
 		r.trigger(&s)
