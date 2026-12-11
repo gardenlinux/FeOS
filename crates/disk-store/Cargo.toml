@@ -10,7 +10,6 @@ workspace = true
 [dependencies]
 blake3 = { workspace = true }
 zstd = { workspace = true }
-nix = { workspace = true }
 libc = { workspace = true }
 object_store = { workspace = true }
 futures = { workspace = true }

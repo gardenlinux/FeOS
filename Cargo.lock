@@ -1011,7 +1011,6 @@ dependencies = [
  "futures",
  "libc",
  "linked-hash-map",
- "nix 0.30.1",
  "object_store",
  "proptest",
  "rand 0.9.5",
