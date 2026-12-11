@@ -65,6 +65,8 @@ deploy/feos-system/          the base: controller, roles, admission policies, fe
 docs/architecture/           the documentation pages, with the sandbox API's OpenAPI page (sandbox-api/)
 hack/                        call.sh (one call at the sandbox API), e2e.sh (a check on a cluster),
                              startupbench/ (times sandbox starts step by step),
+                             loadgen/ (the controller under load: a bench of local processes,
+                             series of cmd/loadgen, their tables),
                              openapi/ (writes the sandbox API's OpenAPI document),
                              apidocs/ (writes api.html's field tables from the CRDs)
 ```
