@@ -25,6 +25,7 @@ import (
 
 	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 	sandboxv1 "github.com/gardenlinux/feos/kubernetes/api/v1alpha1"
+	"github.com/gardenlinux/feos/kubernetes/internal/metrics"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
 
@@ -299,11 +300,13 @@ func (r *Reconciler) draining(ctx context.Context, node string) bool {
 const share = 0.6
 
 // place picks the node with the most memory left that the sandbox fits:
-// the sum of what the sandboxes on it have, against its share (ADR 0070:
-// the leader books, so no lock is needed). The sandboxes are read from the
-// API, not from the cache: the placement a moment before wrote its
-// sandbox's status, which the cache may not hold yet, and that room would
-// be booked twice.
+// the sum of what the sandboxes on it have, against its share. The leader
+// books (ADR 0070), and its workers book one at a time: the caller holds
+// the placement lock (lockPlacement) from the placement until the status
+// write that books its result. The sandboxes are read from the API, not
+// from the cache: the placement a moment before wrote its sandbox's
+// status, which the cache may not hold yet, and that room would be booked
+// twice.
 func (r *Reconciler) place(ctx context.Context, s *sandboxv1.Sandbox) (string, error) {
 	var nodes sandboxv1.SandboxNodeList
 	if err := r.C.List(ctx, &nodes); err != nil {
@@ -340,6 +343,22 @@ func (r *Reconciler) place(ctx context.Context, s *sandboxv1.Sandbox) (string, e
 		return "", fmt.Errorf("no node has %s of memory left", resource.NewQuantity(need, resource.BinarySI))
 	}
 	return best, nil
+}
+
+// lockPlacement takes the placement lock and returns its release, which
+// the caller calls once. Every placement holds it together with the status
+// write that books its result, and so does every other write that books a
+// node's memory (a restore on the node it hibernated from, a lost sandbox
+// found): no booking comes between a placement's count and its write.
+func (r *Reconciler) lockPlacement() func() {
+	begin := time.Now()
+	r.placing.Lock()
+	held := time.Now()
+	metrics.Placement.WithLabelValues("wait").Observe(held.Sub(begin).Seconds())
+	return func() {
+		metrics.Placement.WithLabelValues("held").Observe(time.Since(held).Seconds())
+		r.placing.Unlock()
+	}
 }
 
 // keyed is a lock per sandbox.

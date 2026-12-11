@@ -30,6 +30,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -109,12 +110,22 @@ type Reconciler struct {
 	// whose names a sandbox with restricted egress resolves too (ADR
 	// 0070); empty: none.
 	ClusterDomain string
+	// Workers is how many sandboxes are reconciled at once, each by one
+	// worker at a time. With more than one, a pod's deletion runs beside
+	// the workers (deletes.go). One, or zero: one worker, which waits in
+	// each deletion for the node's answer, as the controller did before
+	// it had several.
+	Workers int
 
 	events  chan event.GenericEvent
 	locks   keyed
 	pullers pullers
 	answers answers
 	changes changes
+	// placing is the placement lock: a placement and the status write that
+	// books its result are one step, which no other booking interleaves
+	// (place).
+	placing sync.Mutex
 
 	mu       sync.Mutex
 	activity map[types.NamespacedName]*activity
@@ -144,6 +155,12 @@ type activity struct {
 	// cache shows a phase other than Running, its Running is stale, and a
 	// call waits rather than reach a suspended pod.
 	suspended bool
+	// deletes are its pod's deletions on nodes that run beside the
+	// workers, by node and pod (deletes.go).
+	deletes map[string]*podDelete
+	// finalized is the sandbox whose finalizer the reconciler removed: a
+	// pass on a cache that still shows it is stale, and does nothing.
+	finalized types.UID
 }
 
 // observe notes the phase the cache shows: once it is no longer Running,
@@ -183,8 +200,12 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&sandboxv1.Sandbox{}).
 		WatchesRawSource(source.Channel(r.events, &handler.EnqueueRequestForObject{})).
+		WithOptions(controller.Options{MaxConcurrentReconciles: r.workers()}).
 		Complete(r)
 }
+
+// workers is the number of workers, at least one.
+func (r *Reconciler) workers() int { return max(1, r.Workers) }
 
 // PodChanged is the fleet's news of a pod's change: its sandbox is
 // reconciled.
@@ -419,6 +440,9 @@ func (r *Reconciler) found(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Resu
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
 	r.Log.Info("lost sandbox found on its node", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node)
+	// It books its node's memory again, beside the placements.
+	unlock := r.lockPlacement()
+	defer unlock()
 	return ctrl.Result{RequeueAfter: resync}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
 		st.Phase = phase
 		setCondition(st, "Ready", phase == sandboxv1.PhaseRunning, "Found", "its node is back with its pod")
@@ -600,11 +624,13 @@ func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 		r.answers.put(q, digest, asked, time.Now())
 	}
 	// The placement books the memory the resolve fixes: the sandbox counts
-	// on its node from its first write.
+	// on its node from its first write, which the placement lock makes one
+	// step with the placement.
 	placing := s.DeepCopy()
 	placing.Status.Resolved = p
+	unlock := r.lockPlacement()
 	node, perr := r.place(ctx, placing)
-	if err := r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+	err = r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
 		st.Resolved = p
 		st.Image = digest
 		st.PodID = podid.Mint().String()
@@ -620,7 +646,9 @@ func (r *Reconciler) resolve(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 		} else {
 			setCondition(st, "Ready", false, "Placing", "the sandbox is placed and comes up")
 		}
-	}); err != nil {
+	})
+	unlock()
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if perr != nil {
@@ -644,14 +672,23 @@ func (r *Reconciler) endpoints(s *sandboxv1.Sandbox) *sandboxv1.Endpoints {
 func (r *Reconciler) bringUp(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
 	key := client.ObjectKeyFromObject(s)
 	if s.Status.Node == "" {
+		unlock := r.lockPlacement()
 		node, err := r.place(ctx, s)
 		if err != nil {
+			unlock()
 			return r.waiting(ctx, s, "NoCapacity", err.Error(), resync)
 		}
-		if err := r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { st.Node = node }); err != nil {
+		err = r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { st.Node = node })
+		unlock()
+		if err != nil {
 			return ctrl.Result{}, err
 		}
 		r.Log.Info("sandbox placed", "namespace", s.Namespace, "name", s.Name, "node", node, "pod", s.Status.PodID)
+	}
+	if r.deleteRuns(key, s.Status.Node, s.Status.PodID) {
+		// Its pod is being deleted there, left by an earlier restore
+		// elsewhere: nothing else is asked of it on that node until then.
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	c, err := r.conn(ctx, s.Status.Node)
 	if err != nil {
@@ -739,7 +776,9 @@ func (r *Reconciler) bringUp(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 		a.restoreFrom = ""
 		r.mu.Unlock()
 		if from != "" && from != s.Status.Node {
-			r.deleteOn(ctx, from, s.Status.PodID, s)
+			// Not waited for with several workers, as its outcome is not
+			// either.
+			r.deletePod(ctx, s, from, s.Status.PodID, false)
 		}
 		r.Log.Info("sandbox running", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node)
 		how := r.cameUp(key)
@@ -974,7 +1013,11 @@ func (r *Reconciler) hibernated(ctx context.Context, s *sandboxv1.Sandbox) (ctrl
 	if s.Status.ExpiresAt == nil || time.Now().Before(s.Status.ExpiresAt.Time) {
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
-	_ = r.deleteOn(ctx, s.Status.Node, s.Status.PodID, s)
+	// Its record goes from its node first, whatever the node answers; a
+	// call meanwhile waits (wakeStep), and finds it expired.
+	if done, _ := r.deletePod(ctx, s, s.Status.Node, s.Status.PodID, true); !done {
+		return ctrl.Result{RequeueAfter: deleteLook}, nil
+	}
 	r.Log.Info("sandbox expired", "namespace", s.Namespace, "name", s.Name)
 	return ctrl.Result{}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
 		st.Phase = sandboxv1.PhaseExpired
@@ -982,10 +1025,10 @@ func (r *Reconciler) hibernated(ctx context.Context, s *sandboxv1.Sandbox) (ctrl
 	})
 }
 
-// deleteTimeout bounds a pod's deletion on its node. The sandboxes have
-// one worker (the leader books, ADR 0070): a deletion that hung on its
-// node, behind a disk whose reads never ended, held every sandbox of the
-// cluster until the controller restarted. One that runs out is tried
+// deleteTimeout bounds a pod's deletion on its node. With one worker, a
+// deletion that hung on its node, behind a disk whose reads never ended,
+// held every sandbox of the cluster until the controller restarted; with
+// several it holds a goroutine (deletes.go). One that runs out is tried
 // again, as a deletion that failed.
 const deleteTimeout = time.Minute
 
@@ -1009,11 +1052,26 @@ func (r *Reconciler) deleteOn(ctx context.Context, node, podID string, s *sandbo
 	return nil
 }
 
+// finalize deletes a deleted sandbox's pod from its node and lets the
+// sandbox go once the node confirmed it (a pod the node does not have
+// counts), or once the node is gone.
 func (r *Reconciler) finalize(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(s, Finalizer) {
 		return ctrl.Result{}, nil
 	}
-	if err := r.deleteOn(ctx, s.Status.Node, s.Status.PodID, s); err != nil {
+	a := r.act(client.ObjectKeyFromObject(s))
+	r.mu.Lock()
+	stale := a.finalized == s.UID
+	r.mu.Unlock()
+	if stale {
+		// Its finalizer is gone already; the cache has not seen it yet.
+		return ctrl.Result{}, nil
+	}
+	done, err := r.deletePod(ctx, s, s.Status.Node, s.Status.PodID, true)
+	if !done {
+		return ctrl.Result{RequeueAfter: deleteLook}, nil
+	}
+	if err != nil {
 		// A node that is gone takes its pods with it; one that is there
 		// and does not answer is asked again.
 		var n sandboxv1.SandboxNode
@@ -1025,7 +1083,13 @@ func (r *Reconciler) finalize(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.R
 	r.deleteInterceptCA(ctx, s)
 	r.Log.Info("sandbox deleted", "namespace", s.Namespace, "name", s.Name)
 	controllerutil.RemoveFinalizer(s, Finalizer)
-	return ctrl.Result{}, r.C.Update(ctx, s)
+	if err := r.C.Update(ctx, s); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.mu.Lock()
+	a.finalized = s.UID
+	r.mu.Unlock()
+	return ctrl.Result{}, nil
 }
 
 // ErrGone is a sandbox that cannot be woken: expired, failed or lost.
@@ -1138,6 +1202,12 @@ func (r *Reconciler) wakeStep(ctx context.Context, key types.NamespacedName) (*s
 		})
 		return &s, err == nil, err
 	case sandboxv1.PhaseHibernated:
+		if r.deleting(key, s.Status.Node, s.Status.PodID) {
+			// It expires: its record is being deleted from its node, and the
+			// call finds it expired then.
+			r.trigger(&s)
+			return &s, false, nil
+		}
 		a := r.act(key)
 		r.mu.Lock()
 		a.restoreFrom = s.Status.Node
@@ -1146,7 +1216,10 @@ func (r *Reconciler) wakeStep(ctx context.Context, key types.NamespacedName) (*s
 		}
 		r.mu.Unlock()
 		node := s.Status.Node
-		if err := r.setStatus(ctx, &s, func(st *sandboxv1.SandboxStatus) {
+		// Kept on its node, it books that node's memory again, beside the
+		// placements.
+		unlock := r.lockPlacement()
+		err := r.setStatus(ctx, &s, func(st *sandboxv1.SandboxStatus) {
 			st.Phase = sandboxv1.PhasePending
 			// The same node if it can, which keeps the record; another one
 			// otherwise (place).
@@ -1154,7 +1227,9 @@ func (r *Reconciler) wakeStep(ctx context.Context, key types.NamespacedName) (*s
 				st.Node = ""
 			}
 			setCondition(st, "Ready", false, "Restoring", "restored from the object store for a call")
-		}); err != nil {
+		})
+		unlock()
+		if err != nil {
 			return &s, false, nil
 		}
 		r.trigger(&s)

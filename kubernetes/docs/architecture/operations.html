@@ -104,6 +104,7 @@ DaemonSet, the roles and the admission policy. It names no version, bucket or do
   <tr><td>Mesh</td><td><code>--peer-roots</code>, <code>--entrance-domain</code>, <code>--identity-key-type=p256</code></td><td><a href="mesh.html#setup">Service mesh</a></td></tr>
   <tr><td>Log sink</td><td><code>--sink-endpoint</code>, <code>--sink-service-account</code></td><td><a href="#observe">Observe</a></td></tr>
   <tr><td>Sweep</td><td><code>--sweep</code></td><td><code>on</code> in the base; <code>dry-run</code> logs what it would delete.</td></tr>
+  <tr><td>Sandboxes at once</td><td><code>--sandbox-workers</code> (16)</td><td>How many sandboxes the leader works on at once. Placements stay one at a time, and a pod's deletion does not hold one of them while its worker stops the pod. <code>1</code> is the controller as it was: one sandbox at a time, waiting in each deletion, up to 10 s for a running sandbox.</td></tr>
 </table></div>
 <p class="prose"><code>feos-controller-manager --help</code> lists every flag. Giving a team a namespace:
 <a href="guide.html#namespace">Set up a namespace</a>; the role <code>sandbox-operator</code> is for a person who

@@ -78,6 +78,7 @@ type options struct {
 	identityKeyType                         string
 	sinkEndpoint                            string
 	sinkServiceAccount                      string
+	sandboxWorkers                          int
 }
 
 func main() {
@@ -108,6 +109,7 @@ func main() {
 	flag.StringVar(&o.identityKeyType, "identity-key-type", "ed25519", "the type of the identity key of the sandboxes made from now on: ed25519, or p256 for a mesh whose proxies take no Ed25519 key (ADR 0071); a sandbox keeps the type it was made with")
 	flag.StringVar(&o.sinkEndpoint, "sink-endpoint", "", "the installation's sink, HOST:PORT, to which the nodes ship the sandboxes' output (ADR 0072); empty: none, nothing is shipped")
 	flag.StringVar(&o.sinkServiceAccount, "sink-service-account", "", "the service account, <namespace>/<name>, whose pods the sandbox API issues the sink's certificate, spiffe://<trust domain>/sink/<name> (ADR 0072); empty: none")
+	flag.IntVar(&o.sandboxWorkers, "sandbox-workers", 16, "how many sandboxes are reconciled at once; with more than one a pod's deletion runs beside them, while placements stay one at a time; 1: one worker, which waits in each deletion for the node's answer, as before")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(log)
@@ -154,6 +156,9 @@ func run(o options, log *slog.Logger) error {
 		if sinkNS, sinkName, err = sink.ParseServiceAccount(o.sinkServiceAccount); err != nil {
 			return fmt.Errorf("--sink-service-account: %w", err)
 		}
+	}
+	if o.sandboxWorkers < 1 {
+		return fmt.Errorf("--sandbox-workers: %d, want 1 or more", o.sandboxWorkers)
 	}
 	if o.portScheme != "https" && o.portScheme != "http" {
 		return fmt.Errorf("--port-scheme: %q, want https or http", o.portScheme)
@@ -232,6 +237,7 @@ func run(o options, log *slog.Logger) error {
 		C: mgr.GetClient(), API: mgr.GetAPIReader(), Events: events, Records: recordLog, Issuer: iss,
 		Retention: 24 * time.Hour, Namespace: o.namespace, DefaultIdle: idleOf(o), PortDomain: o.portDomain, PortScheme: o.portScheme, EntranceDomain: o.entranceDomain, SandboxAPIURL: "https://feos-sandbox-api." + domain, ExternalURL: o.externalURL,
 		ClusterDomain: clusterDomain(o, log), IdentityKeyType: keyType, PeerRoots: roots, Log: log.With("component", "sandboxes"),
+		Workers: o.sandboxWorkers,
 	}
 	svc := fleet.New(fleet.Config{
 		Instances: instances,

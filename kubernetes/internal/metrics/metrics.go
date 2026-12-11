@@ -37,8 +37,14 @@ var (
 	Sandboxes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "feos_sandboxes", Help: "Sandboxes, by phase.",
 	}, []string{"phase"})
+	// Placement is how long the placements, and the other bookings of a
+	// node's memory, waited for the placement lock and held it.
+	Placement = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "feos_sandbox_placement_seconds", Help: "Placements and the other bookings of a node's memory, one at a time: the time waited for the placement lock (wait) and held it (held).",
+		Buckets: []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
+	}, []string{"part"})
 )
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(Calls, CallSeconds, WakeSeconds, Transitions, Nodes, Sandboxes)
+	ctrlmetrics.Registry.MustRegister(Calls, CallSeconds, WakeSeconds, Transitions, Nodes, Sandboxes, Placement)
 }

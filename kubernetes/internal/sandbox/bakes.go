@@ -45,6 +45,10 @@ func (r *Reconciler) imageLayers(ctx context.Context, image string) *podv1.Image
 }
 
 // recordBake keeps the layer a node reports it baked of a pod's image.
+// Sandboxes of one image record it at once, each in a worker of its own,
+// from a cache that may not hold the others' writes yet: one that finds the
+// entry made or changed meanwhile reads it again from the API, and records
+// its layer there if the entry lacks it.
 func (r *Reconciler) recordBake(ctx context.Context, node string, info *podv1.PodInfo) {
 	b := info.GetBaked()
 	if b.GetLayerId() == "" {
@@ -55,9 +59,14 @@ func (r *Reconciler) recordBake(ctx context.Context, node string, info *podv1.Po
 		return
 	}
 	name := bakeName(b.GetImageRef())
-	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+	var read client.Reader = r.C
+	again := func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }
+	err := retry.OnError(retry.DefaultBackoff, again, func() error {
 		var o sandboxv1.ImageBake
-		err := r.C.Get(ctx, client.ObjectKey{Name: name}, &o)
+		err := read.Get(ctx, client.ObjectKey{Name: name}, &o)
+		if r.API != nil {
+			read = r.API
+		}
 		if apierrors.IsNotFound(err) {
 			o = sandboxv1.ImageBake{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: sandboxv1.ImageBakeSpec{Image: b.GetImageRef()}}
 			if err := r.C.Create(ctx, &o); err != nil {

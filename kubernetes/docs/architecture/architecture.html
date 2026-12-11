@@ -297,7 +297,7 @@ side.</figcaption>
   <tr><td>Expire, delete</td><td>The checkpoint becomes garbage. The sweep, every 6 hours, deletes from the object store what no sandbox, bake or worker needs and is older than a day.</td></tr>
 </table></div>
 <ul class="facts">
-  <li><b>Placement</b> is the leader's alone, so it needs no lock: the worker with the most free memory that fits, among workers that are connected, reported within 45 seconds and are not draining. vCPUs and disk are not counted. No room: the sandbox stays <code>Pending</code> with <code>NoCapacity</code> and is tried again every 15 seconds. Nothing adds workers.</li>
+  <li><b>Placement</b> is the leader's alone, and one at a time. The leader works on up to 16 sandboxes at once (<code>--sandbox-workers</code>), so a lock holds each placement together with the status write that books it: the next placement counts that booking. It picks the worker with the most free memory that fits, among workers that are connected, reported within 45 seconds and are not draining. vCPUs and disk are not counted. No room: the sandbox stays <code>Pending</code> with <code>NoCapacity</code> and is tried again every 15 seconds. Nothing adds workers.</li>
   <li><b>The last use is kept in the leader's memory</b> and written only with the transition it leads to. No call writes an object: a call leaves an Event, at a bounded rate.</li>
   <li><b>A cordoned worker drains:</b> its sandboxes are hibernated at once and come back elsewhere with their next call.</li>
   <li><b>A worker that is gone</b> (no report for 2 minutes, or its node object deleted): its sandboxes with a checkpoint are restored elsewhere, as they were at that checkpoint; those without are <code>Lost</code>.</li>
@@ -426,6 +426,7 @@ start, step by step: <a href="https://github.com/gardenlinux/FeOS/blob/master/do
   <tr><td>Egress changes in place</td><td>Egress is fixed with the sandbox.</td></tr>
   <tr><td>An environment variable from a Secret; OAuth and client certificates for credentials</td><td>Plain values only; a bearer token, headers, basic, or the sandbox's identity.</td></tr>
   <tr><td>Records on the workers' own output</td><td>The leader streams them from every worker and writes them to its own output.</td></tr>
+  <tr><td>The leader places and books, so placement needs no lock</td><td>The leader works on several sandboxes at once. A lock keeps the placements, and the status writes that book them, one at a time. A pod's deletion runs beside them: the leader asks the worker, goes on with other sandboxes, and removes the finalizer once the worker confirmed. <code>--sandbox-workers=1</code> is the leader of the decision: one sandbox at a time, and it waits in each deletion.</td></tr>
 </table></div>
 </section>
 
