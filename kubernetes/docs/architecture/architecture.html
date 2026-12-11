@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Architecture · FeOS sandboxes on Kubernetes</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<svg class="defs" aria-hidden="true"><defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-cp" class="m-cp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-os" class="m-os" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-k8s" class="m-k8s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-net" class="m-net" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+</defs></svg>
+<div class="wrap">
+<header class="top sub">
+  <button class="theme" type="button" id="theme">Light</button>
+  <nav class="site"><a href="index.html">Start</a><a href="guide.html">Using sandboxes</a><a href="network.html">Network and credentials</a><a href="mesh.html">Service mesh</a><a href="api.html">API reference</a><a href="architecture.html" aria-current="page">Architecture</a><a href="operations.html">Operations</a></nav>
+  <p class="eyebrow">FeOS sandboxes on Kubernetes</p>
+  <h1>Architecture</h1>
+  <p class="lede">How it works inside, for whoever runs it: one controller manager, one privileged pod per worker, an object store, and the cluster's own API as the only database.</p>
+  <nav class="toc"><a href="#overview">Overview</a>
+    <a href="#connections">Connections</a>
+    <a href="#worker">On a worker</a>
+    <a href="#life">A sandbox's life</a>
+    <a href="#call">A call's path</a>
+    <a href="#secrets">Credentials and certificates</a>
+    <a href="#leader">Leader and failover</a>
+    <a href="#numbers">Numbers</a>
+    <a href="#more">Going deeper</a></nav>
+</header>
+
+<section id="overview">
+<h2>Overview</h2>
+<div class="layers">
+  <div class="layer k8s"><b>Kubernetes</b><p>The API and its store hold every object. RBAC, token reviews and access reviews decide who may do what.</p></div>
+  <div class="layer cp"><b>feos-controller-manager</b><p>The whole control plane: the sandboxes' controller, the port the workers dial, the sandbox API. Two replicas, one leads.</p></div>
+  <div class="layer os"><b>FeOS</b><p><code>feos-node</code> on every sandbox worker: feosd, diskd, and a Firecracker microVM per sandbox.</p></div>
+  <div class="layer ext"><b>Infrastructure</b><p>An S3 bucket for checkpoints and baked images. Optional: the cluster's gateway for served ports.</p></div>
+</div>
+<div class="legend" aria-hidden="true">
+  <span><i class="k8s"></i>Kubernetes</span><span><i class="cp"></i>The control plane</span><span><i class="os"></i>FeOS</span>
+  <span><i class="ext"></i>Infrastructure</span><span><i class="cli"></i>Clients and parts</span>
+</div>
+<figure>
+<svg viewBox="0 0 1000 590" role="img" aria-label="Overview: clients, Kubernetes API, controller manager, workers, object store, Gateway">
+  <rect x="20" y="20" width="200" height="74" rx="10" class="b-in"/>
+  <text x="120" y="50" text-anchor="middle" font-weight="700">kubectl · GitOps</text>
+  <text x="120" y="72" text-anchor="middle" font-size="13" class="t-m">make, list, delete sandboxes</text>
+  <rect x="20" y="116" width="200" height="74" rx="10" class="b-in"/>
+  <text x="120" y="146" text-anchor="middle" font-weight="700">agents</text>
+  <text x="120" y="168" text-anchor="middle" font-size="13" class="t-m">REST · MCP · kubectl sandbox</text>
+  <rect x="20" y="232" width="200" height="74" rx="10" class="b-ext"/>
+  <text x="120" y="262" text-anchor="middle" font-weight="700" class="t-ext">Gateway</text>
+  <text x="120" y="284" text-anchor="middle" font-size="13" class="t-m">TLS for *.&lt;domain&gt;</text>
+  <rect x="20" y="330" width="200" height="58" rx="10" class="b-in"/>
+  <text x="120" y="355" text-anchor="middle" font-weight="700">browsers</text>
+  <text x="120" y="375" text-anchor="middle" font-size="13" class="t-m">a sandbox's served port</text>
+  <rect x="300" y="20" width="400" height="92" rx="10" class="b-k8s"/>
+  <text x="500" y="46" text-anchor="middle" font-weight="700" class="t-k8s">Kubernetes API</text>
+  <text x="500" y="70" text-anchor="middle" font-size="13" class="t-2">Sandbox · HTTPCredential</text>
+  <text x="500" y="90" text-anchor="middle" font-size="13" class="t-2">SandboxNode · ImageBake · Secrets · Leases · Events</text>
+  <rect x="300" y="160" width="400" height="180" rx="10" class="b-cp"/>
+  <text x="500" y="185" text-anchor="middle" font-weight="700" class="t-cp">feos-controller-manager</text>
+  <text x="500" y="204" text-anchor="middle" font-size="12" class="t-m">two replicas · Services send calls and uplinks to the leader</text>
+  <rect x="316" y="216" width="118" height="108" rx="8" class="b-in"/>
+  <text x="375" y="240" text-anchor="middle" font-size="13" font-weight="600">the sandbox API</text>
+  <text x="375" y="260" text-anchor="middle" font-size="12" class="t-m">REST · MCP</text>
+  <text x="375" y="276" text-anchor="middle" font-size="12" class="t-m">port forward</text>
+  <text x="375" y="292" text-anchor="middle" font-size="12" class="t-m">served ports</text>
+  <rect x="441" y="216" width="118" height="108" rx="8" class="b-in"/>
+  <text x="500" y="240" text-anchor="middle" font-size="13" font-weight="600">controllers</text>
+  <text x="500" y="260" text-anchor="middle" font-size="12" class="t-m">place · sleep</text>
+  <text x="500" y="276" text-anchor="middle" font-size="12" class="t-m">wake · drain</text>
+  <text x="500" y="292" text-anchor="middle" font-size="12" class="t-m">bake · sweep</text>
+  <rect x="566" y="216" width="118" height="108" rx="8" class="b-in"/>
+  <text x="625" y="240" text-anchor="middle" font-size="13" font-weight="600">nodes' port</text>
+  <text x="625" y="260" text-anchor="middle" font-size="12" class="t-m">feos.fleet.v1</text>
+  <text x="625" y="276" text-anchor="middle" font-size="12" class="t-m">CA · sealing</text>
+  <text x="625" y="292" text-anchor="middle" font-size="12" class="t-m">records</text>
+  <rect x="760" y="160" width="220" height="180" rx="10" class="b-ext"/>
+  <text x="870" y="192" text-anchor="middle" font-weight="700" class="t-ext">S3 bucket</text>
+  <text x="870" y="220" text-anchor="middle" font-size="12" class="t-m">checkpoints: memory and disk</text>
+  <text x="870" y="240" text-anchor="middle" font-size="12" class="t-m">baked images</text>
+  <text x="870" y="268" text-anchor="middle" font-size="12" class="t-m">swept every 6 hours</text>
+  <rect x="20" y="410" width="960" height="160" rx="10" class="b-os"/>
+  <text x="500" y="436" text-anchor="middle" font-weight="700" class="t-os">workers · DaemonSet feos-node (FeOS)</text>
+  <g font-size="13">
+    <rect x="40" y="452" width="240" height="100" rx="8" class="b-in"/>
+    <text x="160" y="476" text-anchor="middle" font-weight="600">feosd · diskd</text>
+    <text x="160" y="498" text-anchor="middle" class="t-m" font-size="12">dial the control plane</text>
+    <text x="160" y="516" text-anchor="middle" class="t-m" font-size="12">resolver · nftables · records</text>
+    <text x="160" y="534" text-anchor="middle" class="t-m" font-size="12">disks on NVMe, tiered to S3</text>
+    <rect x="300" y="452" width="190" height="100" rx="8" class="b-in"/>
+    <text x="395" y="476" text-anchor="middle" font-weight="600">microVM</text>
+    <text x="395" y="498" text-anchor="middle" class="t-m" font-size="12">guest · container main</text>
+    <text x="395" y="516" text-anchor="middle" class="t-m" font-size="12">feos-authn beside it</text>
+    <rect x="510" y="452" width="190" height="100" rx="8" class="b-in"/>
+    <text x="605" y="476" text-anchor="middle" font-weight="600">microVM</text>
+    <text x="605" y="498" text-anchor="middle" class="t-m" font-size="12">another sandbox</text>
+    <rect x="720" y="452" width="240" height="100" rx="8" class="b-in" stroke-dasharray="5 4"/>
+    <text x="840" y="506" text-anchor="middle" class="t-m">…</text>
+  </g>
+  <path d="M220,57 L298,57" class="l" marker-end="url(#a)"/>
+  <path d="M220,153 L262,153 L262,250 L314,250" class="l" marker-end="url(#a)"/>
+  <text x="256" y="206" font-size="11" class="t-m" text-anchor="end">token</text>
+  <path d="M220,288 L314,288" class="l" marker-end="url(#a)"/>
+  <text x="252" y="304" text-anchor="middle" font-size="11" class="t-m">HTTP</text>
+  <path d="M120,330 L120,308" class="l" marker-end="url(#a)"/>
+  <text x="232" y="366" font-size="11" class="t-m">https://&lt;port&gt;--&lt;sandbox&gt;--&lt;namespace&gt;.&lt;domain&gt;</text>
+  <path d="M500,158 L500,114" class="l-k8s" marker-end="url(#a-k8s)"/>
+  <text x="510" y="141" font-size="11" class="t-k8s">watch · status · reviews</text>
+  <path d="M625,408 L625,326" class="l-os" marker-end="url(#a-os)"/>
+  <text x="634" y="382" font-size="11" class="t-os">nodes dial out, mTLS</text>
+  <path d="M870,408 L870,342" class="l" marker-end="url(#a)"/>
+  <text x="879" y="382" font-size="11" class="t-m">diskd</text>
+</svg>
+<figcaption><span class="fig-no">Fig. 1</span><b>Three ways in, one control plane, one kind of worker.</b> Objects go
+through the Kubernetes API, calls through the sandbox API, browsers through the gateway to a served port. An arrow points
+away from the side that opens the connection: the workers dial the control plane, never the other way round.</figcaption>
+</figure>
+<div class="tbl"><table>
+  <tr><th>Part</th><th>Runs as</th><th>Does</th></tr>
+  <tr><td><code>feos-controller-manager</code></td><td>Deployment, 2 replicas, <code>feos-system</code></td><td>Places sandboxes and drives their life on the workers, serves the sandbox API, the served ports and the mesh entrance, is the installation's CA, writes the records, sweeps the object store. It has no database: its state is the cluster's objects.</td></tr>
+  <tr><td><code>feos-node</code></td><td>DaemonSet on the sandbox pool, privileged, host network</td><td>FeOS itself, unchanged: <code>feosd</code> runs the microVMs and their network, <code>diskd</code> their disks. It has no Kubernetes client and knows nothing of sandboxes: it runs FeOS pods the control plane asks for.</td></tr>
+  <tr><td>Kubernetes API</td><td>the cluster's</td><td>Stores <code>Sandbox</code>, <code>HTTPCredential</code>, <code>SandboxNode</code> (a worker's record) and <code>ImageBake</code> (a baked image), Secrets, the leader's Lease, Events.</td></tr>
+  <tr><td>Admission</td><td>CRD validation and one ValidatingAdmissionPolicy; no webhook</td><td>Refuses a credential the creator may not use, sizes over 16 vCPUs or 64Gi, egress blocks in private ranges, changes of fixed fields.</td></tr>
+  <tr><td>Object store</td><td>one bucket, S3 or compatible</td><td>Checkpoints (disk and memory) and baked images, as content-addressed chunks. Only <code>diskd</code> talks to it.</td></tr>
+</table></div>
+<p class="prose">A sandbox is not a Kubernetes pod. The scheduler does not place it, the kubelet does not see it, the CNI
+does not carry it. Kubernetes is the interface; FeOS is the runtime.</p>
+</section>
+
+<section id="connections">
+<h2>Connections</h2>
+<figure>
+<svg viewBox="0 0 1000 420" role="img" aria-label="Connections between clients, the sandbox API, controllers, Kubernetes API and nodes">
+  <rect x="20" y="40" width="170" height="60" rx="10" class="b-in"/><text x="105" y="76" text-anchor="middle" font-weight="700">agent</text>
+  <rect x="20" y="320" width="170" height="60" rx="10" class="b-in"/><text x="105" y="356" text-anchor="middle" font-weight="700">browser</text>
+  <rect x="380" y="40" width="240" height="60" rx="10" class="b-k8s"/><text x="500" y="76" text-anchor="middle" font-weight="700" class="t-k8s">Kubernetes API</text>
+  <rect x="380" y="180" width="240" height="90" rx="10" class="b-cp"/><text x="500" y="210" text-anchor="middle" font-weight="700" class="t-cp">controller manager</text>
+  <text x="500" y="232" text-anchor="middle" font-size="12" class="t-m">:8443 sandbox API · :8090 served ports</text>
+  <text x="500" y="250" text-anchor="middle" font-size="12" class="t-m">:7443 nodes' port · :8444 entrance</text>
+  <rect x="790" y="180" width="190" height="90" rx="10" class="b-os"/><text x="885" y="218" text-anchor="middle" font-weight="700" class="t-os">feosd</text>
+  <text x="885" y="240" text-anchor="middle" font-size="12" class="t-m">on every worker</text>
+  <rect x="380" y="320" width="240" height="60" rx="10" class="b-ext"/><text x="500" y="356" text-anchor="middle" font-weight="700" class="t-ext">Gateway</text>
+  <rect x="790" y="320" width="190" height="60" rx="10" class="b-ext"/><text x="885" y="356" text-anchor="middle" font-weight="700" class="t-ext">S3</text>
+  <!-- agent → sandbox API -->
+  <path d="M190,70 L290,70 L290,225 L378,225" class="l" marker-end="url(#a)"/>
+  <text x="282" y="140" font-size="12" class="t-2" text-anchor="end">HTTPS :443 → :8443</text>
+  <text x="282" y="158" font-size="12" class="t-m" text-anchor="end">Bearer: a service account's token,</text>
+  <text x="282" y="174" font-size="12" class="t-m" text-anchor="end">audience sandbox.feos.neonephos.org</text>
+  <!-- cm → api -->
+  <path d="M500,178 L500,102" class="l-k8s" marker-end="url(#a-k8s)"/>
+  <text x="510" y="134" font-size="12" class="t-k8s">watches, status, Leases, Events,</text>
+  <text x="510" y="150" font-size="12" class="t-k8s">TokenReview, SubjectAccessReview</text>
+  <!-- node → cm -->
+  <path d="M788,205 L622,205" class="l-os" marker-end="url(#a-os)"/>
+  <text x="634" y="196" font-size="12" class="t-os">uplink: feos.fleet.v1</text>
+  <path d="M788,245 L622,245" class="l-os" marker-end="url(#a-os)"/>
+  <text x="634" y="263" font-size="12" class="t-os">node connection: feos.*</text>
+  <text x="634" y="286" font-size="11" class="t-m">mTLS, routed by ALPN</text>
+  <!-- browser → gateway → cm -->
+  <path d="M190,350 L378,350" class="l" marker-end="url(#a)"/>
+  <text x="200" y="340" font-size="12" class="t-2">HTTPS, WebSocket</text>
+  <path d="M500,318 L500,272" class="l" marker-end="url(#a)"/>
+  <text x="492" y="300" font-size="12" class="t-m" text-anchor="end">plain HTTP :80 → :8090</text>
+  <!-- node → s3 -->
+  <path d="M885,272 L885,318" class="l" marker-end="url(#a)"/>
+  <text x="877" y="304" font-size="12" class="t-m" text-anchor="end">diskd, S3 API</text>
+</svg>
+<figcaption><span class="fig-no">Fig. 2</span><b>A worker dials both of its connections.</b> On the uplink the worker
+is the client: it joins, renews its certificate, reports, and asks for its sandboxes' credentials. On the node connection
+the roles turn: the control plane calls the worker's APIs for pods, commands, tools and port forwards.</figcaption>
+</figure>
+<ul class="facts">
+  <li><b>One port for workers</b>, <code>:7443</code>, TLS 1.3 with a certificate on each side. A worker first dials the Service <code>feos-nodes</code>, learns every replica, keeps a node connection to each and its uplink at the leader. A replica that does not lead refuses the uplink.</li>
+  <li><b>Workers open no port for control.</b> Nothing in the cluster can connect to <code>feosd</code>.</li>
+  <li><b>The protocol is FeOS's own</b>, the one its nodes speak to any FeOS control plane. A version of FeOS is one commit: the worker image and the controller manager are built from it together.</li>
+  <li><b>Three Services select the leader:</b> <code>feos-sandbox-api</code> (443), <code>feos-served</code> (80, served ports behind the gateway) and <code>feos-entrance</code> (8444, the mesh). Metrics are on <code>:8080</code> of every replica.</li>
+</ul>
+</section>
+
+<section id="worker">
+<h2>On a worker</h2>
+<p class="prose">A sandbox worker is an ordinary node of the cluster with KVM and a local disk. The pod
+<code>feos-node</code> turns it into a FeOS node. Nothing is installed on the host.</p>
+<figure>
+<svg viewBox="0 0 1000 470" role="img" aria-label="Inside a worker: the feos-node pod with diskd and feosd, microVMs with guest and feos-authn, TAP and nftables">
+  <rect x="20" y="20" width="960" height="430" rx="12" class="b-ext"/>
+  <text x="40" y="46" font-weight="700" class="t-ext">worker: KVM, bare metal or nested · local NVMe at /var/lib/feos</text>
+  <rect x="40" y="62" width="300" height="370" rx="10" class="b-os"/>
+  <text x="190" y="88" text-anchor="middle" font-weight="700" class="t-os">pod feos-node</text>
+  <g font-size="13">
+    <rect x="58" y="102" width="264" height="44" rx="6" class="b-in"/><text x="190" y="129" text-anchor="middle">volume join: token, the CA's root</text>
+    <rect x="58" y="154" width="264" height="44" rx="6" class="b-in"/><text x="190" y="181" text-anchor="middle">init prepare: ublk_drv, versions</text>
+    <rect x="58" y="206" width="264" height="62" rx="6" class="b-in"/><text x="190" y="230" text-anchor="middle" font-weight="600">diskd (sidecar)</text>
+    <text x="190" y="250" text-anchor="middle" font-size="12" class="t-m">ublk disks, chunk cache, S3, snapshots</text>
+    <rect x="58" y="276" width="264" height="140" rx="6" class="b-in"/><text x="190" y="300" text-anchor="middle" font-weight="600">feosd</text>
+    <text x="190" y="322" text-anchor="middle" font-size="12" class="t-m">pods, microVMs, guests</text>
+    <text x="190" y="340" text-anchor="middle" font-size="12" class="t-m">TAP per pod, nftables, NAT</text>
+    <text x="190" y="358" text-anchor="middle" font-size="12" class="t-m">resolver: egress by name</text>
+    <text x="190" y="376" text-anchor="middle" font-size="12" class="t-m">traffic records</text>
+    <text x="190" y="394" text-anchor="middle" font-size="12" class="t-m">fleet client: uplink, node connections</text>
+  </g>
+  <rect x="380" y="62" width="580" height="370" rx="10" class="b-in"/>
+  <text x="670" y="88" text-anchor="middle" font-weight="700">a sandbox: one FeOS pod</text>
+  <rect x="400" y="104" width="300" height="230" rx="8" class="b-os"/>
+  <text x="550" y="128" text-anchor="middle" font-weight="700" class="t-os">microVM (Firecracker)</text>
+  <g font-size="13">
+    <rect x="418" y="142" width="264" height="48" rx="6" class="b-in"/><text x="550" y="164" text-anchor="middle" font-weight="600">guest: FeOS's guest agent</text>
+    <text x="550" y="181" text-anchor="middle" font-size="12" class="t-m">exec, files, tools over vsock</text>
+    <rect x="418" y="198" width="264" height="58" rx="6" class="b-in"/><text x="550" y="220" text-anchor="middle" font-weight="600">container "main"</text>
+    <text x="550" y="240" text-anchor="middle" font-size="12" class="t-m">its image; calls run here</text>
+    <rect x="418" y="264" width="264" height="56" rx="6" class="b-in"/><text x="550" y="286" text-anchor="middle" font-weight="600">disk</text>
+    <text x="550" y="304" text-anchor="middle" font-size="12" class="t-m">ublk from diskd: baked layer + writes</text>
+  </g>
+  <rect x="720" y="104" width="222" height="104" rx="8" class="b-cp"/>
+  <text x="831" y="128" text-anchor="middle" font-weight="700" class="t-cp">feos-authn</text>
+  <text x="831" y="150" text-anchor="middle" font-size="12" class="t-m">jailed process per sandbox</text>
+  <text x="831" y="168" text-anchor="middle" font-size="12" class="t-m">holds the unsealed credentials</text>
+  <text x="831" y="186" text-anchor="middle" font-size="12" class="t-m">reached at 169.254.169.1</text>
+  <rect x="720" y="222" width="222" height="112" rx="8" class="b-net"/>
+  <text x="831" y="246" text-anchor="middle" font-weight="700" class="t-net">network</text>
+  <text x="831" y="268" text-anchor="middle" font-size="12" class="t-m">TAP, IPv4 NAT, IPv6 /96</text>
+  <text x="831" y="286" text-anchor="middle" font-size="12" class="t-m">denied prefixes first</text>
+  <text x="831" y="304" text-anchor="middle" font-size="12" class="t-m">then the sandbox's group</text>
+  <text x="831" y="322" text-anchor="middle" font-size="12" class="t-m">MMDS at 169.254.169.254</text>
+  <text x="670" y="368" text-anchor="middle" font-size="13" class="t-2">Paused: a snapshot on the node's NVMe, no memory in use.</text>
+  <text x="670" y="390" text-anchor="middle" font-size="13" class="t-2">Hibernated: memory and disk in S3, nothing on the node.</text>
+  <text x="670" y="412" text-anchor="middle" font-size="13" class="t-2">Restored: memory comes back lazily while the sandbox runs.</text>
+</svg>
+<figcaption><span class="fig-no">Fig. 3</span><b>One pod per worker holds every sandbox on it.</b> The microVMs are
+processes of the <code>feosd</code> container. Each sandbox has its own <code>feos-authn</code> beside it, on the host
+side.</figcaption>
+</figure>
+<div class="tbl"><table>
+  <tr><th>Program</th><th>Does</th></tr>
+  <tr><td><code>feosd</code></td><td>The node agent. Starts each sandbox as a Firecracker microVM in a jail, snapshots and restores it, builds its network, and serves the control plane's calls over the connections it dialed.</td></tr>
+  <tr><td><code>diskd</code></td><td>The disk daemon. Serves every sandbox's disk as a block device (ublk) made of layers: the baked image below, the sandbox's own writes on top. Chunks live in a cache on the local disk with the object store behind it, so a disk can continue on another worker.</td></tr>
+  <tr><td>Firecracker</td><td>The hypervisor, one process per sandbox.</td></tr>
+  <tr><td><code>feos-guest</code></td><td>PID 1 inside the microVM. Runs the sandbox's one container, <code>main</code>, and serves exec, the file tools and port forwards to <code>feosd</code>.</td></tr>
+  <tr><td><code>feos-authn</code></td><td>One jailed process per sandbox, outside the microVM. Holds the sandbox's key and credentials and adds them to its HTTP requests.</td></tr>
+</table></div>
+<ul class="facts">
+  <li><b>Network.</b> Each sandbox has a TAP device as a routed link to its worker, an IPv6 address from the worker's own /96, and the worker's resolver as its only DNS. nftables rules per sandbox enforce its <code>egress</code>, after a deny list nothing opens: the cluster's ranges, private ranges, link-local. Egress by domain works through the resolver: only addresses it answered for an allowed name are let through. Traffic leaves by NAT from the worker's address. Workers are never each other's peers, so sandboxes cannot reach each other.</li>
+  <li><b>Memory.</b> The scheduler keeps room for sandboxes through the requests of the <code>feosd</code> container. The control plane books sandboxes against 60 % of the memory a worker reports.</li>
+  <li><b>A rollout of <code>feos-node</code></b> suspends the worker's running sandboxes to its disk and resumes them under the new pod, one worker at a time.</li>
+</ul>
+</section>
+
+<section id="life">
+<h2>A sandbox's life</h2>
+<div class="tbl"><table>
+  <tr><th>Step</th><th>What happens</th></tr>
+  <tr><td>Create</td><td>The leader resolves the spec once (defaults, the image's digest, a pod ID), asks the registry whether the sandbox's pull secrets may pull the image, picks a worker and has it make the pod. The status is written with the transition.</td></tr>
+  <tr><td>Image</td><td>The first sandbox of an image pulls and unpacks it inside the guest; the worker then seals the result as a baked layer in the object store (<code>ImageBake</code>). Every later sandbox of that digest starts on the layer, on any worker, and pulls nothing. The pull secret stays in the control plane; the worker gets a short-lived registry token.</td></tr>
+  <tr><td>Pause</td><td>After <code>pauseAfter</code>, Firecracker writes a snapshot to the worker's disk and exits. The memory is free; the sandbox keeps its booking on the worker, so a resume always fits.</td></tr>
+  <tr><td>Hibernate</td><td>After <code>hibernateAfter</code>, disk and memory go to the object store as a checkpoint; only chunks the store lacks are uploaded. The worker holds nothing of the sandbox any more.</td></tr>
+  <tr><td>Restore</td><td>A call places the sandbox anew, on its old worker if possible. The guest starts at once and its memory is fetched lazily behind it. If the worker does not match the snapshot (Firecracker version, CPU model, host kernel), the sandbox boots from its disk instead: files intact, processes gone, <code>MemoryRestored</code> false.</td></tr>
+  <tr><td>Expire, delete</td><td>The checkpoint becomes garbage. The sweep, every 6 hours, deletes from the object store what no sandbox, bake or worker needs and is older than a day.</td></tr>
+</table></div>
+<ul class="facts">
+  <li><b>Placement</b> is the leader's alone, so it needs no lock: the worker with the most free memory that fits, among workers that are connected, reported within 45 seconds and are not draining. vCPUs and disk are not counted. No room: the sandbox stays <code>Pending</code> with <code>NoCapacity</code> and is tried again every 15 seconds. Nothing adds workers.</li>
+  <li><b>The last use is kept in the leader's memory</b> and written only with the transition it leads to. No call writes an object: a call leaves an Event, at a bounded rate.</li>
+  <li><b>A cordoned worker drains:</b> its sandboxes are hibernated at once and come back elsewhere with their next call.</li>
+  <li><b>A worker that is gone</b> (no report for 2 minutes, or its node object deleted): its sandboxes with a checkpoint are restored elsewhere, as they were at that checkpoint; those without are <code>Lost</code>.</li>
+</ul>
+</section>
+
+<section id="call">
+<h2>A call's path</h2>
+<figure>
+<svg class="seq" viewBox="0 0 1000 330" role="img" aria-label="Sequence of a tool call">
+  <g font-size="13" font-weight="700" text-anchor="middle">
+    <text x="90" y="30">agent</text><text x="330" y="30" class="t-cp">sandbox API (leader)</text>
+    <text x="560" y="30" class="t-k8s">Kubernetes API</text><text x="800" y="30" class="t-os">node → guest</text>
+  </g>
+  <g class="l dash"><path d="M90,40 L90,320"/><path d="M330,40 L330,320"/><path d="M560,40 L560,320"/><path d="M800,40 L800,320"/></g>
+  <g font-size="12">
+    <text x="100" y="56" class="t-2">POST …/exec · MCP tools/call</text>
+    <text x="340" y="86" class="t-k8s">TokenReview (kept 30 s)</text>
+    <text x="340" y="116" class="t-k8s">SubjectAccessReview (kept 10 s)</text>
+    <text x="340" y="150" class="t-cp">the call counts from here: the sandbox is not paused under it</text>
+    <text x="340" y="174" class="t-os">wake · Paused: ResumePod · Hibernated: RestorePod by the controller</text>
+    <text x="340" y="214" class="t-os">bash: ContainerService.Exec in "main" · files, processes: ToolService</text>
+    <text x="630" y="244" class="t-os">output, exit code</text>
+    <text x="100" y="274" class="t-2">200 {exitCode, output}</text>
+    <text x="340" y="308" class="t-m">a JSON line and a ToolCall event; the idle times start again</text>
+    <path d="M90,62 L326,62" class="l" marker-end="url(#a)"/>
+    <path d="M330,92 L556,92" class="l-k8s" marker-end="url(#a-k8s)"/>
+    <path d="M330,122 L556,122" class="l-k8s" marker-end="url(#a-k8s)"/>
+    <path d="M330,180 L796,180" class="l-os" marker-end="url(#a-os)"/>
+    <path d="M330,220 L796,220" class="l-os" marker-end="url(#a-os)"/>
+    <path d="M796,250 L334,250" class="l-os" marker-end="url(#a-os)"/>
+    <path d="M326,280 L94,280" class="l" marker-end="url(#a)"/>
+  </g>
+</svg>
+<figcaption><span class="fig-no">Fig. 4</span><b>A call changes no object.</b></figcaption>
+</figure>
+<ul class="facts">
+  <li><b>Who and whether.</b> The sandbox API has the cluster review the token (TokenReview) and the right (SubjectAccessReview on a subresource of <code>sandboxes</code>), and keeps the answers for 30 and 10 seconds.</li>
+  <li><b>Wake.</b> It resumes or restores the sandbox if it sleeps, and waits up to 3 minutes for it.</li>
+  <li><b>Run.</b> It calls the tool on the worker over the node connection; the worker hands it to the guest. The tools are FeOS's own, the same as in its other control plane.</li>
+  <li><b>Record.</b> One JSON line, one Event, one metric. The output goes to the caller only.</li>
+</ul>
+</section>
+
+<section id="secrets">
+<h2>Credentials and certificates</h2>
+<ul class="facts">
+  <li><b>The CA.</b> The control plane is the installation's certificate authority. Its key is a Secret in <code>feos-system</code>, made by the first replica; its root is published as the ConfigMap <code>feos-sandboxes-ca</code> in every namespace. It signs the workers' certificates (a day), the sandboxes' (an hour) and the sandbox API's own.</li>
+  <li><b>A worker joins as its pod.</b> <code>feos-node</code> presents its pod's projected service account token (audience <code>feos-join</code>). The control plane has the cluster review it; the review names the Kubernetes node the pod is bound to, and the worker is that node or nothing. There are no join tokens to hand out, and a replaced worker joins when its pod starts.</li>
+  <li><b>A secret's way.</b> When a sandbox starts or wakes, its worker asks for its credentials. The control plane reads the Secrets from the API, encrypts them (HPKE) to a key that this run of the sandbox's <code>feos-authn</code> made, and the worker passes on what it cannot open. A worker gets credentials only for sandboxes the status places on it.</li>
+  <li><b>What the cluster's admin can do.</b> Whoever reads Secrets in <code>feos-system</code> holds the CA's key. The boundary FeOS keeps is the one around a sandbox, not one against the cluster's owner.</li>
+</ul>
+<figure>
+<svg class="seq" viewBox="0 0 1000 250" role="img" aria-label="A node joins as its pod">
+  <g font-size="13" font-weight="700" text-anchor="middle">
+    <text x="110" y="28" class="t-k8s">kubelet</text><text x="360" y="28" class="t-os">feosd</text>
+    <text x="640" y="28" class="t-cp">controller (leader)</text><text x="890" y="28" class="t-k8s">Kubernetes API</text>
+  </g>
+  <g class="l dash"><path d="M110,38 L110,240"/><path d="M360,38 L360,240"/><path d="M640,38 L640,240"/><path d="M890,38 L890,240"/></g>
+  <g font-size="12">
+    <text x="120" y="54" class="t-k8s">projected token (feos-join), 1 h</text>
+    <text x="370" y="84" class="t-os">root from the ConfigMap → pin</text>
+    <text x="370" y="104" class="t-os">Join {token, name, CSR}</text>
+    <text x="650" y="132" class="t-k8s">TokenReview</text>
+    <text x="650" y="178" class="t-k8s">feos-system:feos-node, node-name</text>
+    <text x="628" y="200" class="t-os" text-anchor="end">certificate, the replicas</text>
+    <text x="370" y="232" class="t-m">then JoinMesh: its /96</text>
+    <path d="M110,60 L356,60" class="l-k8s" marker-end="url(#a-k8s)"/>
+    <path d="M360,110 L636,110" class="l-os" marker-end="url(#a-os)"/>
+    <path d="M640,138 L886,138" class="l-k8s" marker-end="url(#a-k8s)"/>
+    <path d="M886,160 L644,160" class="l-k8s" marker-end="url(#a-k8s)"/>
+    <path d="M636,206 L364,206" class="l-os" marker-end="url(#a-os)"/>
+  </g>
+</svg>
+<figcaption><span class="fig-no">Fig. 5</span><b>The cluster vouches for the worker.</b></figcaption>
+</figure>
+</section>
+
+<section id="leader">
+<h2>Leader and failover</h2>
+<p class="prose">Both replicas accept the workers' connections, so a new leader finds them already there. Everything
+that decides or serves callers runs on the leader, which labels its own pod
+<code>sandbox.feos.neonephos.org/leader: "true"</code>; the Services select that label.</p>
+<div class="tbl"><table>
+  <tr><th>Part</th><th>Runs on</th></tr>
+  <tr><td>Workers' port, join and certificate renewal</td><td>every replica</td></tr>
+  <tr><td>Sandbox controller: placement, idle times, drains, lost workers</td><td>leader</td></tr>
+  <tr><td>Sandbox API, served ports, entrance</td><td>leader</td></tr>
+  <tr><td>Workers' reports, records, the sweep, publishing the CA's root</td><td>leader</td></tr>
+</table></div>
+<ul class="facts">
+  <li><b>A failover takes seconds.</b> Calls in flight break; sandboxes run on. What is lost is what the old leader held in memory: seconds of idle time.</li>
+  <li><b>All replicas down:</b> no calls, no new sandboxes, no pauses. Running sandboxes keep running.</li>
+  <li><b>A backup</b> of the cluster's etcd and the bucket together is a backup of every sandbox.</li>
+</ul>
+</section>
+
+<section id="numbers">
+<h2>Numbers</h2>
+<div class="times">
+  <div class="time"><div class="v">≈ 0.5 s</div><div class="k">create until the first command runs, baked image, bare metal</div></div>
+  <div class="time"><div class="v">1.6–2.6 s</div><div class="k">the same on workers with nested virtualization</div></div>
+  <div class="time"><div class="v">≈ 1 s</div><div class="k">a call to a hibernated sandbox, processes alive</div></div>
+  <div class="time"><div class="v">2–8 s</div><div class="k">a hibernation's upload, 190 to 660 MiB of memory</div></div>
+  <div class="time"><div class="v">44 s → 5 s</div><div class="k">an 831 MB image: the first sandbox, which bakes it, and every one after</div></div>
+  <div class="time"><div class="v">6 s</div><div class="k">until another replica leads</div></div>
+</div>
+<p class="prose">Measured on reference installations; they say what the design costs, not what yours will show. The
+start, step by step: <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/misc/2026-12-11-sandbox-startup.md">docs/misc/2026-12-11-sandbox-startup.md</a>.</p>
+</section>
+
+<section id="more">
+<h2>Going deeper</h2>
+<div class="tbl"><table>
+  <tr><th>Question</th><th>Read</th></tr>
+  <tr><td>Why it is built this way, and what was considered instead</td><td><a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md">ADR 0070</a> (the control plane), <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a> (identity and mesh), <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a> (output)</td></tr>
+  <tr><td>The node: feosd, the pods' network, feos-authn, suspend on stop</td><td><a href="https://github.com/gardenlinux/FeOS/blob/master/docs/architecture/node.md">docs/architecture/node.md</a></td></tr>
+  <tr><td>Disks, layers, chunks, checkpoints</td><td><a href="https://github.com/gardenlinux/FeOS/blob/master/docs/architecture/disk.md">docs/architecture/disk.md</a></td></tr>
+  <tr><td>The guest and the tools</td><td><a href="https://github.com/gardenlinux/FeOS/blob/master/docs/architecture/guest.md">docs/architecture/guest.md</a></td></tr>
+</table></div>
+<h3>Where the code differs from ADR 0070</h3>
+<div class="tbl"><table>
+  <tr><th>Decided</th><th>Built</th></tr>
+  <tr><td>Every replica serves calls</td><td>The sandbox API, the served ports and the entrance are at the leader.</td></tr>
+  <tr><td>A drain restores running sandboxes elsewhere and is held by a guard pod</td><td>A cordon hibernates the worker's sandboxes; each comes back with its next call. Nothing holds the drain.</td></tr>
+  <tr><td>Egress changes in place</td><td>Egress is fixed with the sandbox.</td></tr>
+  <tr><td>An environment variable from a Secret; OAuth and client certificates for credentials</td><td>Plain values only; a bearer token, headers, basic, or the sandbox's identity.</td></tr>
+  <tr><td>Records on the workers' own output</td><td>The leader streams them from every worker and writes them to its own output.</td></tr>
+</table></div>
+</section>
+
+<nav class="pager"><a href="api.html">← API reference</a><a href="operations.html">Operations →</a></nav>
+
+<footer>These pages are <code>kubernetes/docs/architecture/</code> in
+<a href="https://github.com/gardenlinux/FeOS">FeOS</a>; <code>feos-admin</code> serves them at <code>/docs/</code>. Why it is
+built this way: <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md">ADR 0070</a>,
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a> and
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a>; what is still open: the
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/BACKLOG.md">BACKLOG</a>.</footer>
+</div>
+<script src="theme.js"></script>
+</body>
+</html>

@@ -17,8 +17,8 @@
 <div class="wrap">
 <header class="top sub">
   <button class="theme" type="button" id="theme">Light</button>
-  <nav class="site"><a href="index.html">Overview</a><a href="sandboxes.html">Sandboxes</a><a href="network.html">Network and mesh</a><a href="credentials.html">Credentials and rights</a><a href="records.html">Records and logs</a><a href="operations.html">Operations</a><a href="api.html" aria-current="page">API reference</a></nav>
-  <p class="eyebrow">Architecture · FeOS sandboxes on Kubernetes</p>
+  <nav class="site"><a href="index.html">Start</a><a href="guide.html">Using sandboxes</a><a href="network.html">Network and credentials</a><a href="mesh.html">Service mesh</a><a href="api.html" aria-current="page">API reference</a><a href="architecture.html">Architecture</a><a href="operations.html">Operations</a></nav>
+  <p class="eyebrow">FeOS sandboxes on Kubernetes</p>
   <h1>API reference</h1>
   <p class="lede">The two APIs, field by field and route by route: the cluster's API says what a sandbox is, the sandbox API does things in it, over REST and MCP.</p>
   <nav class="toc"><a href="#two">Two APIs</a>
@@ -39,52 +39,9 @@
 <!-- ============================================================ -->
 <section id="two">
 <h2>Two APIs</h2>
-<p class="prose">A client makes, changes and deletes sandboxes at the cluster's API, under the cluster's RBAC, like any
-other object. It calls them at the sandbox API, with a service account's token, which asks the cluster who the token is
-and whether it may, wakes the sandbox if it sleeps, and carries the call to the sandbox's node. Nothing else is an API:
-the admin panel and the <code>kubectl</code> plugin use these two as any agent's harness would.</p>
-<figure>
-<svg viewBox="0 0 1000 330" role="img" aria-label="A client uses the Kubernetes API for objects and the sandbox API for calls">
-  <g font-size="13" text-anchor="middle">
-    <rect x="20" y="120" width="160" height="90" rx="10" class="b-in"/><text x="100" y="152" font-weight="700">client</text><text x="100" y="174" font-size="12" class="t-m">a harness, kubectl,</text><text x="100" y="190" font-size="12" class="t-m">the admin panel</text>
-    <rect x="420" y="20" width="280" height="96" rx="10" class="b-k8s"/><text x="560" y="48" font-weight="700" class="t-k8s">Kubernetes API</text><text x="560" y="70" font-size="12" class="t-m">Sandbox · HTTPCredential</text><text x="560" y="88" font-size="12" class="t-m">RBAC, admission policies, quotas</text><text x="560" y="104" font-size="12" class="t-m">TokenReview, SubjectAccessReview</text>
-    <rect x="420" y="214" width="280" height="96" rx="10" class="b-cp"/><text x="560" y="242" font-weight="700" class="t-cp">sandbox API</text><text x="560" y="264" font-size="12" class="t-m mono">feos-sandbox-api.feos-system.svc:443</text><text x="560" y="282" font-size="12" class="t-m">REST · MCP · ports</text><text x="560" y="298" font-size="12" class="t-m">wakes the sandbox for the call</text>
-    <rect x="770" y="214" width="210" height="96" rx="10" class="b-os"/><text x="875" y="242" font-weight="700" class="t-os">the sandbox's node</text><text x="875" y="264" font-size="12" class="t-m">feosd → the microVM</text><text x="875" y="282" font-size="12" class="t-m">tools in the main container</text>
-    <rect x="770" y="20" width="210" height="96" rx="10" class="b-cp"/><text x="875" y="48" font-weight="700" class="t-cp">the controller</text><text x="875" y="70" font-size="12" class="t-m">reconciles the objects:</text><text x="875" y="88" font-size="12" class="t-m">places, pauses, hibernates,</text><text x="875" y="104" font-size="12" class="t-m">restores, deletes</text>
-  </g>
-  <path d="M180,145 L210,145 L210,68 L416,68" class="l-k8s" marker-end="url(#a-k8s)"/>
-  <text x="222" y="42" font-size="12" class="t-k8s">objects: create, get,</text>
-  <text x="222" y="58" font-size="12" class="t-k8s">watch, update, delete</text>
-  <path d="M180,185 L210,185 L210,262 L416,262" class="l-cp" marker-end="url(#a-cp)"/>
-  <text x="222" y="236" font-size="12" class="t-cp">calls, with a service</text>
-  <text x="222" y="252" font-size="12" class="t-cp">account's token</text>
-  <path d="M520,214 L520,120" class="l-k8s dash" marker-end="url(#a-k8s)"/>
-  <text x="530" y="170" font-size="12" class="t-k8s">who, and may they?</text>
-  <path d="M700,68 L766,68" class="l-k8s" marker-end="url(#a-k8s)"/>
-  <text x="712" y="60" font-size="12" class="t-k8s">watch</text>
-  <path d="M700,262 L766,262" class="l-os" marker-end="url(#a-os)"/>
-  <text x="708" y="254" font-size="12" class="t-os">gRPC</text>
-  <path d="M875,116 L875,210" class="l-cp dash" marker-end="url(#a-cp)"/>
-  <text x="885" y="168" font-size="12" class="t-cp">places, wakes</text>
-</svg>
-<figcaption><span class="fig-no">Fig. 1</span><b>Objects at the cluster's API, calls at the sandbox API.</b> A sandbox is made by
-writing a Sandbox object; the controller places it on a node. A call names the sandbox by namespace and name; the sandbox
-API admits it with a TokenReview and a SubjectAccessReview for a subresource of <code>sandboxes</code>
-(<code>exec</code>, <code>files</code>, <code>portforward</code>, <code>expose</code>), so the cluster's RBAC decides
-both.</figcaption>
-</figure>
-<p class="prose">The smallest way through, from a person's machine with a kubeconfig:</p>
-<pre><code><span class="c"># a sandbox: an image, nothing else</span>
-kubectl apply -f - &lt;&lt;'YAML'
-apiVersion: sandbox.feos.neonephos.org/v1alpha1
-kind: Sandbox
-metadata: { name: demo, namespace: agents }
-spec: { image: python:3.13-slim }
-YAML
-kubectl -n agents get sbx demo            <span class="c"># Phase Running within seconds</span>
-
-<span class="c"># a call, as the service account "agent" of the namespace</span>
-kubectl sandbox exec demo -n agents -- python3 --version</code></pre>
+<p class="prose">Sandboxes are made, changed and deleted at the cluster's API, as the kinds below. They are used at the
+<a href="#sandbox-api">sandbox API</a>, with a service account's token. How to use both from an application is on
+<a href="guide.html">Using sandboxes</a>; this page is the reference: every field, route, tool and error.</p>
 </section>
 
 <!-- ============================================================ -->
@@ -364,7 +321,7 @@ which keeps the sandboxes' last use in memory; a failover moves it with the lead
   <li><b>Who.</b> <code>Authorization: Bearer &lt;token&gt;</code>, a service account's token for the audience <code>sandbox.feos.neonephos.org</code>, checked by a TokenReview. A projected token in a pod, or <code>kubectl create token agent --audience sandbox.feos.neonephos.org</code>. It takes no person's credentials: a person calls as a service account of the namespace.</li>
   <li><b>May they.</b> A SubjectAccessReview for the sandbox's subresource and verb the route needs (table below). Answers are kept briefly: who a token is for 30 s, a right for 10 s.</li>
   <li><b>Wake.</b> A call to a paused or hibernated sandbox wakes it first and waits up to 3 minutes; a pending one is waited for. A sandbox is never paused while a call runs, and the call counts as use.</li>
-  <li><b>Recorded.</b> Every call is a JSON line on the controller's stdout (<code>kind: call</code>, caller, namespace, sandbox, tool, arguments cut at 512 bytes, duration, exit code or error), a <code>ToolCall</code> Event of the Sandbox and a metric; see <a href="records.html#output">Output and logs</a>.</li>
+  <li><b>Recorded.</b> Every call is a JSON line on the controller's stdout (<code>kind: call</code>, caller, namespace, sandbox, tool, arguments cut at 512 bytes, duration, exit code or error), a <code>ToolCall</code> Event of the Sandbox and a metric; see <a href="operations.html#observe">Operations</a>.</li>
 </ul>
 <pre><code><span class="c"># in a pod of the namespace, with a projected token for the sandbox API's audience</span>
 TOKEN=$(cat /var/run/secrets/feos/token)
@@ -411,7 +368,7 @@ after its tool: its parameters with their types and defaults, its body, its answ
 </table></div>
 <p class="prose">Outside a sandbox's prefix the sandbox API serves <code>GET /v1/tools</code>, the tools' names, descriptions
 and JSON schemas without a token, <code>GET /healthz</code>, and, for the installation's sink only,
-<code>POST /v1/service-certificates</code> (<a href="records.html#output">Output and logs</a>).</p>
+<code>POST /v1/service-certificates</code> (<a href="operations.html#observe">Operations</a>).</p>
 
 <h3>The answer</h3>
 <p class="prose">A tool that ran answers <code>200</code>, whatever its exit code: a failing command is an answer, not an
@@ -494,7 +451,7 @@ API and FeOS's port forward to the sandbox's loopback, so a server in it listens
 </table></div>
 <p class="prose">Where a port is served is in <code>status.endpoints.ports</code>; the condition <code>PortsServed</code>
 says whether it is. How a cluster's gateway and a service mesh are wired to <code>feos-served</code> and
-<code>feos-entrance</code> is on <a href="network.html#served">Network and mesh</a>.</p>
+<code>feos-entrance</code> is on <a href="operations.html#settings">Operations</a> and <a href="mesh.html#setup">Service mesh</a>.</p>
 </section>
 
 <!-- ============================================================ -->
@@ -533,15 +490,14 @@ kubectl sandbox port-forward agent-1 8080:3000 -n agents</code></pre>
 <code>exec</code> exits with the command's exit code.</p>
 </section>
 
-<nav class="pager"><a href="operations.html">← Running an installation</a><span></span></nav>
+<nav class="pager"><a href="mesh.html">← Service mesh</a><a href="architecture.html">Architecture →</a></nav>
 
 <footer>These pages are <code>kubernetes/docs/architecture/</code> in
-<a href="https://github.com/gardenlinux/FeOS">FeOS</a>; <code>feos-admin</code> serves them at <code>/docs/</code>. The
-decisions are <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md">ADR 0070</a>,
-<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a>
-and <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a>
-among <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/README.md">FeOS's ADRs</a>, their open
-questions in the <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/BACKLOG.md">BACKLOG</a>.</footer>
+<a href="https://github.com/gardenlinux/FeOS">FeOS</a>; <code>feos-admin</code> serves them at <code>/docs/</code>. Why it is
+built this way: <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md">ADR 0070</a>,
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a> and
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a>; what is still open: the
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/BACKLOG.md">BACKLOG</a>.</footer>
 </div>
 <script src="theme.js"></script>
 </body>

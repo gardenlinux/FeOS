@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service mesh · FeOS sandboxes on Kubernetes</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<svg class="defs" aria-hidden="true"><defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-cp" class="m-cp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-os" class="m-os" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-k8s" class="m-k8s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-net" class="m-net" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+</defs></svg>
+<div class="wrap">
+<header class="top sub">
+  <button class="theme" type="button" id="theme">Light</button>
+  <nav class="site"><a href="index.html">Start</a><a href="guide.html">Using sandboxes</a><a href="network.html">Network and credentials</a><a href="mesh.html" aria-current="page">Service mesh</a><a href="api.html">API reference</a><a href="architecture.html">Architecture</a><a href="operations.html">Operations</a></nav>
+  <p class="eyebrow">FeOS sandboxes on Kubernetes</p>
+  <h1>Service mesh</h1>
+  <p class="lede">Every sandbox has a certificate with a SPIFFE ID. With it a sandbox calls services of a mesh such as Istio, and services of the mesh call a sandbox, each side deciding by the other's identity. You need this page only if your cluster runs a mesh.</p>
+  <nav class="toc"><a href="#identity">Identity</a>
+    <a href="#setup">Set up, once</a>
+    <a href="#out">A sandbox calls a service</a>
+    <a href="#in">A service calls a sandbox</a>
+    <a href="#gateway">Through an ingress gateway</a>
+    <a href="#limits">Limits</a></nav>
+</header>
+
+<section id="identity">
+<h2>Identity</h2>
+<pre><code>spiffe://&lt;trust domain&gt;/ns/&lt;namespace&gt;/sandbox/&lt;identity&gt;</code></pre>
+<ul class="facts">
+  <li><b><code>spec.identity</code></b> is a DNS label, fixed when the sandbox is made; left out, it is the sandbox's name. Sandboxes with generated names that state the same identity are one caller to a policy. <code>status.identity</code> shows the ID.</li>
+  <li><b>The trust domain</b> is the installation's own (<code>--trust-domain</code>, <code>sandboxes.feos.internal</code> by default), never the cluster's or the mesh's: a sandbox is not a pod and does not read as one.</li>
+  <li><b>The key stays on the worker</b>, with the process that holds the sandbox's credentials. The certificate is signed by the installation's CA and lives an hour.</li>
+  <li><b>Two CAs that trust each other's roots.</b> The mesh trusts FeOS's root, FeOS is given the mesh's roots. Neither signs for the other. No proxy of the mesh runs in or beside a sandbox, and no object of the mesh is made per sandbox.</li>
+</ul>
+<figure>
+<svg viewBox="0 0 1000 330" role="img" aria-label="Paths between the mesh and a sandbox">
+  <g font-size="13" text-anchor="middle">
+    <rect x="20" y="30" width="200" height="76" rx="10" class="b-k8s"/><text x="120" y="58" font-weight="700" class="t-k8s">client pod</text><text x="120" y="78" font-size="12" class="t-m">app → its sidecar</text><text x="120" y="94" font-size="12" class="t-m mono">…/ns/shop/sa/web</text>
+    <rect x="20" y="130" width="200" height="76" rx="10" class="b-k8s"/><text x="120" y="158" font-weight="700" class="t-k8s">ingress gateway</text><text x="120" y="178" font-size="12" class="t-m">Gateway, VirtualService,</text><text x="120" y="194" font-size="12" class="t-m">a Host rewrite</text>
+    <rect x="370" y="60" width="220" height="120" rx="10" class="b-cp"/><text x="480" y="90" font-weight="700" class="t-cp">the entrance</text><text x="480" y="110" font-size="12" class="t-m mono">feos-entrance:8444</text><text x="480" y="130" font-size="12" class="t-m">client ID among the port's</text><text x="480" y="146" font-size="12" class="t-m">clients? else 403, no wake</text><text x="480" y="164" font-size="12" class="t-m">sets X-Forwarded-Client-Cert</text>
+    <rect x="760" y="60" width="220" height="120" rx="10" class="b-os"/><text x="870" y="90" font-weight="700" class="t-os">sandbox agent-1</text><text x="870" y="110" font-size="12" class="t-m">woken for the request</text><text x="870" y="130" font-size="12" class="t-m mono">127.0.0.1:3000</text><text x="870" y="150" font-size="12" class="t-m">over FeOS's port forward</text>
+    <rect x="760" y="240" width="220" height="70" rx="10" class="b-os"/><text x="870" y="266" font-weight="700" class="t-os">the node, feos-authn</text><text x="870" y="286" font-size="12" class="t-m">the sandbox's certificate</text>
+    <rect x="370" y="240" width="220" height="70" rx="10" class="b-k8s"/><text x="480" y="266" font-weight="700" class="t-k8s">service orders</text><text x="480" y="286" font-size="12" class="t-m">its sidecar, its policy</text>
+  </g>
+  <path d="M220,68 L366,95" class="l-k8s" marker-end="url(#a-k8s)"/>
+  <text x="232" y="56" font-size="11.5" class="t-k8s">mTLS, ISTIO_MUTUAL</text>
+  <path d="M220,168 L366,145" class="l-k8s" marker-end="url(#a-k8s)"/>
+  <text x="232" y="190" font-size="11.5" class="t-k8s">mTLS as the gateway</text>
+  <path d="M590,120 L756,120" class="l-os" marker-end="url(#a-os)"/>
+  <text x="600" y="112" font-size="11.5" class="t-os">HTTP, a pipe</text>
+  <path d="M870,180 L870,236" class="l-os" marker-end="url(#a-os)"/>
+  <text x="880" y="214" font-size="11.5" class="t-os">http://orders/</text>
+  <path d="M760,275 L594,275" class="l-os" marker-end="url(#a-os)"/>
+  <text x="600" y="267" font-size="11.5" class="t-os">mTLS, the sandbox's ID</text>
+</svg>
+<figcaption><span class="fig-no">Fig. 1</span><b>In through the entrance, out through the worker.</b> A client of the
+mesh reaches a sandbox's port at the entrance, a service of the control plane, with its own workload certificate. A
+sandbox reaches a service of the mesh through its worker, which presents the sandbox's certificate.</figcaption>
+</figure>
+</section>
+
+<section id="setup">
+<h2>Set up, once</h2>
+<p class="prose">The mesh's owner and the installation's operator exchange roots. The examples are for Istio in sidecar
+mode, with <code>sandboxes.feos.internal</code> as FeOS's trust domain and <code>cluster.local</code> as the mesh's. FeOS
+writes none of the mesh's objects.</p>
+<figure>
+<svg viewBox="0 0 1000 320" role="img" aria-label="FeOS and Istio exchange their roots">
+  <g font-size="13" text-anchor="middle">
+    <rect x="20" y="20" width="400" height="280" rx="12" class="b-cp" fill-opacity=".35"/>
+    <text x="40" y="46" text-anchor="start" font-weight="700" class="t-cp">FeOS installation</text>
+    <text x="40" y="66" text-anchor="start" font-size="12" class="t-m mono">trust domain sandboxes.feos.internal</text>
+    <rect x="40" y="82" width="360" height="54" rx="8" class="b-cp"/><text x="220" y="105" font-weight="700">its CA: P-256 root and issuer</text><text x="220" y="124" font-size="12" class="t-m">Secret feos-system/feos-ca</text>
+    <rect x="40" y="150" width="170" height="130" rx="8" class="b-in"/><text x="125" y="186" font-size="12" font-weight="700">issues</text><text x="125" y="206" font-size="12" class="t-m">every sandbox's ID</text><text x="125" y="224" font-size="12" class="t-m">and the sandbox API's,</text><text x="125" y="242" font-size="12" class="t-m">P-256 for Istio</text>
+    <rect x="230" y="150" width="170" height="58" rx="8" class="b-in"/><text x="315" y="174" font-size="12" class="t-m">publishes</text><text x="315" y="194" font-size="12" class="mono">feos-sandboxes-ca</text>
+    <rect x="230" y="222" width="170" height="58" rx="8" class="b-in"/><text x="315" y="246" font-size="12" class="t-m">checks the mesh by</text><text x="315" y="266" font-size="12" class="mono">--peer-roots</text>
+    <rect x="580" y="20" width="400" height="280" rx="12" class="b-k8s" fill-opacity=".35"/>
+    <text x="600" y="46" text-anchor="start" font-weight="700" class="t-k8s">Istio</text>
+    <text x="600" y="66" text-anchor="start" font-size="12" class="t-m mono">trust domain cluster.local</text>
+    <rect x="600" y="82" width="360" height="54" rx="8" class="b-k8s"/><text x="780" y="105" font-weight="700">istiod's CA</text><text x="780" y="124" font-size="12" class="t-m">its own root or a plug-in one, RSA</text>
+    <rect x="600" y="150" width="170" height="58" rx="8" class="b-in"/><text x="685" y="174" font-size="12" class="t-m">anchors it in meshConfig</text><text x="685" y="194" font-size="12" class="mono">caCertificates</text>
+    <rect x="600" y="222" width="170" height="58" rx="8" class="b-in"/><text x="685" y="246" font-size="12" class="t-m">publishes</text><text x="685" y="266" font-size="12" class="mono">istio-ca-root-cert</text>
+    <rect x="790" y="150" width="170" height="130" rx="8" class="b-in"/><text x="875" y="186" font-size="12" font-weight="700">issues</text><text x="875" y="206" font-size="12" class="t-m">every workload's ID,</text><text x="875" y="224" font-size="12" class="t-m mono">…/ns/&lt;ns&gt;/sa/&lt;sa&gt;</text><text x="875" y="242" font-size="12" class="t-m">to its sidecar</text>
+  </g>
+  <path d="M400,179 L596,179" class="l-cp" marker-end="url(#a-cp)"/>
+  <text x="410" y="170" font-size="11.5" class="t-cp">ca.crt, into istiod's values</text>
+  <path d="M600,251 L404,251" class="l-k8s" marker-end="url(#a-k8s)"/>
+  <text x="414" y="242" font-size="11.5" class="t-k8s">root-cert.pem, watched</text>
+</svg>
+<figcaption><span class="fig-no">Fig. 2</span><b>Each side checks the other's certificates against the other's roots.</b></figcaption>
+</figure>
+<pre><code><span class="c"># istiod's Helm values: FeOS's root becomes a trust anchor of the mesh</span>
+meshConfig:
+  caCertificates:
+    - pem: &lt;ca.crt of the ConfigMap feos-sandboxes-ca&gt;
+      trustDomains: [sandboxes.feos.internal]
+  defaultConfig:
+    proxyMetadata:
+      PROXY_CONFIG_XDS_AGENT: "true"     <span class="c"># without it, the proxies never load the anchor</span>
+      ISTIO_META_DNS_CAPTURE: "true"     <span class="c"># the sidecars answer the entrance's names</span>
+pilot:
+  env:
+    ISTIO_MULTIROOT_MESH: "true"         <span class="c"># without it, istiod ignores caCertificates</span>
+
+<span class="c"># feos-controller-manager: the mesh's roots, keys Istio accepts, the entrance</span>
+--peer-roots=feos-system/istio-ca-root-cert/root-cert.pem
+--identity-key-type=p256
+--entrance-domain=entrance.feos.internal</code></pre>
+<pre><code><span class="c"># the entrance's names as a destination of the mesh (needed for calls into sandboxes)</span>
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata: { name: feos-entrance, namespace: istio-system }
+spec:
+  hosts: ["*.entrance.feos.internal"]
+  addresses: [240.255.70.1]              <span class="c"># an address nothing routes, for the sidecars' DNS</span>
+  location: MESH_EXTERNAL
+  resolution: DNS
+  ports: [{ number: 80, name: http, protocol: HTTP, targetPort: 8444 }]
+  endpoints: [{ address: feos-entrance.feos-system.svc.cluster.local }]
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: { name: feos-entrance, namespace: istio-system }
+spec:
+  host: "*.entrance.feos.internal"
+  trafficPolicy:
+    tls:
+      mode: ISTIO_MUTUAL                 <span class="c"># the client's own workload certificate</span>
+      sni: entrance.feos.internal
+      subjectAltNames: [spiffe://sandboxes.feos.internal/feos/sandbox-api]</code></pre>
+<ul class="facts">
+  <li><b>P-256 before the first sandbox.</b> Istio's proxies refuse Ed25519 certificates, FeOS's default. A sandbox keeps the key type it was made with, so set <code>--identity-key-type=p256</code> first.</li>
+  <li><b>Deny by default.</b> Once the mesh trusts FeOS's root, a policy that admits any authenticated peer admits every sandbox. Write policies that name principals.</li>
+  <li><b>Check on Istio updates.</b> <code>caCertificates</code> has no stability stage and the two switches are environment variables, not an API.</li>
+  <li><b>Root rotation.</b> <code>--peer-roots</code> is watched and counts from the next handshake. FeOS's root reaches istiod when its values are rendered again.</li>
+</ul>
+</section>
+
+<section id="out">
+<h2>A sandbox calls a service</h2>
+<p class="prose">An <code>HTTPCredential</code> with a <code>service</code> instead of an upstream, and
+<code>auth.identity</code> instead of a secret. The service's owner admits the sandboxes in the mesh's own policy.
+Either object alone admits nothing.</p>
+<pre><code>apiVersion: sandbox.feos.neonephos.org/v1alpha1
+kind: HTTPCredential
+metadata: { name: orders, namespace: agents }
+spec:
+  service: { namespace: shop, name: orders, port: 80 }
+  auth: { identity: { serverIDs: [spiffe://cluster.local/ns/shop/sa/orders] } }
+---
+<span class="c"># the service's owner: which sandboxes may call (principals are written without spiffe://)</span>
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata: { name: orders, namespace: shop }
+spec:
+  selector: { matchLabels: { app: orders } }
+  rules:
+    - from: [{ source: { principals: ["sandboxes.feos.internal/ns/agents/sandbox/*"] } }]</code></pre>
+<pre><code><span class="c"># in a sandbox that names the credential "orders"</span>
+curl http://orders/api/…</code></pre>
+<ul class="facts">
+  <li><b>The worker makes the connection</b>, in mutual TLS with the sandbox's certificate, to the Service's cluster address, and accepts the server only if it presents one of <code>serverIDs</code>, exactly. The sandbox's own packets still do not enter the cluster.</li>
+  <li><b>The service's port must be declared HTTP</b> (its name or <code>appProtocol: http</code>), and the service must have a sidecar.</li>
+  <li><b>The source address is the worker's.</b> A default-deny NetworkPolicy must admit the workers; a policy by address says nothing about a sandbox.</li>
+</ul>
+</section>
+
+<section id="in">
+<h2>A service calls a sandbox</h2>
+<p class="prose">A port whose spec names <code>clients</code> is served to those SPIFFE IDs alone, inside the cluster, and
+not on the internet.</p>
+<pre><code><span class="c"># the sandbox: the port and who may call it; an ID may end in *</span>
+spec:
+  ports:
+    - port: 3000
+      clients: ["spiffe://cluster.local/ns/shop/sa/web"]
+
+<span class="c"># in a pod of shop/web, with its sidecar: plain HTTP, the sidecar makes the mutual TLS</span>
+curl http://3000--agent-1--agents.entrance.feos.internal/</code></pre>
+<ul class="facts">
+  <li><b>The entrance checks the client</b> against the mesh's roots and refuses an ID that is not among the port's <code>clients</code> with 403, before the sandbox wakes. Then it wakes the sandbox and pipes the request to the port.</li>
+  <li><b>The sandbox learns who calls</b> from <code>X-Forwarded-Client-Cert: By=spiffe://sandboxes.feos.internal/feos/sandbox-api;URI=&lt;the client's ID&gt;</code>. The entrance sets the header itself and replaces whatever the client sent, so an application may trust it.</li>
+  <li><b>Nothing is made per sandbox:</b> no Service, route or DNS record. The host is in <code>status.endpoints.ports</code> with <code>scope: cluster</code>; the condition <code>PortsServed</code> is false with <code>NoEntrance</code> where the installation has no entrance.</li>
+  <li><b><code>clients</code> change in place</b>, with the next request. Such a port cannot be exposed on the internet by a call.</li>
+</ul>
+</section>
+
+<section id="gateway">
+<h2>Through an ingress gateway</h2>
+<p class="prose">Callers outside the mesh reach a sandbox through the mesh's ingress gateway, which is then the port's
+client: name the gateway's ID in <code>clients</code>, and route a wildcard host of the gateway to the entrance with a
+VirtualService. Two things to know. The entrance finds the sandbox by the host
+<code>&lt;port&gt;--&lt;sandbox&gt;--&lt;namespace&gt;.&lt;entrance domain&gt;</code>, so the gateway has to rewrite the public
+host to it, which in Istio takes an EnvoyFilter. And the sandbox sees the gateway's ID, not the original caller's:
+who may call is then decided by the gateway's own policy. The sandbox API itself can be published the same way; a
+caller still brings a service account's token.</p>
+</section>
+
+<section id="limits">
+<h2>Limits</h2>
+<ul class="facts">
+  <li><b>Sidecar mode and HTTP only.</b> Istio's ambient mode is not supported, nor mesh services that do not speak HTTP.</li>
+  <li><b>No mesh needed.</b> Anything that is given the installation's root can verify a sandbox by its ID, and any client with a certificate under the given roots is admitted at the entrance.</li>
+  <li><b>A sandbox can use its identity for its own connections</b> too. A gateway of the mesh at an address its <code>egress</code> allows is then a way in: this is why the mesh denies by default.</li>
+</ul>
+<p class="prose">The reasoning and the alternatives: <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a>.</p>
+</section>
+
+<nav class="pager"><a href="network.html">← Network and credentials</a><a href="api.html">API reference →</a></nav>
+
+<footer>These pages are <code>kubernetes/docs/architecture/</code> in
+<a href="https://github.com/gardenlinux/FeOS">FeOS</a>; <code>feos-admin</code> serves them at <code>/docs/</code>. Why it is
+built this way: <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md">ADR 0070</a>,
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a> and
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a>; what is still open: the
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/BACKLOG.md">BACKLOG</a>.</footer>
+</div>
+<script src="theme.js"></script>
+</body>
+</html>

@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Using sandboxes · FeOS sandboxes on Kubernetes</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<svg class="defs" aria-hidden="true"><defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-cp" class="m-cp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-os" class="m-os" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-k8s" class="m-k8s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-net" class="m-net" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+</defs></svg>
+<div class="wrap">
+<header class="top sub">
+  <button class="theme" type="button" id="theme">Light</button>
+  <nav class="site"><a href="index.html">Start</a><a href="guide.html" aria-current="page">Using sandboxes</a><a href="network.html">Network and credentials</a><a href="mesh.html">Service mesh</a><a href="api.html">API reference</a><a href="architecture.html">Architecture</a><a href="operations.html">Operations</a></nav>
+  <p class="eyebrow">FeOS sandboxes on Kubernetes</p>
+  <h1>Using sandboxes</h1>
+  <p class="lede">From a namespace to an application that creates sandboxes and works in them: the roles to bind, the object to write, the calls to make, and what a sandbox does while nobody calls it.</p>
+  <nav class="toc"><a href="#namespace">Set up a namespace</a>
+    <a href="#create">Create a sandbox</a>
+    <a href="#call">Call it</a>
+    <a href="#mcp">MCP</a>
+    <a href="#life">While it idles</a>
+    <a href="#delete">Delete</a>
+    <a href="#errors">Errors and retries</a>
+    <a href="#watch">See what happened</a>
+    <a href="#limits">Limits</a></nav>
+</header>
+
+<section id="namespace">
+<h2>Set up a namespace</h2>
+<p class="prose">A namespace is the tenant. Its owner binds the ClusterRoles that come with FeOS to the service
+accounts of the applications that use sandboxes. Making sandboxes and working in them are separate rights, so a
+harness can make a sandbox and hand an agent a token that can only call it.</p>
+<div class="tbl"><table>
+  <tr><th>ClusterRole</th><th>Allows</th><th>Bind it to</th></tr>
+  <tr><td><code>sandbox-editor</code></td><td>create, change and delete sandboxes</td><td>the application that makes sandboxes</td></tr>
+  <tr><td><code>sandbox-user</code></td><td>every call at the sandbox API: exec, files, port forwards, exposing ports</td><td>whoever works in them: the agent</td></tr>
+  <tr><td><code>sandbox-reader</code></td><td>read sandboxes and their files; runs nothing</td><td>viewers</td></tr>
+  <tr><td><code>sandbox-credential-user</code></td><td>name HTTP credentials in a sandbox</td><td>the application that makes sandboxes, if they use credentials</td></tr>
+  <tr><td><code>sandbox-credential-admin</code></td><td>write HTTP credentials</td><td>whoever manages the namespace's API secrets</td></tr>
+</table></div>
+<pre><code>kubectl create namespace agents
+kubectl -n agents create serviceaccount agent
+kubectl -n agents create rolebinding agent-edit --clusterrole=sandbox-editor --serviceaccount=agents:agent
+kubectl -n agents create rolebinding agent-use  --clusterrole=sandbox-user   --serviceaccount=agents:agent
+
+<span class="c"># only if sandboxes use HTTP credentials or pull secrets: let the control plane read this namespace's Secrets</span>
+kubectl -n agents create rolebinding feos-sandboxes-secrets \
+  --clusterrole=feos-sandboxes-secret-reader --serviceaccount=feos-system:feos-controller-manager</code></pre>
+<p class="prose">A role bound with <code>resourceNames</code> admits to one sandbox alone. How many sandboxes a namespace
+may hold is a ResourceQuota on <code>count/sandboxes.sandbox.feos.neonephos.org</code>.</p>
+</section>
+
+<section id="create">
+<h2>Create a sandbox</h2>
+<p class="prose">A sandbox is one object. Only <code>image</code> matters; everything else has a default. There are no
+templates: an application that makes many sandboxes of one kind writes the whole spec into each.</p>
+<pre><code>apiVersion: sandbox.feos.neonephos.org/v1alpha1
+kind: Sandbox
+metadata:
+  generateName: task-               <span class="c"># or a name; the name is its address</span>
+  namespace: agents
+spec:
+  image: python:3.13-slim           <span class="c"># linux/amd64; a tag is pinned to its digest at creation</span>
+  imagePullSecrets: [{ name: registry }]
+  resources: { cpu: 2, memory: 4Gi, disk: 20Gi }
+  workdir: /work
+  env: [{ name: LANG, value: C.UTF-8 }]
+  egress: { domains: [pypi.org, "*.pythonhosted.org"] }
+  credentials: [github]
+  idle: { pauseAfter: 30s, hibernateAfter: 10m, expireAfter: 168h }</code></pre>
+<div class="tbl"><table>
+  <tr><th>Field</th><th>Left out</th><th>After creation</th><th>Notes</th></tr>
+  <tr><td class="f">image</td><td>required</td><td>fixed</td><td>The first sandbox of an image pulls and unpacks it, which can take a minute for a large image. Every later one starts from the baked copy in well under a second to a few seconds.</td></tr>
+  <tr><td class="f">resources</td><td>2 vCPUs, 2Gi</td><td>fixed</td><td>At most 16 vCPUs and 64Gi. Memory is what is booked on a worker.</td></tr>
+  <tr><td class="f">workdir</td><td><code>/</code></td><td>fixed</td><td>Where commands run and relative paths start.</td></tr>
+  <tr><td class="f">env</td><td>none</td><td>fixed</td><td>Plain values only. A secret belongs in an HTTP credential.</td></tr>
+  <tr><td class="f">command</td><td>the container sleeps</td><td>fixed</td><td>Set it only if the sandbox should run a program of its own beside the calls.</td></tr>
+  <tr><td class="f">egress</td><td>the internet</td><td>fixed</td><td><code>none</code>, <code>domains</code> or <code>blocks</code>: <a href="network.html#egress">Network</a>.</td></tr>
+  <tr><td class="f">credentials</td><td>none</td><td>changes in place</td><td>HTTP credentials of the namespace: <a href="network.html#credentials">Credentials</a>.</td></tr>
+  <tr><td class="f">ports</td><td>none</td><td>changes in place</td><td>HTTP ports to serve: <a href="network.html#ports">Ports</a>.</td></tr>
+  <tr><td class="f">idle</td><td>15s, 2m, never</td><td>changes in place</td><td><a href="#life">While it idles</a>.</td></tr>
+</table></div>
+<p class="prose">A fixed field cannot be changed: a sandbox with another image is another sandbox. Every field is in
+the <a href="api.html#sandbox">API reference</a>, and <code>kubectl explain sandbox.spec</code> says the same.</p>
+</section>
+
+<section id="call">
+<h2>Call it</h2>
+<p class="prose">A sandbox's address follows from its namespace and name. You do not wait for it: call right after the
+create, and the call waits until the sandbox runs.</p>
+<pre><code>https://feos-sandbox-api.feos-system.svc/v1/namespaces/{namespace}/sandboxes/{name}/…</code></pre>
+<ul class="facts">
+  <li><b>Token.</b> <code>Authorization: Bearer &lt;token&gt;</code>, a service account's token for the audience <code>sandbox.feos.neonephos.org</code>. A token for the cluster's API is refused. People call as a service account too: <code>kubectl create token agent -n agents --audience sandbox.feos.neonephos.org</code>.</li>
+  <li><b>TLS.</b> The certificate is signed by the installation's own CA. Its root is the ConfigMap <code>feos-sandboxes-ca</code> (key <code>ca.crt</code>), which exists in every namespace.</li>
+</ul>
+<h3>From a pod</h3>
+<pre><code><span class="c"># the pod's volumes: a token for the sandbox API, renewed by the kubelet, and the CA;</span>
+<span class="c"># mounted below at /var/run/secrets/feos and /etc/feos</span>
+volumes:
+  - name: feos-token
+    projected:
+      sources:
+        - serviceAccountToken: { audience: sandbox.feos.neonephos.org, expirationSeconds: 3600, path: token }
+  - name: feos-ca
+    configMap: { name: feos-sandboxes-ca }</code></pre>
+<pre><code>API=https://feos-sandbox-api.feos-system.svc/v1/namespaces/agents/sandboxes/task-x7k2p
+AUTH="Authorization: Bearer $(cat /var/run/secrets/feos/token)"    <span class="c"># read the file for every request</span>
+
+curl --cacert /etc/feos/ca.crt -H "$AUTH" $API/exec -d '{"command": "python3 --version"}'
+<span class="c"># → {"exitCode":0,"output":"Python 3.13.1\n"}</span>
+
+curl --cacert /etc/feos/ca.crt -H "$AUTH" -X PUT --data-binary @main.py $API/files/work/main.py
+curl --cacert /etc/feos/ca.crt -H "$AUTH" $API/files/work/main.py</code></pre>
+<h3>The routes</h3>
+<div class="tbl"><table>
+  <tr><th>Route</th><th>Does</th><th>Input</th></tr>
+  <tr><td class="f"><span class="verb post">POST</span>/exec</td><td>a shell command; stdout, stderr and the exit code</td><td><code>{"command", "timeout"?}</code></td></tr>
+  <tr><td class="f"><span class="verb get">GET</span>/files/{path}</td><td>read a file</td><td><code>?offset=&amp;limit=</code> in lines</td></tr>
+  <tr><td class="f"><span class="verb put">PUT</span>/files/{path}</td><td>write a file, parents included</td><td>the bytes as the body</td></tr>
+  <tr><td class="f"><span class="verb patch">PATCH</span>/files/{path}</td><td>exact replacements in a file</td><td><code>{"edits": [{"old", "new"}]}</code></td></tr>
+  <tr><td class="f"><span class="verb get">GET</span>/dirs/{path}</td><td>list a directory</td><td></td></tr>
+  <tr><td class="f"><span class="verb get">GET</span>/search</td><td>search file contents, or names with <code>kind=name</code></td><td><code>?q=&amp;path=&amp;glob=</code></td></tr>
+  <tr><td class="f"><span class="verb post">POST</span>/processes</td><td>start a process that outlives the call; list, read its log and stop it under the same path</td><td><code>{"command", "timeout"}</code></td></tr>
+  <tr><td class="f"><span class="verb post">POST</span>/fetch</td><td>a web page's readable text, through the sandbox's network</td><td><code>{"url"}</code></td></tr>
+  <tr><td class="f"><span class="verb post">POST</span>/expose</td><td>serve a port of the sandbox on the internet</td><td><code>{"port"}</code></td></tr>
+  <tr><td class="f">/mcp</td><td>all of them as one MCP server</td><td></td></tr>
+</table></div>
+<p class="prose">A path in a route is absolute: <code>/files/etc/hosts</code> is <code>/etc/hosts</code>. A tool that ran
+answers <code>200</code> with <code>{"exitCode", "output", "truncated"?}</code>, whatever its exit code. All routes with
+their parameters: <a href="api.html#routes">API reference</a>; the same as OpenAPI at <code>GET /v1/openapi.json</code>.</p>
+<h3>From your machine</h3>
+<pre><code>kubectl sandbox exec task-x7k2p -n agents -- ls -la /work
+kubectl sandbox port-forward task-x7k2p 8080:3000 -n agents     <span class="c"># localhost:8080 → port 3000 in the sandbox</span></code></pre>
+<p class="prose">The plugin forwards a local port to the sandbox API and calls as a service account of the namespace
+(<code>--as-sa</code>, <code>agent</code> by default), for which you need <code>create</code> on
+<code>serviceaccounts/token</code>.</p>
+</section>
+
+<section id="mcp">
+<h2>MCP</h2>
+<p class="prose">Every sandbox is an MCP server at its address plus <code>/mcp</code>, in the Streamable HTTP transport.
+A harness creates the sandbox and hands its agent this URL and a token; the agent gets FeOS's tools
+(<code>bash</code>, <code>read</code>, <code>write</code>, <code>edit</code>, <code>ls</code>, <code>rg</code>,
+<code>fd</code>, <code>webfetch</code>, four process tools, <code>expose_port</code>) without any client library.</p>
+<pre><code>{ "mcpServers": { "sandbox": {
+    "type": "http",
+    "url": "https://feos-sandbox-api.feos-system.svc/v1/namespaces/agents/sandboxes/task-x7k2p/mcp",
+    "headers": { "Authorization": "Bearer ${FEOS_TOKEN}" } } } }</code></pre>
+<ul class="facts">
+  <li><b>One URL is one sandbox.</b> The server is stateless: there is no session to lose, and a client reconnects freely.</li>
+  <li><b>The tool list follows the caller's rights.</b> A token with <code>sandbox-reader</code> sees <code>read</code>, <code>ls</code>, <code>rg</code> and <code>fd</code> only.</li>
+  <li><b>Declaring tools yourself.</b> <code>GET /v1/tools</code> returns names, descriptions and JSON schemas, without a token, for a harness that calls the REST routes.</li>
+  <li><b>Clients that start a command</b> instead of dialing a URL: <code>kubectl sandbox mcp &lt;sandbox&gt; -n &lt;namespace&gt;</code> serves the same server on stdin and stdout.</li>
+</ul>
+</section>
+
+<section id="life">
+<h2>While it idles</h2>
+<p class="prose">The spec has no field for "run" or "sleep". A sandbox runs while it is called and sleeps when it is
+not; the idle times count from the end of the last call.</p>
+<figure>
+<svg viewBox="0 0 1000 280" role="img" aria-label="Phases of a sandbox">
+  <g font-size="14" font-weight="600" text-anchor="middle">
+    <rect x="20" y="90" width="130" height="50" rx="25" class="b-k8s"/><text x="85" y="120">Pending</text>
+    <rect x="230" y="90" width="130" height="50" rx="25" class="b-cp"/><text x="295" y="120">Running</text>
+    <rect x="440" y="90" width="130" height="50" rx="25" class="b-os"/><text x="505" y="120">Paused</text>
+    <rect x="650" y="90" width="140" height="50" rx="25" class="b-ext"/><text x="720" y="120">Hibernated</text>
+    <rect x="860" y="90" width="120" height="50" rx="25" class="b-in"/><text x="920" y="120">Expired</text>
+    <rect x="20" y="212" width="110" height="44" rx="22" class="b-warn"/><text x="75" y="239">Failed</text>
+    <rect x="510" y="212" width="110" height="44" rx="22" class="b-warn"/><text x="565" y="239">Lost</text>
+  </g>
+  <g font-size="12" text-anchor="middle">
+    <path d="M150,115 L226,115" class="l" marker-end="url(#a)"/><text x="188" y="80" class="t-2">placed, made</text>
+    <path d="M360,107 L436,107" class="l" marker-end="url(#a)"/><text x="398" y="80" class="t-2">pauseAfter</text>
+    <path d="M436,125 L364,125" class="l" marker-end="url(#a)"/><text x="398" y="160" class="t-m">a call resumes it</text>
+    <path d="M570,115 L646,115" class="l" marker-end="url(#a)"/><text x="608" y="80" class="t-2">hibernateAfter</text><text x="608" y="160" class="t-m">or its node drains</text>
+    <path d="M720,88 C720,30 85,30 85,88" class="l" marker-end="url(#a)"/><text x="402" y="24" class="t-2">a call: Pending again, restored from its checkpoint with its processes alive</text>
+    <path d="M790,115 L856,115" class="l" marker-end="url(#a)"/><text x="823" y="80" class="t-2">expireAfter</text>
+  </g>
+  <g font-size="12">
+    <text x="142" y="231" class="t-2">from Pending or Running:</text>
+    <text x="142" y="249" class="t-m">image or credential refused, or the pod failed</text>
+    <text x="632" y="231" class="t-2">from Running or Paused: its node is gone,</text>
+    <text x="632" y="249" class="t-m">and it has no checkpoint to come back from</text>
+  </g>
+</svg>
+<figcaption><span class="fig-no">Fig. 1</span><b>Each step to the right costs less; one call undoes them all.</b></figcaption>
+</figure>
+<div class="tbl"><table>
+  <tr><th>Phase</th><th>What it is</th><th>A call</th></tr>
+  <tr><td><code>Pending</code></td><td>being placed, started or restored</td><td>waits, up to 3 minutes</td></tr>
+  <tr><td><code>Running</code></td><td>the microVM runs and holds its memory</td><td>runs</td></tr>
+  <tr><td><code>Paused</code></td><td>a snapshot on its worker, after <code>pauseAfter</code> (15s)</td><td>resumes it in place, in milliseconds</td></tr>
+  <tr><td><code>Hibernated</code></td><td>a checkpoint in the object store, after <code>hibernateAfter</code> (2m); it holds nothing on any worker</td><td>restores it on any worker, in about a second</td></tr>
+  <tr><td><code>Expired</code></td><td>idle for <code>expireAfter</code> (never, unless set); its checkpoint is deleted, its object a day later</td><td>refused, 409</td></tr>
+  <tr><td><code>Failed</code>, <code>Lost</code></td><td>could not be started; or its worker went and there was no checkpoint</td><td>refused, 409</td></tr>
+</table></div>
+<ul class="facts">
+  <li><b>Files always survive</b> a pause, a hibernation and a move to another worker.</li>
+  <li><b>Processes survive</b> a pause and a hibernation: they go on where they were. They do not survive a restore that had to boot from the disk alone, for example after the workers got a new kernel (the condition <code>MemoryRestored</code> is then false), or the loss of a worker before the first hibernation.</li>
+  <li><b>A sandbox is never paused during a call</b>, a port forward or a request to a served port.</li>
+  <li><b>A background process keeps it awake</b> until the process's <code>timeout</code>; with <code>timeout: 0</code> it never sleeps on its own.</li>
+  <li><b>Work that must not be lost</b> belongs in files, in a sandbox that has hibernated at least once, or outside the sandbox.</li>
+</ul>
+</section>
+
+<section id="delete">
+<h2>Delete</h2>
+<ul class="facts">
+  <li><b>Delete the object</b> when the work is done. The microVM ends, its disk is removed, and its checkpoint is cleaned out of the object store later. Processes get a SIGTERM and about ten seconds: an application that needs a clean shutdown is stopped by a call before the delete.</li>
+  <li><b>With its owner.</b> A sandbox whose <code>ownerReferences</code> name your own object is deleted with it by the cluster's garbage collection.</li>
+  <li><b>By itself.</b> <code>idle.expireAfter</code> expires a sandbox nobody called for that long.</li>
+</ul>
+</section>
+
+<section id="errors">
+<h2>Errors and retries</h2>
+<p class="prose">An error is JSON, <code>{"error": "…"}</code>. A command that failed is not an error: it is a
+<code>200</code> with its exit code.</p>
+<div class="tbl"><table>
+  <tr><th>Code</th><th>Means</th><th>Do</th></tr>
+  <tr><td class="num">401</td><td>no token, or not one for the audience <code>sandbox.feos.neonephos.org</code></td><td>request a token for that audience</td></tr>
+  <tr><td class="num">403</td><td>the caller lacks the right</td><td>bind <code>sandbox-user</code> or <code>sandbox-reader</code></td></tr>
+  <tr><td class="num">404</td><td>no such sandbox in the namespace</td><td></td></tr>
+  <tr><td class="num">409</td><td>the sandbox is <code>Expired</code>, <code>Failed</code> or <code>Lost</code></td><td>make a new one; its <code>Ready</code> condition says why</td></tr>
+  <tr><td class="num">413</td><td>a file over 4032 KiB in one write</td><td>let the sandbox fetch it (<code>curl</code>, <code>git</code>)</td></tr>
+  <tr><td class="num">502</td><td>the call failed on the worker, or the cluster did not answer the access check</td><td>retry; honour <code>Retry-After</code></td></tr>
+  <tr><td class="num">503</td><td>the sandbox did not come up within 3 minutes</td><td>retry; its <code>Ready</code> condition says why</td></tr>
+  <tr><td class="num">504</td><td>the tool ran past its timeout, 120 s unless the call says otherwise</td><td>a larger <code>timeout</code>, or <code>POST /processes</code></td></tr>
+</table></div>
+<p class="prose">A call lasts as long as its request. If the connection breaks, the command it ran ends; a process
+started with <code>POST /processes</code> goes on. After a failover of the control plane (seconds), calls in flight
+break and are repeated; sandboxes run on.</p>
+</section>
+
+<section id="watch">
+<h2>See what happened</h2>
+<pre><code>kubectl -n agents get sbx                     <span class="c"># phase, image, last use</span>
+kubectl -n agents describe sbx task-x7k2p     <span class="c"># conditions, and Events: every change of phase and every call</span></code></pre>
+<ul class="facts">
+  <li><b><code>status.conditions</code>.</b> <code>Ready</code> says why a sandbox waits or failed (<code>NoCapacity</code>, <code>ImageRefused</code>, <code>RegistryUnavailable</code>, …); <code>CredentialsServed</code> and <code>PortsServed</code> say whether its credentials and ports are in effect.</li>
+  <li><b><code>status.endpoints</code></b> holds the sandbox's address and the URL of every served port.</li>
+  <li><b>A call's output</b> goes to the caller and is kept nowhere else. A harness that wants it kept keeps it.</li>
+  <li><b>Who called what, and what a sandbox contacted</b>, is in the control plane's records: <a href="operations.html#observe">Operations</a>.</li>
+</ul>
+</section>
+
+<section id="limits">
+<h2>Limits</h2>
+<ul class="facts">
+  <li><b>Images</b> are <code>linux/amd64</code>. <code>bash</code> needs bash in the image, the process tools bash and python3; the file tools need nothing.</li>
+  <li><b>One container, no volumes.</b> What a sandbox keeps is its own disk.</li>
+  <li><b>No terminal.</b> A call is a command and its output; there is no input stream.</li>
+  <li><b>Sizes.</b> Output is cut at 50,000 bytes (<code>truncated</code>), a file write carries at most 4032 KiB.</li>
+  <li><b>No network between sandboxes</b>, and none into the cluster: <a href="network.html">Network and credentials</a>.</li>
+</ul>
+</section>
+
+<nav class="pager"><a href="index.html">← Start</a><a href="network.html">Network and credentials →</a></nav>
+
+<footer>These pages are <code>kubernetes/docs/architecture/</code> in
+<a href="https://github.com/gardenlinux/FeOS">FeOS</a>; <code>feos-admin</code> serves them at <code>/docs/</code>. Why it is
+built this way: <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md">ADR 0070</a>,
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a> and
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a>; what is still open: the
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/BACKLOG.md">BACKLOG</a>.</footer>
+</div>
+<script src="theme.js"></script>
+</body>
+</html>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Network and mesh · FeOS sandboxes on Kubernetes</title>
+<title>Network and credentials · FeOS sandboxes on Kubernetes</title>
 <link rel="stylesheet" href="docs.css">
 </head>
 <body>
@@ -17,40 +17,112 @@
 <div class="wrap">
 <header class="top sub">
   <button class="theme" type="button" id="theme">Light</button>
-  <nav class="site"><a href="index.html">Overview</a><a href="sandboxes.html">Sandboxes</a><a href="network.html" aria-current="page">Network and mesh</a><a href="credentials.html">Credentials and rights</a><a href="records.html">Records and logs</a><a href="operations.html">Operations</a><a href="api.html">API reference</a></nav>
-  <p class="eyebrow">Architecture · FeOS sandboxes on Kubernetes</p>
-  <h1>Network and mesh</h1>
-  <p class="lede">What a sandbox reaches and who reaches it: egress, the ports it serves, its identity, and how a service mesh such as Istio admits it and is admitted by it.</p>
-  <nav class="toc"><a href="#network">Network</a>
-    <a href="#served">A served port</a>
-    <a href="#identity">Identity</a>
-    <a href="#istio">Istio, step by step</a></nav>
+  <nav class="site"><a href="index.html">Start</a><a href="guide.html">Using sandboxes</a><a href="network.html" aria-current="page">Network and credentials</a><a href="mesh.html">Service mesh</a><a href="api.html">API reference</a><a href="architecture.html">Architecture</a><a href="operations.html">Operations</a></nav>
+  <p class="eyebrow">FeOS sandboxes on Kubernetes</p>
+  <h1>Network and credentials</h1>
+  <p class="lede">What a sandbox may reach, how it calls an API without ever holding the secret, and the three ways to reach a port in it.</p>
+  <nav class="toc"><a href="#egress">Egress</a>
+    <a href="#credentials">Credentials</a>
+    <a href="#ports">Ports</a></nav>
 </header>
 
-<!-- ============================================================ -->
-<section id="network">
-<h2>Network</h2>
-<p class="prose">A sandbox runs untrusted work on the cluster's own machines, so the first rule is that it does not reach
-the cluster. What it does reach is what it declares.</p>
-<div class="grid">
-  <div class="card"><h3>Outside the cluster</h3><p>A sandbox is not on the pod network. The cluster's node, pod and service ranges and the other private ranges are denied prefixes on every node (<code>DENY_PREFIXES</code> of the ConfigMap <code>feos-node</code>), checked before any rule of the sandbox; an egress block inside the private ranges is refused by the Sandbox CRD's validation, not accepted silently. The node's resolver asks the cluster's DNS, so the cluster's names resolve; their addresses stay denied. <code>169.254.169.254</code> is FeOS's own metadata service, not the cloud's.</p></div>
-  <div class="card"><h3>Egress</h3><p>Left out: the internet. <code>none</code>: nothing but its image's registry. <code>domains</code>: the node's resolver answers only for those names, and only their addresses are admitted. <code>blocks</code>: address ranges with exceptions, as the sandbox's own security group on its node.</p></div>
-  <div class="card"><h3>Nothing in, nothing between</h3><p>Nothing dials a sandbox: a port is reached through the sandbox API, as a served port or at the entrance. Every node draws a /96 of the installation's IPv6 ULA for its sandboxes, and no node is ever given another as a peer, so sandboxes do not reach each other.</p></div>
-  <div class="card"><h3>Recorded</h3><p>Every flow, drop, DNS answer and TLS server name is recorded on the node from connection tracking and the resolver, with nothing in the data path, and leaves the control plane as a JSON line with the sandbox's namespace, name and UID.</p></div>
-</div>
+<section id="egress">
+<h2>Egress</h2>
+<p class="prose">A sandbox runs code nobody reviewed, so it reaches what its spec declares and nothing else.
+<code>egress</code> is fixed when the sandbox is made.</p>
+<div class="tbl"><table>
+  <tr><th>Spec</th><th>The sandbox reaches</th></tr>
+  <tr><td class="f">egress left out</td><td>the internet</td></tr>
+  <tr><td class="f">egress: { none: true }</td><td>nothing but its image's registry</td></tr>
+  <tr><td class="f">egress: { domains: [pypi.org, "*.pythonhosted.org"] }</td><td>these names only: other names do not resolve, and only the addresses the resolver answered are let through</td></tr>
+  <tr><td class="f">egress: { blocks: [{ cidr: 203.0.113.0/24, except: [203.0.113.7/32] }] }</td><td>these public address ranges</td></tr>
+</table></div>
+<ul class="facts">
+  <li><b>Never the cluster.</b> The cluster's node, pod and service ranges, the private ranges and the cloud's metadata service are closed whatever the spec says. A block inside them is refused when the sandbox is created, not silently ignored. The cluster's DNS names resolve, but their addresses stay closed.</li>
+  <li><b>A service of the cluster</b> that sandboxes should call is reached at its public address, or through an HTTP credential that presents the sandbox's identity to a service mesh (<a href="mesh.html">Service mesh</a>).</li>
+  <li><b>Nothing in, nothing between.</b> Nothing dials a sandbox, and sandboxes do not reach each other. A port is reached through the sandbox API only (<a href="#ports">Ports</a>).</li>
+  <li><b>Leaves through its worker.</b> An upstream sees the worker's address. NetworkPolicies do not apply: a sandbox is not a pod.</li>
+  <li><b>Recorded.</b> Every connection, refused packet, DNS answer and TLS server name of a sandbox is written to the control plane's records (<a href="operations.html#observe">Operations</a>).</li>
+</ul>
 </section>
 
-<!-- ============================================================ -->
-<section id="served">
-<h2>A served port</h2>
-<p class="prose">An agent that built a web application wants a person to look at it. A sandbox's HTTP port is served on
-the internet under a name that carries the port, the sandbox and the namespace, below one wildcard certificate. A port
-is served when the sandbox's spec names it under <code>ports</code>, or when a caller exposes it with the tool
-<code>expose_port</code> or <code>POST …/expose</code>; a caller's ports are kept in the status, apart from the spec,
-and the status lists every served port's host and URL. A spec with <code>exposeByCall: Denied</code> serves its own
-ports and no others: the sandbox API offers no tool to expose, and a port a call exposed before is no longer served. A port
-whose spec names <code>clients</code> is not served here at all, but at the <a href="#identity">entrance</a> inside the
-cluster.</p>
+<section id="credentials">
+<h2>Credentials</h2>
+<p class="prose">An agent has to call APIs with tokens it must not be able to read, print or leak. So a sandbox never
+gets a Secret. It names an <code>HTTPCredential</code>, calls the API by a plain name, and its worker adds the secret
+on the way out.</p>
+<figure>
+<svg viewBox="0 0 1000 300" role="img" aria-label="Credentials: Secret, HTTPCredential, sealing to feos-authn, the guest calls the upstream">
+  <g font-size="13" text-anchor="middle">
+    <rect x="20" y="30" width="190" height="70" rx="10" class="b-k8s"/><text x="115" y="60" font-weight="700" class="t-k8s">Secret</text><text x="115" y="82" font-size="12" class="t-m">the token</text>
+    <rect x="20" y="120" width="190" height="70" rx="10" class="b-k8s"/><text x="115" y="150" font-weight="700" class="t-k8s">HTTPCredential</text><text x="115" y="172" font-size="12" class="t-m">upstream, mode, auth</text>
+    <rect x="300" y="70" width="220" height="90" rx="10" class="b-cp"/><text x="410" y="100" font-weight="700" class="t-cp">control plane</text><text x="410" y="122" font-size="12" class="t-m">reads at every ask</text><text x="410" y="140" font-size="12" class="t-m">seals (HPKE) to the pod's key</text>
+    <rect x="600" y="70" width="170" height="90" rx="10" class="b-cp"/><text x="685" y="100" font-weight="700" class="t-cp">feos-authn</text><text x="685" y="122" font-size="12" class="t-m">on the node, per pod</text><text x="685" y="140" font-size="12" class="t-m">adds the credential</text>
+    <rect x="830" y="70" width="150" height="90" rx="10" class="b-ext"/><text x="905" y="110" font-weight="700" class="t-ext">upstream</text><text x="905" y="132" font-size="12" class="t-m">api.github.com …</text>
+    <rect x="600" y="210" width="170" height="70" rx="10" class="b-os"/><text x="685" y="240" font-weight="700" class="t-os">container main</text><text x="685" y="262" font-size="12" class="t-m">never holds it</text>
+  </g>
+  <g font-size="12">
+    <path d="M210,65 L298,100" class="l" marker-end="url(#a)"/><path d="M210,155 L298,130" class="l" marker-end="url(#a)"/>
+    <path d="M520,115 L596,115" class="l-cp" marker-end="url(#a-cp)"/><text x="530" y="106" class="t-cp">sealed</text>
+    <path d="M770,115 L826,115" class="l" marker-end="url(#a)"/><text x="783" y="106" class="t-m">TLS</text>
+    <path d="M685,208 L685,162" class="l-net" marker-end="url(#a-net)"/><text x="695" y="191" class="t-net">its request, without the credential</text>
+    <text x="30" y="234" class="t-2">Name mode: http://&lt;name&gt;/… in the sandbox</text>
+    <text x="30" y="254" class="t-2">Intercept mode: https://api.github.com/… itself,</text>
+    <text x="30" y="274" class="t-m">answered under the sandbox's own interception CA</text>
+  </g>
+</svg>
+<figcaption><span class="fig-no">Fig. 1</span><b>The secret never reaches the container.</b> It goes from the Secret
+to the control plane, encrypted for one process on the worker, <code>feos-authn</code>, which sits beside the microVM
+and adds it to the sandbox's requests. It is not in the sandbox's memory and not in its checkpoint.</figcaption>
+</figure>
+<pre><code><span class="c"># 1. the secret, and the API it is for</span>
+kubectl -n agents create secret generic github-token --from-literal=token=ghp_…
+kubectl apply -f - &lt;&lt;'YAML'
+apiVersion: sandbox.feos.neonephos.org/v1alpha1
+kind: HTTPCredential
+metadata: { name: github, namespace: agents }
+spec:
+  upstream: https://api.github.com
+  paths: [/repos/acme/]                             <span class="c"># optional: only these path prefixes</span>
+  auth:
+    bearer: { name: github-token, key: token }      <span class="c"># or headers, or basic</span>
+YAML
+
+<span class="c"># 2. a sandbox names it</span>
+spec:
+  credentials: [github]
+
+<span class="c"># 3. in the sandbox: plain HTTP to the credential's name</span>
+curl http://github/repos/acme/app/issues</code></pre>
+<ul class="facts">
+  <li><b>Two rights.</b> Whoever creates the sandbox needs the verb <code>use</code> on the credential (<code>sandbox-credential-user</code>), checked at admission. Writing credentials is <code>sandbox-credential-admin</code>. Neither needs to read the Secret.</li>
+  <li><b>The control plane must be let in.</b> It reads the Secrets of a namespace only where the namespace's owner bound <code>feos-sandboxes-secret-reader</code> to it (<a href="guide.html#namespace">Set up a namespace</a>).</li>
+  <li><b>Rotation needs no restart.</b> A changed Secret or credential reaches running sandboxes within about 15 seconds; a sleeping sandbox gets the current value when it wakes. The same holds for a changed <code>credentials</code> list.</li>
+  <li><b>Is it in effect?</b> The sandbox's condition <code>CredentialsServed</code>.</li>
+</ul>
+<div class="tbl"><table>
+  <tr><th>Option</th><th>For</th></tr>
+  <tr><td class="f">auth.bearer · auth.headers · auth.basic</td><td>a bearer token, any headers, or a user and password, each from a key of a Secret</td></tr>
+  <tr><td class="f">host</td><td>the name the sandbox calls, <code>http://&lt;host&gt;/</code>, if it should differ from the object's name</td></tr>
+  <tr><td class="f">paths</td><td>the path prefixes the credential may be used for</td></tr>
+  <tr><td class="f">caPEM</td><td>an upstream with a private CA</td></tr>
+  <tr><td class="f">mode: Intercept</td><td>clients that cannot be pointed at another name: the sandbox calls the upstream's own <code>https://</code> address, and the worker answers it under a CA that only this sandbox trusts. The upstream must be a host name on port 443.</td></tr>
+  <tr><td class="f">service + auth.identity</td><td>a service of the cluster's mesh, reached with the sandbox's certificate instead of a secret: <a href="mesh.html">Service mesh</a></td></tr>
+</table></div>
+<p class="prose">Credentials carry HTTP only. All fields: <a href="api.html#credential">API reference</a>.</p>
+</section>
+
+<section id="ports">
+<h2>Ports</h2>
+<p class="prose">Nothing connects to a sandbox directly. A port in it is reached through the control plane, in one of
+three ways. Each wakes a sleeping sandbox and keeps it awake while the connection is open. A server in the sandbox
+listens on <code>127.0.0.1</code> or <code>0.0.0.0</code>.</p>
+<div class="tbl"><table>
+  <tr><th>Way</th><th>Who reaches it</th><th>How</th></tr>
+  <tr><td>Port forward</td><td>a caller with <code>sandbox-user</code></td><td><code>kubectl sandbox port-forward &lt;sandbox&gt; 8080:3000</code>, or <code>GET …/ports/{port}</code> as an HTTP/1.1 Upgrade. Any TCP.</td></tr>
+  <tr><td>Served on the internet</td><td>whoever has the URL</td><td>a port in <code>spec.ports</code>, or one a caller exposes with <code>POST …/expose</code> or the MCP tool <code>expose_port</code>: <code>https://&lt;port&gt;--&lt;sandbox&gt;--&lt;namespace&gt;.&lt;port domain&gt;</code>. HTTP and WebSockets.</td></tr>
+  <tr><td>Served inside the cluster</td><td>the workloads of a service mesh the port names</td><td>a port in <code>spec.ports</code> with <code>clients</code>: <a href="mesh.html#in">Service mesh</a></td></tr>
+</table></div>
 <figure>
 <svg viewBox="0 0 1000 220" role="img" aria-label="A request to a served port through Gateway, controller and port forward">
   <g font-size="13" text-anchor="middle">
@@ -64,226 +136,30 @@ cluster.</p>
   <text x="500" y="182" text-anchor="middle" font-size="13" class="t-2 mono">https://8000--agent-demo--demo.example.com/</text>
   <text x="500" y="204" text-anchor="middle" font-size="12" class="t-m">one PortForward stream per connection: a pipe, so upgrades pass</text>
 </svg>
-<figcaption><span class="fig-no">Fig. 1</span><b>Whoever has the name reaches the port: serving it is the decision.</b>
-That is why it is a right of its own, <code>sandboxes/expose</code>. The request finds its sandbox by an index over the
-host names, wakes it like a call and keeps it awake while it runs, then goes to the port on the sandbox's loopback
-through FeOS's port forward. The proxy speaks HTTP/1.1 into the sandbox and passes upgrades, so WebSockets work. A name
-longer than a DNS label's 63 characters is not served, and the status says why.</figcaption>
+<figcaption><span class="fig-no">Fig. 2</span><b>A served port is public: whoever has the name reaches it.</b> The
+cluster's gateway terminates TLS; the control plane finds the sandbox by the host name, wakes it and pipes the request to
+the port.</figcaption>
 </figure>
-</section>
-
-<!-- ============================================================ -->
-<section id="identity">
-<h2>Identity</h2>
-<p class="prose">Every sandbox has one SPIFFE ID, <code>spiffe://&lt;trust domain&gt;/ns/&lt;namespace&gt;/sandbox/&lt;identity&gt;</code>,
-in a certificate of the installation's CA whose key <code>feos-authn</code> holds on the node (ADR 0014). A service mesh
-admits sandboxes by that ID once its owner has made the installation's roots an anchor of the mesh, and the
-installation verifies the mesh's workloads by the mesh's roots, which it is given: two trust domains that exchange
-roots (ADR 0071). Neither direction needs a proxy of the mesh or a Kubernetes object per sandbox.</p>
-<ul class="facts">
-  <li><b>The ID.</b> <code>identity</code> is a field of a sandbox's spec, a DNS label, fixed when the sandbox is made; left out, it is the sandbox's name. Sandboxes made at run time that state the same one are one caller to whoever verifies them. The trust domain is <code>--trust-domain</code>, the installation's own and never the cluster's or the mesh's. The key is Ed25519, or ECDSA P-256 with <code>--identity-key-type=p256</code> for a mesh whose proxies take no Ed25519 key, as Istio's; a sandbox keeps the type it was made with. A certificate lives an hour and is issued only for a pod that a sandbox's status places on the asking node.</li>
-  <li><b>The exchange of roots.</b> The installation's roots are the ConfigMap <code>feos-sandboxes-ca</code> in every namespace; the mesh's owner makes them an anchor of the mesh for the installation's trust domain. The mesh's roots reach the controller manager with <code>--peer-roots=&lt;namespace&gt;/&lt;configmap&gt;/&lt;key&gt;</code>, a PEM bundle it watches. A mesh whose owner did nothing admits no sandbox.</li>
-  <li><b>A sandbox calls a service of the mesh</b> through an HTTPCredential that names a <code>service</code> (namespace, name, port) and <code>auth.identity</code> with the <code>serverIDs</code> the server must present. The sandbox calls <code>http://&lt;name&gt;/</code> as for any credential. Its node dials the Service's cluster address, the one address inside the denied prefixes it may, in mutual TLS 1.3 with the sandbox's certificate, and verifies the server by the mesh's roots and those IDs. The mesh's policy admits the sandbox's ID or refuses it.</li>
-  <li><b>A client of the mesh calls a sandbox's port</b> that lists it under <code>clients</code>: SPIFFE IDs, each exact or ending in <code>*</code>. Such a port is served at the entrance alone, as <code>&lt;port&gt;--&lt;sandbox&gt;--&lt;namespace&gt;.&lt;entrance domain&gt;</code> behind the Service <code>feos-entrance</code>, and not on the internet. The entrance takes TLS 1.3 with a client certificate under the mesh's roots and refuses an ID that is not among the port's clients before the sandbox is woken. It presents the sandbox API's own ID, <code>spiffe://&lt;trust domain&gt;/feos/sandbox-api</code>, in a P-256 certificate, and tells the sandbox who calls in <code>X-Forwarded-Client-Cert</code>, which it removes from what a client sent. Without <code>--peer-roots</code> and <code>--entrance-domain</code> there is no entrance.</li>
-  <li><b>The mesh's objects are its owner's.</b> The control plane writes no policy, service entry or destination rule; the mesh's owner tells the mesh of the entrance's domain and of the sandbox API's ID.</li>
-</ul>
-</section>
-<!-- ============================================================ -->
-<section id="istio">
-<h2>Istio, step by step</h2>
-<p class="prose">With Istio in sidecar mode, the exchange of roots and the two directions of a call come down to a few
-settings of istiod, three flags of the controller manager and two objects of the mesh. FeOS writes none of the mesh's
-objects: they are the installation's, and the examples below are the ones the reference installations run, with
-<code>sandboxes.feos.internal</code> as FeOS's trust domain and <code>cluster.local</code> as the mesh's.</p>
-<figure>
-<svg viewBox="0 0 1000 320" role="img" aria-label="FeOS and Istio exchange their roots">
-  <g font-size="13" text-anchor="middle">
-    <rect x="20" y="20" width="400" height="280" rx="12" class="b-cp" fill-opacity=".35"/>
-    <text x="40" y="46" text-anchor="start" font-weight="700" class="t-cp">FeOS installation</text>
-    <text x="40" y="66" text-anchor="start" font-size="12" class="t-m mono">trust domain sandboxes.feos.internal</text>
-    <rect x="40" y="82" width="360" height="54" rx="8" class="b-cp"/><text x="220" y="105" font-weight="700">its CA: P-256 root and issuer</text><text x="220" y="124" font-size="12" class="t-m">Secret feos-system/feos-ca</text>
-    <rect x="40" y="150" width="170" height="130" rx="8" class="b-in"/><text x="125" y="186" font-size="12" font-weight="700">issues</text><text x="125" y="206" font-size="12" class="t-m">every sandbox's ID</text><text x="125" y="224" font-size="12" class="t-m">and the sandbox API's,</text><text x="125" y="242" font-size="12" class="t-m">P-256 for Istio</text>
-    <rect x="230" y="150" width="170" height="58" rx="8" class="b-in"/><text x="315" y="174" font-size="12" class="t-m">publishes</text><text x="315" y="194" font-size="12" class="mono">feos-sandboxes-ca</text>
-    <rect x="230" y="222" width="170" height="58" rx="8" class="b-in"/><text x="315" y="246" font-size="12" class="t-m">checks the mesh by</text><text x="315" y="266" font-size="12" class="mono">--peer-roots</text>
-    <rect x="580" y="20" width="400" height="280" rx="12" class="b-k8s" fill-opacity=".35"/>
-    <text x="600" y="46" text-anchor="start" font-weight="700" class="t-k8s">Istio</text>
-    <text x="600" y="66" text-anchor="start" font-size="12" class="t-m mono">trust domain cluster.local</text>
-    <rect x="600" y="82" width="360" height="54" rx="8" class="b-k8s"/><text x="780" y="105" font-weight="700">istiod's CA</text><text x="780" y="124" font-size="12" class="t-m">its own root or a plug-in one, RSA</text>
-    <rect x="600" y="150" width="170" height="58" rx="8" class="b-in"/><text x="685" y="174" font-size="12" class="t-m">anchors it in meshConfig</text><text x="685" y="194" font-size="12" class="mono">caCertificates</text>
-    <rect x="600" y="222" width="170" height="58" rx="8" class="b-in"/><text x="685" y="246" font-size="12" class="t-m">publishes</text><text x="685" y="266" font-size="12" class="mono">istio-ca-root-cert</text>
-    <rect x="790" y="150" width="170" height="130" rx="8" class="b-in"/><text x="875" y="186" font-size="12" font-weight="700">issues</text><text x="875" y="206" font-size="12" class="t-m">every workload's ID,</text><text x="875" y="224" font-size="12" class="t-m mono">…/ns/&lt;ns&gt;/sa/&lt;sa&gt;</text><text x="875" y="242" font-size="12" class="t-m">to its sidecar</text>
-  </g>
-  <path d="M400,179 L596,179" class="l-cp" marker-end="url(#a-cp)"/>
-  <text x="410" y="170" font-size="11.5" class="t-cp">ca.crt, into istiod's values</text>
-  <path d="M600,251 L404,251" class="l-k8s" marker-end="url(#a-k8s)"/>
-  <text x="414" y="242" font-size="11.5" class="t-k8s">root-cert.pem, watched</text>
-</svg>
-<figcaption><span class="fig-no">Fig. 2</span><b>Two CAs, each issuing its own, each trusting the other's roots.</b>
-Neither signs for the other and neither holds the other's key. Istio checks a sandbox's certificate against FeOS's
-roots; the sandbox API checks a mesh workload's against Istio's. Istio puts every anchor into one pool: the
-<code>trustDomains</code> of an anchor add names a peer may carry, they do not bind the root to them.</figcaption>
-</figure>
-
-<h3>1. Exchange the roots</h3>
-<pre><code><span class="c"># istiod's Helm values, the installation's: FeOS's roots become an anchor</span>
-meshConfig:
-  caCertificates:
-    - pem: &lt;ca.crt of the ConfigMap feos-sandboxes-ca&gt;
-      trustDomains: [sandboxes.feos.internal]
-  defaultConfig:
-    proxyMetadata:
-      PROXY_CONFIG_XDS_AGENT: "true"     <span class="c"># without it, the proxies never load the anchor</span>
-      ISTIO_META_DNS_CAPTURE: "true"     <span class="c"># the sidecars answer the entrance's names</span>
-pilot:
-  env:
-    ISTIO_MULTIROOT_MESH: "true"         <span class="c"># without it, istiod ignores caCertificates</span>
-
-<span class="c"># feos-controller-manager: the mesh's roots, P-256 keys, the entrance</span>
---peer-roots=feos-system/istio-ca-root-cert/root-cert.pem
---identity-key-type=p256
---entrance-domain=entrance.feos.internal</code></pre>
-<ul class="facts">
-  <li><b>Keys.</b> Istio's proxies refuse an Ed25519 certificate as a client's and as a server's, so a mesh needs <code>--identity-key-type=p256</code> before its sandboxes are made: a sandbox keeps the key type it was made with. The sandbox API's own certificate for the entrance is always P-256.</li>
-  <li><b>Freshness.</b> <code>--peer-roots</code> is watched: a rotated mesh root counts from the next handshake, and sandboxes' mesh credentials get it sealed anew. FeOS's roots reach istiod when the installation's tooling renders istiod's values again; Flux's helm-controller does it at the release's interval, not on the ConfigMap's change.</li>
-  <li><b>Not an API.</b> <code>caCertificates</code> has no stability stage, and the two switches are environment variables. Every Istio update is checked against them.</li>
-</ul>
-
-<h3>2. A sandbox calls a service of the mesh</h3>
-<pre><code>apiVersion: sandbox.feos.neonephos.org/v1alpha1
-kind: HTTPCredential
-metadata: { name: orders, namespace: agents }
-spec:
-  service: { namespace: shop, name: orders, port: 80 }
-  auth: { identity: { serverIDs: [spiffe://cluster.local/ns/shop/sa/orders] } }
----
-<span class="c"># the service's owner admits the sandboxes, by their principal without spiffe://</span>
-apiVersion: security.istio.io/v1
-kind: AuthorizationPolicy
-metadata: { name: orders, namespace: shop }
-spec:
-  selector: { matchLabels: { app: orders } }
-  rules:
-    - from: [{ source: { principals: ["sandboxes.feos.internal/ns/agents/sandbox/*"] } }]</code></pre>
-<p class="prose">A sandbox that names <code>orders</code> calls <code>http://orders/…</code>. Its node dials the
-Service's cluster address in mutual TLS 1.3 with the sandbox's certificate, which the service's sidecar verifies by the
-FeOS anchor, and checks that the sidecar presents one of <code>serverIDs</code>, exactly, by the mesh's roots. The
-service's port must be declared HTTP, by its name or <code>appProtocol: http</code>, and the service must have a sidecar.
-The connection comes from the node's address: a policy by address says nothing about a sandbox, and a default-deny
-NetworkPolicy must admit the workers.</p>
-
-<h3>3. A client of the mesh calls a sandbox</h3>
-<pre><code><span class="c"># once per installation: the entrance's names as a destination of the mesh</span>
-apiVersion: networking.istio.io/v1
-kind: ServiceEntry
-metadata: { name: feos-entrance, namespace: istio-system }
-spec:
-  hosts: ["*.entrance.feos.internal"]
-  addresses: [240.255.70.1]               <span class="c"># an address nothing routes, for the sidecars' DNS</span>
-  location: MESH_EXTERNAL
-  resolution: DNS
-  ports: [{ number: 80, name: http, protocol: HTTP, targetPort: 8444 }]
-  endpoints: [{ address: feos-entrance.feos-system.svc.cluster.local }]
----
-apiVersion: networking.istio.io/v1
-kind: DestinationRule
-metadata: { name: feos-entrance, namespace: istio-system }
-spec:
-  host: "*.entrance.feos.internal"
-  trafficPolicy:
-    tls:
-      mode: ISTIO_MUTUAL                  <span class="c"># the client's own workload certificate</span>
-      sni: entrance.feos.internal         <span class="c"># Istio's own SNI would hold the *</span>
-      subjectAltNames: [spiffe://sandboxes.feos.internal/feos/sandbox-api]</code></pre>
-<pre><code><span class="c"># per sandbox: the port and who may call it</span>
-spec:
+<pre><code>spec:
   ports:
-    - port: 3000
-      clients: ["spiffe://cluster.local/ns/shop/sa/web"]
-
-<span class="c"># in a pod of shop/web, with its sidecar: plain HTTP, the sidecar makes the mTLS</span>
-curl http://3000--agent-1--agents.entrance.feos.internal/</code></pre>
-<figure>
-<svg viewBox="0 0 1000 330" role="img" aria-label="Paths between the mesh and a sandbox">
-  <g font-size="13" text-anchor="middle">
-    <rect x="20" y="30" width="200" height="76" rx="10" class="b-k8s"/><text x="120" y="58" font-weight="700" class="t-k8s">client pod</text><text x="120" y="78" font-size="12" class="t-m">app → its sidecar</text><text x="120" y="94" font-size="12" class="t-m mono">…/ns/shop/sa/web</text>
-    <rect x="20" y="130" width="200" height="76" rx="10" class="b-k8s"/><text x="120" y="158" font-weight="700" class="t-k8s">ingress gateway</text><text x="120" y="178" font-size="12" class="t-m">Gateway, VirtualService,</text><text x="120" y="194" font-size="12" class="t-m">a Host rewrite</text>
-    <rect x="370" y="60" width="220" height="120" rx="10" class="b-cp"/><text x="480" y="90" font-weight="700" class="t-cp">the entrance</text><text x="480" y="110" font-size="12" class="t-m mono">feos-entrance:8444</text><text x="480" y="130" font-size="12" class="t-m">client ID among the port's</text><text x="480" y="146" font-size="12" class="t-m">clients? else 403, no wake</text><text x="480" y="164" font-size="12" class="t-m">sets X-Forwarded-Client-Cert</text>
-    <rect x="760" y="60" width="220" height="120" rx="10" class="b-os"/><text x="870" y="90" font-weight="700" class="t-os">sandbox agent-1</text><text x="870" y="110" font-size="12" class="t-m">woken for the request</text><text x="870" y="130" font-size="12" class="t-m mono">127.0.0.1:3000</text><text x="870" y="150" font-size="12" class="t-m">over FeOS's port forward</text>
-    <rect x="760" y="240" width="220" height="70" rx="10" class="b-os"/><text x="870" y="266" font-weight="700" class="t-os">the node, feos-authn</text><text x="870" y="286" font-size="12" class="t-m">the sandbox's certificate</text>
-    <rect x="370" y="240" width="220" height="70" rx="10" class="b-k8s"/><text x="480" y="266" font-weight="700" class="t-k8s">service orders</text><text x="480" y="286" font-size="12" class="t-m">its sidecar, its policy</text>
-  </g>
-  <path d="M220,68 L366,95" class="l-k8s" marker-end="url(#a-k8s)"/>
-  <text x="232" y="56" font-size="11.5" class="t-k8s">mTLS, ISTIO_MUTUAL</text>
-  <path d="M220,168 L366,145" class="l-k8s" marker-end="url(#a-k8s)"/>
-  <text x="232" y="190" font-size="11.5" class="t-k8s">mTLS as the gateway</text>
-  <path d="M590,120 L756,120" class="l-os" marker-end="url(#a-os)"/>
-  <text x="600" y="112" font-size="11.5" class="t-os">HTTP, a pipe</text>
-  <path d="M870,180 L870,236" class="l-os" marker-end="url(#a-os)"/>
-  <text x="880" y="214" font-size="11.5" class="t-os">http://orders/</text>
-  <path d="M760,275 L594,275" class="l-os" marker-end="url(#a-os)"/>
-  <text x="600" y="267" font-size="11.5" class="t-os">mTLS, the sandbox's ID</text>
-</svg>
-<figcaption><span class="fig-no">Fig. 3</span><b>In through the entrance, out through the node.</b> A client of the mesh
-reaches a sandbox's port at the entrance with its own workload certificate; an ingress gateway is such a client, for
-callers outside the mesh. A sandbox reaches a service of the mesh through its node, which presents the sandbox's
-certificate. No proxy of the mesh runs in or beside a sandbox, and no object is made per sandbox or per port.</figcaption>
-</figure>
-
-<h3>4. From apply to request</h3>
-<ol class="prose">
-  <li>A client applies a Sandbox whose <code>ports</code> name port 3000 with its clients.</li>
-  <li>The controller resolves and places it and writes the port into the status: <code>status.endpoints.ports[]</code> with <code>host: 3000--agent-1--agents.entrance.feos.internal</code>, <code>from: spec</code>, <code>scope: cluster</code>, and the condition <code>PortsServed</code> true; false with <code>NoEntrance</code> when the installation has no entrance, or <code>NameTooLong</code> for a name over 63 characters. Nothing else is made: no Service, no route, no VirtualService, no DNS record. The status is the routing table, which the control plane indexes by host.</li>
-  <li>The client's app calls <code>http://3000--agent-1--agents.entrance.feos.internal/</code>. Its sidecar answers the name from the ServiceEntry, opens mutual TLS to <code>feos-entrance:8444</code> with the workload's certificate and the SNI of the DestinationRule, and checks that the other side is <code>spiffe://sandboxes.feos.internal/feos/sandbox-api</code>. The status's <code>url</code> says <code>https</code>: the connection is TLS, made by the sidecar.</li>
-  <li>The entrance verifies the client's certificate by <code>--peer-roots</code>, takes its one SPIFFE ID, finds the sandbox by the request's host, and refuses an ID that is not among the port's clients with 403, before the sandbox wakes.</li>
-  <li>It wakes the sandbox, resumed or restored from the object store, and pipes the request to <code>127.0.0.1:3000</code> in it, upgrades included. The sandbox reads who called in <code>X-Forwarded-Client-Cert: By=spiffe://sandboxes.feos.internal/feos/sandbox-api;URI=spiffe://cluster.local/ns/shop/sa/web</code>; whatever the client sent in that header is replaced.</li>
-  <li>A change of <code>clients</code> takes effect in place, with the next request. A port that names clients cannot be exposed on the internet by a call: <code>expose_port</code> refuses it.</li>
-</ol>
-
-<h3>5. Through an ingress gateway</h3>
-<p class="prose">Callers outside the mesh, or in another cluster's mesh that shares a root, reach a sandbox through the
-mesh's ingress gateway, which is then the port's client. A Gateway takes a wildcard host, and a VirtualService sends it
-to the entrance:</p>
-<pre><code>apiVersion: networking.istio.io/v1
-kind: VirtualService
-metadata: { name: feos-sandboxes, namespace: istio-system }
-spec:
-  gateways: [istio-system/sandbox-gateway]
-  hosts: ["*.sandboxes.example.com"]
-  http:
-    - name: feos-sandboxes
-      route: [{ destination: { host: gateway.entrance.feos.internal, port: { number: 80 } } }]
-<span class="c"># gateway.entrance.feos.internal: one more ServiceEntry to feos-entrance:8444,
-# under the wildcard DestinationRule above</span>
-
-<span class="c"># the sandbox admits the gateway</span>
-ports:
-  - port: 3000
-    clients: ["spiffe://cluster.local/ns/istio-system/sa/istio-ingressgateway"]</code></pre>
+    - port: 8080             <span class="c"># https://8080--demo--agents.&lt;port domain&gt;</span>
+  exposeByCall: Denied       <span class="c"># optional: callers may not expose further ports</span></code></pre>
 <ul class="facts">
-  <li><b>The Host is the entrance's.</b> The entrance finds the sandbox by <code>&lt;port&gt;--&lt;sandbox&gt;--&lt;namespace&gt;.&lt;entrance domain&gt;</code>, and a VirtualService cannot derive one host from another. The gateway needs a filter that sets the Host from the public name (an EnvoyFilter with a few lines of Lua), which is no stable API of Istio's.</li>
-  <li><b>The sandbox sees the gateway.</b> The entrance replaces the client certificate header, so the sandbox learns the gateway's ID, not the caller's. Who may call decides the gateway's AuthorizationPolicy, by the caller's principal and the host. ADR 0071 declined this pattern for FeOS itself; an installation may build it, and FeOS needs nothing for it but the gateway's ID among the port's clients.</li>
-  <li><b>The sandbox API the same way.</b> A gateway can publish the sandbox API too: a VirtualService to <code>feos-sandbox-api.feos-system.svc:443</code> and a DestinationRule with <code>tls.mode: SIMPLE</code>, the SNI <code>feos-sandbox-api.feos-system.svc</code> and FeOS's roots as its CA. A caller still brings a service account's token the cluster takes.</li>
-</ul>
-
-<h3>Limits</h3>
-<ul class="facts">
-  <li><b>Deny by default.</b> Once a mesh trusts FeOS's roots, a policy that admits any authenticated peer admits every sandbox. A mesh's owner denies the installation's trust domain where it is not meant.</li>
-  <li><b>Sidecars and HTTP only.</b> Istio's ambient mode is not served (it needs the mesh's own tunnel), nor a mesh service that does not speak HTTP.</li>
-  <li><b>Exact server IDs.</b> <code>serverIDs</code> of a credential match exactly; a port's <code>clients</code> may end in <code>*</code>.</li>
-  <li><b>The leader.</b> The entrance runs on the leading replica; a failover moves it with the leadership.</li>
+  <li><b>Where it is served</b> is in <code>status.endpoints.ports</code> (<code>url</code>, and <code>from: spec</code> or <code>call</code>); the condition <code>PortsServed</code> says whether it is. A name longer than 63 characters is not served.</li>
+  <li><b>Exposing is a right</b>, <code>sandboxes/expose</code>, part of <code>sandbox-user</code>. An agent that was turned by what it read can publish the sandbox's files this way: where that matters, set <code>exposeByCall: Denied</code> and name the ports in the spec. An agent's token cannot change the spec.</li>
+  <li><b>Needs the installation's part.</b> Ports are served on the internet only where the installation has a port domain behind its gateway (<a href="operations.html#settings">Operations</a>).</li>
+  <li><b>Ports change in place.</b> Adding or removing one takes effect on the running sandbox.</li>
 </ul>
 </section>
 
-
-<nav class="pager"><a href="sandboxes.html">← A sandbox's life</a><a href="credentials.html">Credentials and rights →</a></nav>
+<nav class="pager"><a href="guide.html">← Using sandboxes</a><a href="mesh.html">Service mesh →</a></nav>
 
 <footer>These pages are <code>kubernetes/docs/architecture/</code> in
-<a href="https://github.com/gardenlinux/FeOS">FeOS</a>; <code>feos-admin</code> serves them at <code>/docs/</code>. The
-decisions are <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md">ADR 0070</a>,
-<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a>
-and <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a>
-among <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/README.md">FeOS's ADRs</a>, their open
-questions in the <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/BACKLOG.md">BACKLOG</a>.</footer>
+<a href="https://github.com/gardenlinux/FeOS">FeOS</a>; <code>feos-admin</code> serves them at <code>/docs/</code>. Why it is
+built this way: <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md">ADR 0070</a>,
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a> and
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a>; what is still open: the
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/BACKLOG.md">BACKLOG</a>.</footer>
 </div>
 <script src="theme.js"></script>
 </body>
