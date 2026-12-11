@@ -20,7 +20,7 @@ The pages in [docs/architecture/](docs/architecture/index.html), which
 | [Using sandboxes](docs/architecture/guide.html) | integrating: roles, creating, calling over REST and MCP, idle times, errors |
 | [Network and credentials](docs/architecture/network.html) | egress, HTTP credentials, ports |
 | [Service mesh](docs/architecture/mesh.html) | a sandbox's identity, Istio |
-| [API reference](docs/architecture/api.html) | every field, route, tool and error; the contract is [sandbox-api.openapi.json](docs/architecture/sandbox-api.openapi.json) |
+| [API reference](docs/architecture/api.html) | every field, route, tool and error; the contract is [sandbox-api.openapi.json](docs/architecture/sandbox-api.openapi.json), OpenAPI 3.1 made from its code, which the [API explorer](docs/architecture/sandbox-api/index.html) shows and tries |
 | [Architecture](docs/architecture/architecture.html) | how it works inside |
 | [Operations](docs/architecture/operations.html) | requirements, install, settings, observing, upgrades, drains, troubleshooting |
 
