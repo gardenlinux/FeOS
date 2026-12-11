@@ -272,6 +272,7 @@ func (n *Node) newNodeServer() *grpc.Server {
 		networkv1.RegisterNameServiceServer(srv, n.names)
 	}
 	volumev1.RegisterVolumeServiceServer(srv, n.volumes)
+	networkv1.RegisterTrafficServiceServer(srv, trafficService{})
 	return srv
 }
 

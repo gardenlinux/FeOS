@@ -940,6 +940,14 @@ func (p *podService) delete(ctx context.Context, id string) error {
 		p.change(id, func(pd *pod) { pd.guestDown = true })
 		return err
 	}
+	// A running pod's containers get their SIGTERM and the grace feosd
+	// gives them; any other pod has no process to wait for.
+	if d := p.n.cfg.DeleteRunningDelay; d > 0 {
+		if info, err := p.get(id); err == nil && info.State == podv1.PodState_POD_STATE_RUNNING && !sleep(ctx, d) {
+			p.change(id, func(pd *pod) { pd.guestDown = true })
+			return status.FromContextError(ctx.Err()).Err()
+		}
+	}
 	p.mu.Lock()
 	pd := p.pods[id]
 	if pd == nil {

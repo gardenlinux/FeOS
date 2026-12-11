@@ -26,6 +26,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	containerv1 "github.com/gardenlinux/feos/go/gen/feos/container/v1"
+	networkv1 "github.com/gardenlinux/feos/go/gen/feos/network/v1"
 	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 	"github.com/gardenlinux/feos/go/internal/podid"
 )
@@ -256,6 +257,42 @@ func TestSuspendWaitsBehindBringUp(t *testing.T) {
 		t.Fatalf("suspend behind the bring-up: %v", err)
 	}
 	waitState(t, pc, id.String(), podv1.PodState_POD_STATE_SUSPENDED)
+}
+
+// With DeleteRunningDelay a DeletePod of a running pod answers after it,
+// as feosd's once the containers' SIGTERM grace is over; of a suspended
+// pod at once.
+func TestDeleteRunningDelay(t *testing.T) {
+	e := newEnv(t)
+	in := e.instance("i1", caIss)
+	const delay = 400 * time.Millisecond
+	e.start("n1", in, func(c *Config) { c.DeleteRunningDelay = delay })
+	pc := pods(t, in, "n1")
+	ctx := context.Background()
+
+	running, _ := createRunning(t, pc)
+	begin := time.Now()
+	if _, err := pc.DeletePod(ctx, &podv1.DeletePodRequest{PodId: running.String()}); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(begin); took < delay {
+		t.Fatalf("the delete of a running pod took %v, want at least %v", took, delay)
+	}
+	_, err := pc.GetPod(ctx, &podv1.GetPodRequest{PodId: running.String()})
+	wantCode(t, err, codes.NotFound, "no pod "+running.String())
+
+	paused, _ := createRunning(t, pc)
+	if _, err := pc.SuspendPod(ctx, &podv1.SuspendPodRequest{PodId: paused.String()}); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, pc, paused.String(), podv1.PodState_POD_STATE_SUSPENDED)
+	begin = time.Now()
+	if _, err := pc.DeletePod(ctx, &podv1.DeletePodRequest{PodId: paused.String()}); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(begin); took >= delay {
+		t.Fatalf("the delete of a suspended pod took %v, want less than %v", took, delay)
+	}
 }
 
 func TestHibernateAndRestore(t *testing.T) {
@@ -1457,5 +1494,23 @@ func TestHibernationOfAReplacedPod(t *testing.T) {
 	wantCode(t, h.err, codes.NotFound, "")
 	if info := waitState(t, pc, id, podv1.PodState_POD_STATE_RUNNING); info.Hibernation != nil || len(store.Heads()) != 0 {
 		t.Fatalf("the new pod: %v, heads %v", info, store.Heads())
+	}
+}
+
+// A stream of traffic records stays open and sends nothing: the node's
+// pods make no traffic.
+func TestTrafficRecordsStayQuiet(t *testing.T) {
+	e := newEnv(t)
+	in := e.instance("i1", caIss)
+	e.start("n1", in)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	st, err := networkv1.NewTrafficServiceClient(conn(t, in, "n1")).StreamTrafficRecords(ctx, &networkv1.StreamTrafficRecordsRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := st.Recv()
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("a record %v, or %v; want the stream open until its caller's end", rec, err)
 	}
 }

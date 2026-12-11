@@ -12,7 +12,9 @@
 // provisioning pass), --fake-processes (attached services start, list and
 // stop), --exit 'job/*=0@3s' (deploy jobs finish), --start-log (log
 // tails show lines) and --port-addr 8080=127.0.0.1:18080 (routes and
-// probes reach a local server).
+// probes reach a local server). For a load test of a control plane:
+// --pending-delay 393ms and --delete-running-delay 10s, the times feosd
+// takes to bring a sandbox up and to delete a running one.
 //
 // Every flag has an environment variable FERUN_TESTNODE_<NAME> (upper
 // snake case of the flag); a flag wins over its variable. SIGINT and
@@ -119,6 +121,7 @@ func parse(args []string, getenv func(string) string) (testnode.Config, slog.Lev
 	objectStore := fs.String("object-store", "", "the name of an object store in this process's memory, so that pods hibernate (no other process shares it); empty: none")
 	objectStoreDir := fs.String("object-store-dir", "", "a directory that holds an object store, shared by every test node that names it; empty: none")
 	pendingDelay := fs.Duration("pending-delay", 2*time.Second, "how long a pod's bring-up takes")
+	deleteRunningDelay := fs.Duration("delete-running-delay", 0, "how long a DeletePod of a running pod takes, as feosd waits up to 10s for its containers after their SIGTERM; a pod in any other state goes at once")
 	abortOnCancel := fs.Bool("abort-on-cancel", false, "mutating pod calls stop where today's feosd does when their request is cancelled")
 	maxStreams := fs.Uint("max-streams", 1024, "the HTTP/2 stream limit of the node connections")
 	cpus := fs.Uint("cpus", 16, "the CPU cores the node reports")
@@ -191,6 +194,7 @@ func parse(args []string, getenv func(string) string) (testnode.Config, slog.Lev
 		Mesh:          *onMesh,
 		MeshEndpoint:  *meshEndpoint,
 
+		DeleteRunningDelay:  *deleteRunningDelay,
 		FakeExec:            *fakeExec,
 		CheckSecurityGroups: *checkGroups,
 		CheckNameTables:     *checkTables,

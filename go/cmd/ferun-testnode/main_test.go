@@ -53,9 +53,12 @@ func TestParse(t *testing.T) {
 		t.Fatalf("FERUN_TESTNODE_FAKE_EXEC: %v, %v", cfg.FakeExec, err)
 	}
 	cfg, level, err = parse([]string{"--name", "from-flag", "--disk", "512", "--log-level", "debug", "--abort-on-cancel",
-		"--mesh-endpoint", "10.0.0.9:51820"}, func(k string) string { return env[k] })
+		"--mesh-endpoint", "10.0.0.9:51820", "--delete-running-delay", "10s"}, func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.DeleteRunningDelay != 10*time.Second {
+		t.Fatalf("delete running delay %v", cfg.DeleteRunningDelay)
 	}
 	if cfg.Name != "from-flag" || cfg.ServerName != "ferun.example.test" || cfg.TrustDomain != "feos.local" ||
 		!slices.Equal(cfg.Addrs, []string{"10.0.0.1:7443", "10.0.0.2:7443"}) || cfg.MemoryBytes != 8<<30 || cfg.DiskBytes != 512 ||

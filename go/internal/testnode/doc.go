@@ -28,7 +28,10 @@
 // feosd from before that). A Script injects faults and scripted answers
 // while the node runs, before a call or at a point inside its work
 // (HibernateUpload, HibernateHead); Restart, Crash and Partition play what
-// happens to a real node.
+// happens to a real node. Config.PendingDelay and
+// Config.DeleteRunningDelay set how long a pod's bring-up and the delete
+// of a running pod take, as feosd's do. Its TrafficService is a node's
+// whose pods make no traffic: a stream that stays open and sends nothing.
 //
 // For an environment's pods (ADR 0018) it serves VolumeService,
 // SecurityGroupService and NameService over records in memory with

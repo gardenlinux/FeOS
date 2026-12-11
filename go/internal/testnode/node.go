@@ -63,6 +63,14 @@ type Config struct {
 	ObjectStore *ObjectStore
 	// PendingDelay is how long a pod's bring-up takes: PENDING → RUNNING.
 	PendingDelay time.Duration
+	// DeleteRunningDelay is how long a DeletePod of a RUNNING pod takes
+	// before it answers, as feosd answers once the pod's containers ended,
+	// at most 10 s after their SIGTERM: a main process that does not end
+	// on SIGTERM (sleep infinity) takes all of it. A pod in any other
+	// state (suspended, pending, stopped, hibernated) goes at once. It
+	// adds to the script's delay of DeletePod (Script.SetDelay) and is
+	// cut where that one is.
+	DeleteRunningDelay time.Duration
 	// AbortOnCancel makes mutating PodService calls stop where today's
 	// feosd does when their request is cancelled (a cancelled RestorePod
 	// leaves the pod PENDING without a bring-up, a cancelled SuspendPod
