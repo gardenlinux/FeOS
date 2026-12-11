@@ -62,6 +62,12 @@ nav .m{--mc:#667085}.m.get{--mc:#16803c}.m.post{--mc:#2563eb}.m.put{--mc:#b45309
 .pill.ok{color:var(--good);border-color:currentColor;font-weight:650}.pill.err{color:var(--bad);border-color:currentColor;font-weight:650}
 .bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:14px 0}
 .bar select{width:auto;max-width:100%}
+.explorer .bar{font-size:13.5px;gap:10px}
+.explorer .bar>code{font-size:13px;padding:4px 10px;border-radius:6px;color:var(--fg2)}
+.explorer .bar .btn{font-size:13.5px;padding:4px 12px;line-height:1.4}
+.spec-link{display:inline-flex;gap:6px;align-items:baseline;padding:4px 10px;border:1px solid var(--line);border-radius:6px;text-decoration:none;background:var(--soft)}
+.spec-link b{font:600 13px var(--mono);color:var(--accent)}
+.spec-link:hover{border-color:var(--accent)}
 .btn{border:1px solid var(--line);background:var(--bg);border-radius:6px;padding:5px 13px;cursor:pointer;white-space:nowrap}
 .btn:hover{border-color:var(--muted)}.btn:disabled{opacity:.5;cursor:default}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
@@ -527,9 +533,10 @@ function renderSpec() {
     $('h1', {}, info.title || 'API', info.version && $('span', { class: 'pill' }, info.version)),
     md(info.description),
     $('div', { class: 'bar' },
-      serverSelect || $('code', { class: 'muted' }, baseUrl()),
+      $('span', { class: 'fl' }, 'Server'), serverSelect || $('code', { class: 'muted' }, baseUrl()),
       cfg.tryIt && (schemes().length || cfg.mcp) ? authButton() : null,
-      $('a', { class: 'small', href: specUrl.href, target: '_blank', rel: 'noopener' }, 'OpenAPI ' + (spec.openapi || '')),
+      $('a', { class: 'spec-link', href: specUrl.href, target: '_blank', rel: 'noopener', title: 'The OpenAPI document this page shows' },
+        $('b', {}, specUrl.pathname.split('/').pop() || 'openapi.json'), $('span', { class: 'muted' }, ' OpenAPI ' + (spec.openapi || '') + ' · JSON')),
       $('button', { class: 'btn', type: 'button', onclick: () => { const all = [...document.querySelectorAll('.op')]; const open = !all.every(d => d.open); all.forEach(d => d.open = open); } }, 'Expand all')));
 
   // Operations grouped by their first tag, tags in the order the document declares them.

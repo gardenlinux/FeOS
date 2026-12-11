@@ -182,8 +182,7 @@ func document() (*oaDocument, error) {
 				"and so are a path the API does not serve (404) and a method a path does not take (405, with Allow). " +
 				"The one exception is MCP's transport at /mcp, whose own refusals are the MCP SDK's plain text. " +
 				"A JSON body is taken whatever its Content-Type.\n\n" +
-				"This document is made from the sandbox API's code (kubernetes/internal/sandboxapi). How an application calls it, with its token, " +
-				"its CA and its errors' retries: docs/architecture/guide.html; a sandbox as an MCP server: docs/architecture/mcp.html.",
+				"This document is made from the sandbox API's code (kubernetes/internal/sandboxapi).",
 			License: oaLicense{Name: "Apache-2.0", Identifier: "Apache-2.0"},
 			// The API's version, the first segment of its paths.
 			Version: "v1",
