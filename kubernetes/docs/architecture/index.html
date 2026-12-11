@@ -33,9 +33,9 @@
     </ul>
     <p class="group">Reference</p>
     <ul>
-      <li><a href="api.html">API reference</a></li>
-      <li><a href="sandbox-api/">API explorer</a></li>
-      <li><a href="sandbox-api.openapi.json">OpenAPI document</a></li>
+      <li><a href="api.html">Kubernetes API</a></li>
+      <li><a href="sandbox-api/">OpenAPI</a></li>
+      <li><a href="mcp.html">MCP</a></li>
     </ul>
     <p class="group">Run it</p>
     <ul>
@@ -142,10 +142,13 @@ of the control plane, with a service account's token. A call does not pass the A
   <a class="card" href="guide.html"><b>Using sandboxes</b><span>Set up a namespace, create a sandbox, call it over REST and MCP from your application, and what happens while it idles.</span></a>
   <a class="card" href="network.html"><b>Network and credentials</b><span>What a sandbox may reach, how it calls an API without holding the secret, and how its ports are reached.</span></a>
   <a class="card" href="mesh.html"><b>Service mesh</b><span>A sandbox's identity, and calls between sandboxes and the services of a mesh such as Istio.</span></a>
-  <a class="card" href="api.html"><b>API reference</b><span>Every field of the kinds, every route and tool of the sandbox API, MCP, errors, roles.</span></a>
 </div>
-<p class="prose">The sandbox API's contract is <a href="sandbox-api.openapi.json">sandbox-api.openapi.json</a> (OpenAPI
-3.1). The <a href="sandbox-api/">API explorer</a> shows it and tries its routes from the browser.</p>
+<h3>Reference</h3>
+<div class="pages">
+  <a class="card" href="api.html"><b>Kubernetes API</b><span>The kinds, field by field: Sandbox, HTTPCredential, SandboxNode, ImageBake; admission and roles.</span></a>
+  <a class="card" href="sandbox-api/"><b>OpenAPI</b><span>The sandbox API's REST routes, from its OpenAPI document: parameters, answers, errors, rights.</span></a>
+  <a class="card" href="mcp.html"><b>MCP</b><span>A sandbox as an MCP server: the endpoint, the tools by right, results and refusals.</span></a>
+</div>
 <h3>Run it</h3>
 <div class="pages">
   <a class="card" href="architecture.html"><b>Architecture</b><span>How it works inside: the control plane, what runs on a worker, how a sandbox pauses, hibernates and comes back.</span></a>

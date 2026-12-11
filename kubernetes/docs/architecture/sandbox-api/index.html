@@ -13,22 +13,24 @@
     api-spec  URL of the OpenAPI document, relative to this page. Empty: no REST part.
     api-mcp   URL of the MCP endpoint. Empty: no MCP part.
     api-try   "on" lets visitors send requests from the page, "off" is read-only.
-  ?spec= and ?mcp= override the tags for same-origin URLs only.
+  ?spec= and ?mcp= override the tags for same-origin URLs only; ?try= overrides api-try.
+
+  Here among the pages of FeOS sandboxes on Kubernetes: their stylesheet and script (../docs.css,
+  ../docs.js) and their sidebar, which their build writes between the docs: side markers.
 -->
-<meta name="api-spec" content="/api/sandbox-api/openapi.json">
+<meta name="api-spec" content="../sandbox-api.openapi.json">
 <meta name="api-mcp" content="">
-<meta name="api-try" content="on">
+<meta name="api-try" content="off">
+<link rel="stylesheet" href="../docs.css">
 <style>
-:root{color-scheme:light dark;--bg:#fff;--fg:#1a1d21;--muted:#667085;--line:#e4e7ec;--soft:#f6f7f9;--accent:#2563eb;--bad:#c62828;--good:#16803c;--type:#0e7490;--warn:#b45309;
-  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-@media(prefers-color-scheme:dark){:root{--bg:#111316;--fg:#e6e8eb;--muted:#98a2b3;--line:#2a2e35;--soft:#191c21;--accent:#6ea8fe;--bad:#f87171;--good:#4ade80;--type:#5eead4;--warn:#fbbf24}}
+/* Among the documentation's pages: its colours, theme and frame (../docs.css), this page's
+   operations in a column on the right. */
+:root{--soft:var(--surface);--accent:var(--k8s);--bad:var(--warn);--good:var(--net);--type:var(--cp);--amber:var(--os)}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;grid-template-columns:280px minmax(0,1fr)}
-aside{position:sticky;top:0;height:100vh;overflow:auto;border-right:1px solid var(--line);background:var(--soft);padding:16px 12px}
-aside .title{font-weight:650;margin:0 4px 10px;overflow-wrap:anywhere}
-aside .back{display:block;margin:0 4px 12px;font-size:13px;color:var(--muted);text-decoration:none}
-aside .back:hover{color:var(--fg)}
-main{padding:28px 36px 80px;max-width:1040px;width:100%}
+.explorer{display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:40px;align-items:start}
+.explorer .main-col{min-width:0;padding-top:40px;font-size:15px;line-height:1.55}
+.ops{position:sticky;top:0;height:100vh;overflow:auto;padding:40px 2px 16px 0;font-size:14px}
+.ops .title{font-weight:650;margin:0 4px 10px;overflow-wrap:anywhere}
 input,select,textarea,button{font:inherit;color:inherit}
 input,select,textarea{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 9px;width:100%;min-width:0}
 textarea{font:13px/1.5 var(--mono);resize:vertical}
@@ -37,24 +39,24 @@ input.bad{border-color:var(--bad)}
 /* methods: one colour each, used for badges, card edges and nav labels */
 .op{--mc:#667085}.get{--mc:#16803c}.post{--mc:#2563eb}.put{--mc:#b45309}.patch{--mc:#7c3aed}.delete{--mc:#c62828}
 nav .m{--mc:#667085}.m.get{--mc:#16803c}.m.post{--mc:#2563eb}.m.put{--mc:#b45309}.m.patch{--mc:#7c3aed}.m.delete{--mc:#c62828}
-nav .g{margin-top:16px}
-nav .gt{font-size:11.5px;font-weight:650;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:0 4px 4px}
-nav a{display:flex;gap:8px;align-items:center;padding:4px;border-radius:5px;color:inherit;text-decoration:none;font-size:13.5px}
-nav a:hover{background:var(--line)}
-nav a span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-nav .m{font:700 9.5px/1 var(--mono);text-transform:uppercase;flex:none;width:46px;text-align:center;padding:3px 0;border-radius:3px;color:var(--mc);background:color-mix(in srgb,var(--mc) 14%,transparent)}
-@media(prefers-color-scheme:dark){nav .m{color:color-mix(in srgb,var(--mc) 45%,#fff)}}
-h1{font-size:28px;line-height:1.2;margin:0 0 6px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
-h2{font-size:21px;margin:44px 0 6px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
-h2+p{color:var(--muted);margin-top:0}
-h4{font-size:15px;font-weight:650;margin:26px 0 4px;padding-bottom:7px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:baseline}
-h5{font-size:14px;margin:14px 0 4px}
-p{margin:6px 0}ul,ol{margin:6px 0;padding-left:22px}
-a{color:var(--accent)}
-code,.code{font-family:var(--mono);font-size:13px}
-p code,li code{background:color-mix(in srgb,var(--fg) 7%,transparent);border-radius:4px;padding:1px 5px}
+.ops nav .g{margin-top:16px}
+.ops nav .gt{font-size:11.5px;font-weight:650;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:0 4px 4px}
+.ops nav a{display:flex;gap:8px;align-items:center;padding:4px;border-radius:5px;color:inherit;text-decoration:none;font-size:13.5px}
+.ops nav a:hover{background:var(--line)}
+.ops nav a span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ops nav .m{font:700 9.5px/1 var(--mono);text-transform:uppercase;flex:none;width:46px;text-align:center;padding:3px 0;border-radius:3px;color:var(--mc);background:color-mix(in srgb,var(--mc) 14%,transparent)}
+:root:not([data-theme="light"]) .ops nav .m{color:color-mix(in srgb,var(--mc) 45%,#fff)}
+#content h1{font-size:clamp(1.9rem,4vw,2.6rem);line-height:1.1;margin:0 0 12px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+#content h2{font-size:21px;margin:44px 0 6px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+#content h2+p{color:var(--muted);margin-top:0}
+#content h4{font-size:15px;font-weight:650;margin:26px 0 4px;padding-bottom:7px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:baseline}
+#content h5{font-size:14px;margin:14px 0 4px}
+#content p{margin:6px 0}#content ul,#content ol{margin:6px 0;padding-left:22px}
+#content a{color:var(--accent)}
+#content code,.code{font-family:var(--mono);font-size:13px}
+#content p code,#content li code{background:color-mix(in srgb,var(--fg) 7%,transparent);border-radius:4px;padding:1px 5px}
 .code{background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:8px 0;overflow:auto;max-height:480px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5}
-.code .k{color:var(--accent)}.code .s{color:var(--good)}.code .n{color:var(--warn)}
+.code .k{color:var(--accent)}.code .s{color:var(--good)}.code .n{color:var(--amber)}
 .muted{color:var(--muted)}.small{font-size:13px}
 .pill{font-size:12px;font-weight:500;border:1px solid var(--line);border-radius:99px;padding:1px 9px;color:var(--muted);white-space:nowrap}
 .pill.ok{color:var(--good);border-color:currentColor;font-weight:650}.pill.err{color:var(--bad);border-color:currentColor;font-weight:650}
@@ -63,7 +65,7 @@ p code,li code{background:color-mix(in srgb,var(--fg) 7%,transparent);border-rad
 .btn{border:1px solid var(--line);background:var(--bg);border-radius:6px;padding:5px 13px;cursor:pointer;white-space:nowrap}
 .btn:hover{border-color:var(--muted)}.btn:disabled{opacity:.5;cursor:default}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
-@media(prefers-color-scheme:dark){.btn.primary{color:#0b1220}}
+:root:not([data-theme="light"]) .btn.primary{color:#0b1220}
 /* cards */
 .op{border:1px solid var(--line);border-left:4px solid var(--mc);border-radius:8px;margin:10px 0;scroll-margin-top:12px;overflow:hidden}
 .op>summary{display:flex;gap:12px;align-items:center;padding:9px 12px;cursor:pointer;list-style:none;background:color-mix(in srgb,var(--mc) 6%,transparent)}
@@ -90,7 +92,7 @@ p code,li code{background:color-mix(in srgb,var(--fg) 7%,transparent);border-rad
 .tabs.line .tab[aria-selected=true]{border-bottom-color:var(--accent);color:var(--fg)}
 .tabs.codes .tab{--sc:var(--muted);font:600 13px var(--mono);display:flex;gap:6px;align-items:center}
 .tabs.codes .tab::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--sc)}
-.tabs.codes .tab.ok{--sc:var(--good)}.tabs.codes .tab.err{--sc:var(--bad)}.tabs.codes .tab.redir{--sc:var(--warn)}
+.tabs.codes .tab.ok{--sc:var(--good)}.tabs.codes .tab.err{--sc:var(--bad)}.tabs.codes .tab.redir{--sc:var(--amber)}
 .tabs.codes .tab[aria-selected=true]{color:var(--fg);border-color:var(--sc);background:color-mix(in srgb,var(--sc) 12%,transparent)}
 .tname{font:600 13px var(--mono);color:var(--type)}
 /* schema rows: name on the left, type and explanation on the right */
@@ -121,19 +123,51 @@ dialog{border:1px solid var(--line);border-radius:10px;background:var(--bg);colo
 dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog h3{margin:0 0 12px}dialog label{display:block;margin:12px 0 4px;font-weight:600}
 [hidden]{display:none!important}
-@media(max-width:800px){body{display:block}aside{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line)}nav{display:none}main{padding:18px 14px 60px}
+@media(max-width:960px){.explorer{display:block}.ops{position:static;height:auto;padding:0}.ops nav{display:none}.explorer .main-col{padding-top:24px}
   .body{padding:6px 12px 14px}.fields{grid-template-columns:minmax(0,1fr);gap:4px}.fields input,.fields select{margin-bottom:6px}
   .prop{grid-template-columns:minmax(0,1fr)}.op>summary{flex-wrap:wrap;gap:6px 10px}.op .sum{flex-basis:100%;white-space:normal}}
 </style>
 </head>
 <body>
-<aside>
-  <a class="back" href="../index.html">← Documentation</a>
+<div class="layout">
+<!-- docs: side -->
+<aside class="side">
+  <a class="brand" href="../index.html"><span class="os">FeOS</span> sandboxes<small>on Kubernetes</small></a>
+  <nav class="side-nav" aria-label="Documentation">
+    <p class="group">Use it</p>
+    <ul>
+      <li><a href="../index.html">Start</a></li>
+      <li><a href="../guide.html">Using sandboxes</a></li>
+      <li><a href="../network.html">Network and credentials</a></li>
+      <li><a href="../mesh.html">Service mesh</a></li>
+    </ul>
+    <p class="group">Reference</p>
+    <ul>
+      <li><a href="../api.html">Kubernetes API</a></li>
+      <li><a href="../sandbox-api/" aria-current="page">OpenAPI</a></li>
+      <li><a href="../mcp.html">MCP</a></li>
+    </ul>
+    <p class="group">Run it</p>
+    <ul>
+      <li><a href="../architecture.html">Architecture</a></li>
+      <li><a href="../operations.html">Operations</a></li>
+    </ul>
+  </nav>
+  <div class="side-foot"><a href="https://github.com/gardenlinux/FeOS/tree/master/kubernetes">FeOS on GitHub</a><button class="theme" type="button" id="theme" aria-label="Switch theme"><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button></div>
+</aside>
+<!-- end: side -->
+<main class="wrap explorer">
+<div class="main-col">
+  <p class="eyebrow">Reference · the sandbox API</p>
+  <div id="content"></div>
+</div>
+<aside class="ops">
   <div class="title" id="side-title">API</div>
   <input id="filter" type="search" placeholder="Filter" aria-label="Filter operations">
   <nav id="nav"></nav>
 </aside>
-<main id="content"></main>
+</main>
+</div>
 <script>
 'use strict';
 // ---------- configuration ----------
@@ -141,7 +175,7 @@ const meta = n => document.querySelector(`meta[name="api-${n}"]`)?.content.trim(
 const sameOrigin = u => { try { return new URL(u, location.href).origin === location.origin; } catch { return false; } };
 const query = new URLSearchParams(location.search);
 const pick = n => { const q = query.get(n); return q && sameOrigin(q) ? q : meta(n); };
-const cfg = { spec: pick('spec'), mcp: pick('mcp'), tryIt: meta('try') !== 'off' };
+const cfg = { spec: pick('spec'), mcp: pick('mcp'), tryIt: (query.get('try') || meta('try')) !== 'off' };
 
 const METHODS = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'trace'];
 const content = document.getElementById('content');
@@ -864,5 +898,6 @@ function renderMcp() {
   openHash();
 })();
 </script>
+<script src="../docs.js"></script>
 </body>
 </html>

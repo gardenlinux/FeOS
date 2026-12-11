@@ -27,9 +27,9 @@
     </ul>
     <p class="group">Reference</p>
     <ul>
-      <li><a href="api.html">API reference</a></li>
-      <li><a href="sandbox-api/">API explorer</a></li>
-      <li><a href="sandbox-api.openapi.json">OpenAPI document</a></li>
+      <li><a href="api.html">Kubernetes API</a></li>
+      <li><a href="sandbox-api/">OpenAPI</a></li>
+      <li><a href="mcp.html">MCP</a></li>
     </ul>
     <p class="group">Run it</p>
     <ul>
@@ -235,7 +235,7 @@ it is stuck.</p>
 <h2>Tools</h2>
 <ul class="facts">
   <li><b><code>feos-admin</code></b>, the admin panel: namespaces and who has access, sandboxes with their events, files and tools, credentials, workers, and an explorer for the sandbox API. A person signs in with a kubeconfig and sees what RBAC gives them; the panel has no rights of its own. It runs in the cluster or on a person's machine (<code>ghcr.io/gardenlinux/feos/feos-admin</code>) and serves these pages at <code>/docs/</code>. Where others reach it, run it behind TLS with <code>--secure-cookies</code> and <code>--allowed-server</code>.</li>
-  <li><b><code>kubectl sandbox</code></b>: <code>exec</code>, <code>mcp</code> and <code>port-forward</code> from a person's machine (<a href="api.html#kubectl">API reference</a>).</li>
+  <li><b><code>kubectl sandbox</code></b>: <code>exec</code>, <code>mcp</code> and <code>port-forward</code> from a person's machine (<a href="guide.html#call">Using sandboxes</a>).</li>
   <li><b><code>hack/e2e.sh [namespace]</code></b> checks an installation end to end.</li>
   <li><b><code>hack/startupbench/run.sh</code></b> times sandbox starts step by step.</li>
   <li><b>Building and testing</b> the control plane: <a href="https://github.com/gardenlinux/FeOS/blob/master/kubernetes/README.md">kubernetes/README.md</a>.</li>

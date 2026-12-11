@@ -46,6 +46,8 @@ describe('the routes', () => {
     const u = new URL(explorerPath('team-a', 'demo'), 'https://admin.example');
     expect(u.pathname).toBe('/docs/sandbox-api/');
     expect(u.searchParams.get('mcp')).toBe('/api/sandbox-api/v1/namespaces/team-a/sandboxes/demo/mcp');
+    expect(u.searchParams.get('spec')).toBe('/api/sandbox-api/openapi.json');
+    expect(u.searchParams.get('try')).toBe('on');
   });
 });
 

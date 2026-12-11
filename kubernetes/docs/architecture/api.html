@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>API reference · FeOS sandboxes on Kubernetes</title>
+<title>Kubernetes API · FeOS sandboxes on Kubernetes</title>
 <link rel="stylesheet" href="docs.css">
 </head>
 <body>
@@ -27,23 +27,17 @@
     </ul>
     <p class="group">Reference</p>
     <ul>
-      <li><a href="api.html" aria-current="page">API reference</a>
+      <li><a href="api.html" aria-current="page">Kubernetes API</a>
         <ul class="toc">
-        <li><a href="#two">Two APIs</a></li>
+        <li><a href="#kinds">The kinds</a></li>
         <li><a href="#sandbox">Sandbox</a></li>
         <li><a href="#credential">HTTPCredential</a></li>
         <li><a href="#own">SandboxNode and ImageBake</a></li>
         <li><a href="#admission">Admission</a></li>
         <li><a href="#roles">Roles</a></li>
-        <li><a href="#sandbox-api">Sandbox API</a></li>
-        <li><a href="#routes">Routes and tools</a></li>
-        <li><a href="#mcp">MCP</a></li>
-        <li><a href="#ports">Ports</a></li>
-        <li><a href="#errors">Errors</a></li>
-        <li><a href="#kubectl">kubectl sandbox</a></li>
         </ul></li>
-      <li><a href="sandbox-api/">API explorer</a></li>
-      <li><a href="sandbox-api.openapi.json">OpenAPI document</a></li>
+      <li><a href="sandbox-api/">OpenAPI</a></li>
+      <li><a href="mcp.html">MCP</a></li>
     </ul>
     <p class="group">Run it</p>
     <ul>
@@ -56,28 +50,30 @@
 <main class="wrap">
 <header class="top sub">
   <p class="eyebrow">Reference</p>
-  <h1>API reference</h1>
-  <p class="lede">The two APIs, field by field and route by route: the cluster's API says what a sandbox is, the sandbox API does things in it, over REST and MCP.</p>
-  <nav class="toc"><a href="#two">Two APIs</a>
+  <h1>Kubernetes API</h1>
+  <p class="lede">The kinds FeOS adds to the cluster, field by field: what you write, what the control plane answers in the status, what admission refuses, and which roles grant what.</p>
+  <nav class="toc"><a href="#kinds">The kinds</a>
     <a href="#sandbox">Sandbox</a>
     <a href="#credential">HTTPCredential</a>
     <a href="#own">SandboxNode and ImageBake</a>
     <a href="#admission">Admission</a>
-    <a href="#roles">Roles</a>
-    <a href="#sandbox-api">Sandbox API</a>
-    <a href="#routes">Routes and tools</a>
-    <a href="#mcp">MCP</a>
-    <a href="#ports">Ports</a>
-    <a href="#errors">Errors</a>
-    <a href="#kubectl">kubectl sandbox</a></nav>
+    <a href="#roles">Roles</a></nav>
 </header>
 
 <!-- ============================================================ -->
-<section id="two">
-<h2>Two APIs</h2>
-<p class="prose">Sandboxes are made, changed and deleted at the cluster's API, as the kinds below. They are used at the
-<a href="#sandbox-api">sandbox API</a>, with a service account's token. How to use both from an application is on
-<a href="guide.html">Using sandboxes</a>; this page is the reference: every field, route, tool and error.</p>
+<section id="kinds">
+<h2>The kinds</h2>
+<p class="prose">FeOS adds four kinds to the API group <code>sandbox.feos.neonephos.org/v1alpha1</code>, installed with
+<code>kubectl apply -k kubernetes/deploy/crds</code>. <code>kubectl get feos</code> lists them all, and
+<code>kubectl explain sandbox.spec</code> says what this page says about a field. Calls into a sandbox are not on this
+API but on the sandbox API: <a href="sandbox-api/">OpenAPI</a> and <a href="mcp.html">MCP</a>.</p>
+<div class="tbl"><table>
+  <tr><th>Kind</th><th>Scope</th><th>Short name</th><th>Written by</th><th>CRD</th></tr>
+  <tr><td><a href="#sandbox">Sandbox</a></td><td>Namespaced</td><td class="f">sbx</td><td>you: one microVM with one container</td><td><a href="https://github.com/gardenlinux/FeOS/blob/master/kubernetes/deploy/crds/sandbox.feos.neonephos.org_sandboxes.yaml">sandboxes</a></td></tr>
+  <tr><td><a href="#credential">HTTPCredential</a></td><td>Namespaced</td><td class="f">httpcred</td><td>you: an API and the Secret that admits to it</td><td><a href="https://github.com/gardenlinux/FeOS/blob/master/kubernetes/deploy/crds/sandbox.feos.neonephos.org_httpcredentials.yaml">httpcredentials</a></td></tr>
+  <tr><td><a href="#own">SandboxNode</a></td><td>Cluster</td><td class="f">sbxnode</td><td>the control plane: a worker</td><td><a href="https://github.com/gardenlinux/FeOS/blob/master/kubernetes/deploy/crds/sandbox.feos.neonephos.org_sandboxnodes.yaml">sandboxnodes</a></td></tr>
+  <tr><td><a href="#own">ImageBake</a></td><td>Cluster</td><td class="f"></td><td>the control plane: a baked image</td><td><a href="https://github.com/gardenlinux/FeOS/blob/master/kubernetes/deploy/crds/sandbox.feos.neonephos.org_imagebakes.yaml">imagebakes</a></td></tr>
+</table></div>
 </section>
 
 <!-- ============================================================ -->
@@ -343,153 +339,8 @@ kubectl -n agents create rolebinding feos-sandboxes-secrets --clusterrole=feos-s
 </section>
 
 <!-- ============================================================ -->
-<section id="sandbox-api">
-<h2>Sandbox API</h2>
-<p class="prose">Its contract is <a href="sandbox-api.openapi.json">sandbox-api.openapi.json</a>, an OpenAPI 3.1
-document made from the sandbox API's code; the sandbox API serves it too, at <code>GET /v1/openapi.json</code>, without
-a token. The kinds' schemas are the CRDs' own: <code>kubectl explain sandbox.spec</code>.</p>
-<p class="prose">The <a href="sandbox-api/">API explorer</a>, which feos-admin serves, shows that document and tries its routes and a sandbox's MCP endpoint from the browser, through feos-admin, with a token you give it: <code>kubectl create token &lt;service account&gt; -n &lt;namespace&gt; --audience sandbox.feos.neonephos.org</code>.</p>
-<p class="prose">The sandbox API is part of <code>feos-controller-manager</code>, served by the replica that leads,
-which keeps the sandboxes' last use in memory; a failover moves it with the leadership. Inside the cluster it is the Service <code>feos-sandbox-api</code> in the installation's namespace:</p>
-<pre><code>https://feos-sandbox-api.feos-system.svc/v1/namespaces/{namespace}/sandboxes/{name}/…</code></pre>
-<ul class="facts">
-  <li><b>TLS.</b> Its certificate comes from the installation's CA. Its roots are in the ConfigMap <code>feos-sandboxes-ca</code> (key <code>ca.crt</code>), which the control plane keeps in every namespace, so a workload mounts it beside its token. <code>--external-url</code> names an address outside the cluster, if the installation gives it one.</li>
-  <li><b>Who.</b> <code>Authorization: Bearer &lt;token&gt;</code>, a service account's token for the audience <code>sandbox.feos.neonephos.org</code>, checked by a TokenReview. A projected token in a pod, or <code>kubectl create token agent --audience sandbox.feos.neonephos.org</code>. It takes no person's credentials: a person calls as a service account of the namespace.</li>
-  <li><b>May they.</b> A SubjectAccessReview for the sandbox's subresource and verb the route needs (table below). Answers are kept briefly: who a token is for 30 s, a right for 10 s.</li>
-  <li><b>Wake.</b> A call to a paused or hibernated sandbox wakes it first and waits up to 3 minutes; a pending one is waited for. A sandbox is never paused while a call runs, and the call counts as use.</li>
-  <li><b>Recorded.</b> Every call is a JSON line on the controller's stdout (<code>kind: call</code>, caller, namespace, sandbox, tool, arguments cut at 512 bytes, duration, exit code or error), a <code>ToolCall</code> Event of the Sandbox and a metric; see <a href="operations.html#observe">Operations</a>.</li>
-</ul>
-<pre><code><span class="c"># in a pod of the namespace, with a projected token for the sandbox API's audience</span>
-TOKEN=$(cat /var/run/secrets/feos/token)
-curl --cacert /etc/feos/ca.crt -H "Authorization: Bearer $TOKEN" \
-  -d '{"command": "pip install requests && python3 -c \"import requests; print(requests.__version__)\""}' \
-  https://feos-sandbox-api.feos-system.svc/v1/namespaces/agents/sandboxes/agent-1/exec
-<span class="c"># → {"exitCode":0,"output":"…\n2.32.5\n"}</span></code></pre>
-<pre><code><span class="c"># the pod's volumes for that</span>
-volumes:
-  - name: feos-token
-    projected:
-      sources:
-        - serviceAccountToken: { audience: sandbox.feos.neonephos.org, expirationSeconds: 3600, path: token }
-  - name: feos-ca
-    configMap: { name: feos-sandboxes-ca }</code></pre>
-</section>
 
-<!-- ============================================================ -->
-<section id="routes">
-<h2>Routes and tools</h2>
-<p class="prose">Every route, with its parameters, body, answer, error codes and the right it needs, is in the
-<a href="sandbox-api/">API explorer</a>, which reads <a href="sandbox-api.openapi.json">sandbox-api.openapi.json</a>
-and tries the routes from the browser. This section holds what is true of all of them.</p>
-<ul class="facts">
-  <li><b>Where.</b> Below <code>/v1/namespaces/{namespace}/sandboxes/{name}</code>: <code>exec</code>, <code>files/{path}</code>, <code>dirs/{path}</code>, <code>search</code>, <code>fetch</code>, <code>processes</code>, <code>ports/{port}</code>, <code>expose</code> and <code>mcp</code>. A path in a route is absolute: <code>…/files/etc/hosts</code> is <code>/etc/hosts</code>. Outside a sandbox: <code>GET /v1/tools</code> (the tools' names, descriptions and JSON schemas, without a token), <code>GET /v1/openapi.json</code>, <code>GET /healthz</code>, and <code>POST /v1/service-certificates</code> for the installation's sink (<a href="operations.html#observe">Operations</a>).</li>
-  <li><b>Tools.</b> Each route is one of FeOS's twelve baseline tools (<code>go/baseline</code>), the same as over <a href="#mcp">MCP</a>. They run in the sandbox's main container, as root unless a <code>uid</code> says otherwise, in <code>workdir</code> when a path is relative.</li>
-  <li><b>Limits.</b> A call into the guest is bounded by 120 s unless it names its own timeout; output is cut at 50,000 bytes; one write carries at most 4032 KiB.</li>
-  <li><b>What the image needs.</b> <code>bash</code> for the tool bash; <code>python3</code> and <code>bash</code> for the process tools. read, write, edit, ls, rg, fd and webfetch are FeOS's own and need nothing of the image. Background processes survive a pause and a hibernation, but not a restore from the disk alone.</li>
-</ul>
-<div class="tbl"><table>
-  <tr><th>Right on <code>sandboxes/…</code></th><th>Tools and routes</th></tr>
-  <tr><td class="f">files · get</td><td>read, ls, rg, fd</td></tr>
-  <tr><td class="f">files · update</td><td>write, edit</td></tr>
-  <tr><td class="f">exec · create</td><td>bash, webfetch, process_start, process_list, process_logs, process_stop</td></tr>
-  <tr><td class="f">portforward · create</td><td>the port forward, <code>GET …/ports/{port}</code></td></tr>
-  <tr><td class="f">expose · create</td><td>expose_port, unexpose_port</td></tr>
-</table></div>
-<h3>The answer</h3>
-<p class="prose">A tool that ran answers <code>200</code>, whatever its exit code: a failing command is an answer, not an
-error.</p>
-<pre><code>{
-  "exitCode": 0,
-  "output": "the tool's text, at most 50,000 bytes",
-  "truncated": true,                  <span class="c"># only when output was cut</span>
-  "image": {                          <span class="c"># only when read returned an image</span>
-    "mediaType": "image/png", "data": "&lt;base64&gt;", "width": 1280, "height": 800
-  }
-}</code></pre>
-<p class="prose"><code>output</code> is the tool's own text: a file as it is, without line numbers, a command's
-stdout and stderr together. <code>process_start</code> answers the process's handle as JSON
-(<code>{"id", "pgid", "log", "timeout", "name"}</code>). MCP renders the same result for a model: line numbers like
-<code>cat -n</code>, a marker where the output was cut, <code>(exit code N)</code>.</p>
-</section>
-
-<!-- ============================================================ -->
-
-
-<!-- ============================================================ -->
-<section id="mcp">
-<h2>MCP</h2>
-<p class="prose">Every sandbox is an MCP server of its own, at its address plus <code>/mcp</code>, over the Streamable
-HTTP transport, stateless: no session outlives a request, so a client reconnects freely:</p>
-<pre><code>https://feos-sandbox-api.feos-system.svc/v1/namespaces/agents/sandboxes/agent-1/mcp</code></pre>
-<pre><code><span class="c"># an MCP client's configuration, for example</span>
-{ "mcpServers": { "sandbox": {
-    "type": "http",
-    "url": "https://feos-sandbox-api.feos-system.svc/v1/namespaces/agents/sandboxes/agent-1/mcp",
-    "headers": { "Authorization": "Bearer ${FEOS_TOKEN}" } } } }</code></pre>
-<ul class="facts">
-  <li><b>The tools a caller may use, and no others.</b> <code>tools/list</code> answers the baseline's tools the caller's rights admit: read, ls, rg and fd with <code>files · get</code>, write and edit with <code>files · update</code>, the rest with <code>exec · create</code>. A caller with none gets 403. Every call is checked again. An access review the cluster does not answer fails the request with 502, and a call's result with an error that says so: no tool is dropped silently.</li>
-  <li><b>expose_port and unexpose_port</b> (<code>{"port"}</code>) are added when the installation serves ports (<code>--port-domain</code>), the caller has <code>expose · create</code>, and the sandbox's <code>exposeByCall</code> is not <code>Denied</code>. The answer is the port's URL.</li>
-  <li><b>Results</b> are a text content, rendered for a model (line numbers, truncation marker, exit code), and an image content when read returned one; <code>isError</code> when the tool failed or a command exited with another code than 0 (rg and fd: above 1).</li>
-  <li><b>Long calls</b>: a request with a <code>progressToken</code> gets a progress notification every 10 s and for every chunk of output, so that a client does not time out; a cancelled request cancels the call.</li>
-  <li><b>Clients that start a command</b> rather than dial a URL: <code>kubectl sandbox mcp &lt;sandbox&gt;</code> serves the same server on standard input and output.</li>
-  <li><b>The transport's own refusals</b> are the MCP SDK's, in plain text: 400 for an <code>Accept</code> without <code>application/json</code> and <code>text/event-stream</code> or a body that is no JSON-RPC, 413 for one over 4 MiB, 415 for another <code>Content-Type</code>, 405 for GET and DELETE, which a stateless server does not take. The token and the rights are checked before, and answer as every route does.</li>
-</ul>
-</section>
-
-<!-- ============================================================ -->
-<section id="ports">
-<h2>Ports</h2>
-<p class="prose">Three ways reach a port of a sandbox. None of them dials the sandbox: each goes through the sandbox
-API and FeOS's port forward to the sandbox's loopback, so a server in it listens on <code>127.0.0.1</code> or
-<code>0.0.0.0</code>, and a request to a sleeping sandbox wakes it.</p>
-<div class="tbl"><table>
-  <tr><th>Way</th><th>Who reaches it</th><th>How</th></tr>
-  <tr><td class="nw">Port forward</td><td>a caller with <code>portforward · create</code></td><td><code>GET …/ports/{port}</code> with <code>Connection: Upgrade</code>, <code>Upgrade: feos-portforward</code>; after <code>101 Switching Protocols</code> the connection is a TCP pipe to the port. The sandbox stays awake while it is open. <code>kubectl sandbox port-forward</code> does this.</td></tr>
-  <tr><td class="nw">On the internet</td><td>whoever has the URL</td><td>A port of <code>spec.ports</code> without <code>clients</code>, or one a call exposed (<code>POST …/expose {"port"}</code> → <code>{"port", "exposed", "url"}</code>, <code>DELETE …/expose/{port}</code>, or the MCP tool <code>expose_port</code>): <code>https://&lt;port&gt;--&lt;sandbox&gt;--&lt;namespace&gt;.&lt;port domain&gt;</code>. The cluster's gateway terminates TLS and sends the request to the Service <code>feos-served</code>, which finds the sandbox by the host name. 409 when the sandbox's <code>exposeByCall</code> is <code>Denied</code>.</td></tr>
-  <tr><td class="nw">In the mesh</td><td>the SPIFFE IDs of <code>ports[].clients</code></td><td>At the entrance, the Service <code>feos-entrance</code> (port 8444), as <code>&lt;port&gt;--&lt;sandbox&gt;--&lt;namespace&gt;.&lt;entrance domain&gt;</code>, in mutual TLS: a client without one of the IDs is refused before the sandbox wakes. The request reaches the sandbox with <code>X-Forwarded-Client-Cert: By=spiffe://&lt;td&gt;/feos/sandbox-api;URI=&lt;the client's ID&gt;</code>, replacing whatever the client sent.</td></tr>
-</table></div>
-<p class="prose">Where a port is served is in <code>status.endpoints.ports</code>; the condition <code>PortsServed</code>
-says whether it is. How a cluster's gateway and a service mesh are wired to <code>feos-served</code> and
-<code>feos-entrance</code> is on <a href="operations.html#settings">Operations</a> and <a href="mesh.html#setup">Service mesh</a>.</p>
-</section>
-
-<!-- ============================================================ -->
-<section id="errors">
-<h2>Errors</h2>
-<p class="prose">An error is JSON, <code>{"error": "…"}</code>, with one of these codes; so are a path the sandbox API
-does not serve (404) and a method a path does not take (405, with <code>Allow</code>). A tool that ran is never one of
-them: its exit code is in the answer. The one exception to JSON is MCP's transport (<a href="#mcp">MCP</a>).</p>
-<div class="tbl"><table>
-  <tr><th>Code</th><th>When</th><th>What to do</th></tr>
-  <tr><td class="num">400</td><td>Arguments the tool does not take; a count that is negative; a body that is no JSON; a port that is none. Nothing ran.</td><td>Fix the call.</td></tr>
-  <tr><td class="num">401</td><td>No token, or one the cluster does not take for the audience <code>sandbox.feos.neonephos.org</code>. Always with <code>WWW-Authenticate: Bearer realm="sandbox.feos.neonephos.org"</code>.</td><td>A token for that audience.</td></tr>
-  <tr><td class="num">403</td><td>The caller may not use that subresource of the sandbox.</td><td>A role binding (<a href="#roles">Roles</a>).</td></tr>
-  <tr><td class="num">404</td><td>No such sandbox in the namespace (after a short wait for one made a moment ago), at every route on a sandbox, expose's included.</td><td></td></tr>
-  <tr><td class="num">409</td><td>The sandbox is <code>Expired</code>, <code>Failed</code> or <code>Lost</code>; or a port may not be exposed by call.</td><td>A new sandbox; its conditions say why.</td></tr>
-  <tr><td class="num">413</td><td>Larger than the route takes, and nothing ran: a JSON body over 32 MiB; a file over 4032 KiB, refused by its <code>Content-Length</code> before it is read; a command or edits over 4032 KiB, the most one call carries into the sandbox.</td><td>A file that large: let the sandbox fetch it, with <code>bash</code> (<code>curl</code>, <code>git</code>).</td></tr>
-  <tr><td class="num">426</td><td>A port forward without <code>Upgrade: feos-portforward</code>.</td><td></td></tr>
-  <tr><td class="num">502</td><td>The cluster did not answer the token review or the access review, so whether the caller may is unknown; or the call failed on the node.</td><td>Call again; with <code>Retry-After: 5</code> when the node was unavailable or busy.</td></tr>
-  <tr><td class="num">503</td><td>The sandbox could not be woken within 3 minutes, or its node is not connected.</td><td>Call again; the sandbox's <code>Ready</code> condition says why.</td></tr>
-  <tr><td class="num">504</td><td>The tool ran past its timeout.</td><td>A larger <code>timeout</code>, or <code>process_start</code>.</td></tr>
-</table></div>
-</section>
-
-<!-- ============================================================ -->
-<section id="kubectl">
-<h2>kubectl sandbox</h2>
-<p class="prose">A kubectl plugin for people, in <code>kubernetes/cmd/kubectl-sandbox</code>:
-<code>go install ./cmd/kubectl-sandbox</code> in <code>kubernetes/</code> puts it where kubectl finds it. It forwards a
-local port to the Service <code>feos-sandbox-api</code>, asks the cluster for a short-lived token of a service account of the
-sandbox's namespace (so the person needs <code>create</code> on <code>serviceaccounts/token</code> for it), and calls
-the sandbox API as that account.</p>
-<pre><code>kubectl sandbox exec agent-1 -n agents [--as-sa agent] [--uid 1000] -- ls -la /work
-kubectl sandbox mcp agent-1 -n agents                   <span class="c"># an MCP server on stdin/stdout</span>
-kubectl sandbox port-forward agent-1 8080:3000 -n agents</code></pre>
-<p class="prose"><code>--as-sa</code> defaults to <code>agent</code>; the namespace defaults to the context's.
-<code>exec</code> exits with the command's exit code.</p>
-</section>
-
-<nav class="pager"><a href="mesh.html">← Service mesh</a><a href="architecture.html">Architecture →</a></nav>
+<nav class="pager"><a href="mesh.html">← Service mesh</a><a href="sandbox-api/">OpenAPI →</a></nav>
 
 <footer>These pages are <code>kubernetes/docs/architecture/</code> in
 <a href="https://github.com/gardenlinux/FeOS">FeOS</a>; <code>feos-admin</code> serves them at <code>/docs/</code>. Why it is

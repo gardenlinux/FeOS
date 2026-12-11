@@ -38,9 +38,11 @@ export function nsPath(ns, kind = 'sandboxes', name = '', tab = '') {
 }
 
 export const sandboxPath = (ns, name, tab = '') => nsPath(ns, 'sandboxes', name, tab);
-// explorerPath is the API explorer, a page beside the architecture's, with
-// a sandbox's MCP endpoint, which the backend passes on with the token the
-// person gives there.
+// explorerPath is the API explorer, a page beside the documentation's,
+// on a sandbox: the sandbox API's document and the sandbox's MCP endpoint
+// as the backend serves and passes them on, with the token the person
+// gives there, and its "Try it" on. Among the pages it is read-only, as
+// the sandbox API cannot be reached from where they are read.
 export const explorerPath = (ns, name) =>
-  `/docs/sandbox-api/?mcp=/api/sandbox-api/v1/namespaces/${encodeURIComponent(ns)}/sandboxes/${encodeURIComponent(name)}/mcp`;
+  `/docs/sandbox-api/?spec=/api/sandbox-api/openapi.json&mcp=/api/sandbox-api/v1/namespaces/${encodeURIComponent(ns)}/sandboxes/${encodeURIComponent(name)}/mcp&try=on`;
 export const nodePath = (name) => '/nodes/' + encodeURIComponent(name);

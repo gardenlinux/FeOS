@@ -20,7 +20,9 @@ The pages in [docs/architecture/](docs/architecture/index.html), which
 | [Using sandboxes](docs/architecture/guide.html) | integrating: roles, creating, calling over REST and MCP, idle times, errors |
 | [Network and credentials](docs/architecture/network.html) | egress, HTTP credentials, ports |
 | [Service mesh](docs/architecture/mesh.html) | a sandbox's identity, Istio |
-| [API reference](docs/architecture/api.html) | every field, route, tool and error; the contract is [sandbox-api.openapi.json](docs/architecture/sandbox-api.openapi.json), OpenAPI 3.1 made from its code, which the [API explorer](docs/architecture/sandbox-api/index.html) shows and tries |
+| [Kubernetes API](docs/architecture/api.html) | the kinds field by field, admission, roles |
+| [OpenAPI](docs/architecture/sandbox-api/index.html) | the sandbox API's REST routes, from [sandbox-api.openapi.json](docs/architecture/sandbox-api.openapi.json), OpenAPI 3.1 made from its code |
+| [MCP](docs/architecture/mcp.html) | a sandbox as an MCP server |
 | [Architecture](docs/architecture/architecture.html) | how it works inside |
 | [Operations](docs/architecture/operations.html) | requirements, install, settings, observing, upgrades, drains, troubleshooting |
 
@@ -60,7 +62,7 @@ internal/                    their packages: sandbox, sandboxapi, fleet, nodes, 
 admin/                       the admin UI (React, Vite), built into internal/admin/ui/dist
 deploy/crds/                 the CRDs
 deploy/feos-system/          the base: controller, roles, admission policies, feos-node
-docs/architecture/           the documentation pages, the API reference and the API explorer (sandbox-api/)
+docs/architecture/           the documentation pages, with the sandbox API's OpenAPI page (sandbox-api/)
 hack/                        call.sh (one call at the sandbox API), e2e.sh (a check on a cluster),
                              startupbench/ (times sandbox starts step by step),
                              openapi/ (writes the sandbox API's OpenAPI document),

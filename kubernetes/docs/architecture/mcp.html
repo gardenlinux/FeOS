@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP · FeOS sandboxes on Kubernetes</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<svg class="defs" aria-hidden="true"><defs>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-cp" class="m-cp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-os" class="m-os" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-k8s" class="m-k8s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+  <marker id="a-net" class="m-net" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
+</defs></svg>
+<div class="layout">
+<aside class="side">
+  <a class="brand" href="index.html"><span class="os">FeOS</span> sandboxes<small>on Kubernetes</small></a>
+  <nav class="side-nav" aria-label="Documentation">
+    <p class="group">Use it</p>
+    <ul>
+      <li><a href="index.html">Start</a></li>
+      <li><a href="guide.html">Using sandboxes</a></li>
+      <li><a href="network.html">Network and credentials</a></li>
+      <li><a href="mesh.html">Service mesh</a></li>
+    </ul>
+    <p class="group">Reference</p>
+    <ul>
+      <li><a href="api.html">Kubernetes API</a></li>
+      <li><a href="sandbox-api/">OpenAPI</a></li>
+      <li><a href="mcp.html" aria-current="page">MCP</a>
+        <ul class="toc">
+        <li><a href="#endpoint">Endpoint</a></li>
+        <li><a href="#tools">Tools</a></li>
+        <li><a href="#results">Results</a></li>
+        <li><a href="#clients">Clients without HTTP</a></li>
+        <li><a href="#refusals">Refusals</a></li>
+        </ul></li>
+    </ul>
+    <p class="group">Run it</p>
+    <ul>
+      <li><a href="architecture.html">Architecture</a></li>
+      <li><a href="operations.html">Operations</a></li>
+    </ul>
+  </nav>
+  <div class="side-foot"><a href="https://github.com/gardenlinux/FeOS/tree/master/kubernetes">FeOS on GitHub</a><button class="theme" type="button" id="theme" aria-label="Switch theme"><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button></div>
+</aside>
+<main class="wrap">
+<header class="top sub">
+  <p class="eyebrow">Reference</p>
+  <h1>MCP</h1>
+  <p class="lede">Every sandbox is an MCP server of its own. An agent gets FeOS's tools from one URL and a token, without a client library.</p>
+  <nav class="toc"><a href="#endpoint">Endpoint</a>
+    <a href="#tools">Tools</a>
+    <a href="#results">Results</a>
+    <a href="#clients">Clients without HTTP</a>
+    <a href="#refusals">Refusals</a></nav>
+</header>
+
+<section id="endpoint">
+<h2>Endpoint</h2>
+<p class="prose">A sandbox's address plus <code>/mcp</code>, over the Streamable HTTP transport, stateless: no session
+outlives a request, so a client reconnects freely. The token and the CA are the same as for the REST routes
+(<a href="guide.html#call">Using sandboxes</a>).</p>
+<pre><code>https://feos-sandbox-api.feos-system.svc/v1/namespaces/{namespace}/sandboxes/{name}/mcp
+
+<span class="c"># an MCP client's configuration, for example</span>
+{ "mcpServers": { "sandbox": {
+    "type": "http",
+    "url": "https://feos-sandbox-api.feos-system.svc/v1/namespaces/agents/sandboxes/agent-1/mcp",
+    "headers": { "Authorization": "Bearer ${FEOS_TOKEN}" } } } }</code></pre>
+<p class="prose">A call to a sleeping sandbox wakes it, as every route does. One URL is one sandbox: an agent that works
+in several gets several servers.</p>
+</section>
+
+<section id="tools">
+<h2>Tools</h2>
+<p class="prose"><code>tools/list</code> answers the tools the caller's rights admit, and no others; a caller with none
+gets 403, and every call is checked again. They are FeOS's baseline tools, the same as the REST routes: each tool's
+parameters and behaviour are on <a href="sandbox-api/">OpenAPI</a>, and <code>GET /v1/tools</code> returns their
+descriptions and JSON schemas without a token.</p>
+<div class="tbl"><table>
+  <tr><th>Right on <code>sandboxes/…</code></th><th>Tools</th><th>Granted by</th></tr>
+  <tr><td class="f">files · get</td><td>read, ls, rg, fd</td><td><code>sandbox-reader</code>, <code>sandbox-user</code></td></tr>
+  <tr><td class="f">files · update</td><td>write, edit</td><td><code>sandbox-user</code></td></tr>
+  <tr><td class="f">exec · create</td><td>bash, webfetch, process_start, process_list, process_logs, process_stop</td><td><code>sandbox-user</code></td></tr>
+  <tr><td class="f">expose · create</td><td>expose_port, unexpose_port</td><td><code>sandbox-user</code></td></tr>
+</table></div>
+<ul class="facts">
+  <li><b>expose_port and unexpose_port</b> are listed only where the installation serves ports (<code>--port-domain</code>) and the sandbox's <code>exposeByCall</code> is not <code>Denied</code>. The answer is the port's URL.</li>
+  <li><b>An access review the cluster does not answer</b> fails the request with 502, and a call's result with an error that says so: no tool is dropped silently.</li>
+</ul>
+</section>
+
+<section id="results">
+<h2>Results</h2>
+<ul class="facts">
+  <li><b>Rendered for a model.</b> A text content with line numbers like <code>cat -n</code>, a marker where the output was cut (50,000 bytes), and the exit code; an image content when <code>read</code> returned an image.</li>
+  <li><b><code>isError</code></b> when the tool failed or a command exited with another code than 0 (rg and fd: above 1).</li>
+  <li><b>Long calls.</b> A request with a <code>progressToken</code> gets a progress notification every 10 s and for every chunk of output, so that a client does not time out. A cancelled request cancels the call.</li>
+</ul>
+</section>
+
+<section id="clients">
+<h2>Clients without HTTP</h2>
+<p class="prose">A client that starts a command rather than dial a URL uses the kubectl plugin, which serves the same server
+on standard input and output, as a service account of the namespace (<code>--as-sa</code>, <code>agent</code> by default):</p>
+<pre><code>{ "mcpServers": { "sandbox": {
+    "command": "kubectl", "args": ["sandbox", "mcp", "agent-1", "-n", "agents"] } } }</code></pre>
+</section>
+
+<section id="refusals">
+<h2>Refusals</h2>
+<p class="prose">The token and the rights are checked first and answer as every route does: 401, 403, 404 for a sandbox
+that does not exist (<a href="guide.html#errors">Errors and retries</a>). The transport's own refusals are the MCP SDK's,
+in plain text, not JSON:</p>
+<div class="tbl"><table>
+  <tr><th>Code</th><th>When</th></tr>
+  <tr><td class="num">400</td><td>an <code>Accept</code> without <code>application/json</code> and <code>text/event-stream</code>, or a body that is no JSON-RPC</td></tr>
+  <tr><td class="num">405</td><td>GET or DELETE, which a stateless server does not take</td></tr>
+  <tr><td class="num">413</td><td>a body over 4 MiB</td></tr>
+  <tr><td class="num">415</td><td>another <code>Content-Type</code> than <code>application/json</code></td></tr>
+</table></div>
+</section>
+
+<nav class="pager"><a href="sandbox-api/">← OpenAPI</a><a href="architecture.html">Architecture →</a></nav>
+
+<footer>These pages are <code>kubernetes/docs/architecture/</code> in
+<a href="https://github.com/gardenlinux/FeOS">FeOS</a>; <code>feos-admin</code> serves them at <code>/docs/</code>. Why it is
+built this way: <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0070-sandboxes-on-kubernetes-without-ferun.md">ADR 0070</a>,
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a> and
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a>; what is still open: the
+<a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/BACKLOG.md">BACKLOG</a>.</footer>
+</main>
+</div>
+<script src="docs.js"></script>
+</body>
+</html>

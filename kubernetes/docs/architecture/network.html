@@ -32,9 +32,9 @@
     </ul>
     <p class="group">Reference</p>
     <ul>
-      <li><a href="api.html">API reference</a></li>
-      <li><a href="sandbox-api/">API explorer</a></li>
-      <li><a href="sandbox-api.openapi.json">OpenAPI document</a></li>
+      <li><a href="api.html">Kubernetes API</a></li>
+      <li><a href="sandbox-api/">OpenAPI</a></li>
+      <li><a href="mcp.html">MCP</a></li>
     </ul>
     <p class="group">Run it</p>
     <ul>
@@ -137,7 +137,7 @@ curl http://github/repos/acme/app/issues</code></pre>
   <tr><td class="f">mode: Intercept</td><td>clients that cannot be pointed at another name: the sandbox calls the upstream's own <code>https://</code> address, and the worker answers it under a CA that only this sandbox trusts. The upstream must be a host name on port 443.</td></tr>
   <tr><td class="f">service + auth.identity</td><td>a service of the cluster's mesh, reached with the sandbox's certificate instead of a secret: <a href="mesh.html">Service mesh</a></td></tr>
 </table></div>
-<p class="prose">Credentials carry HTTP only. All fields: <a href="api.html#credential">API reference</a>.</p>
+<p class="prose">Credentials carry HTTP only. All fields: <a href="api.html#credential">Kubernetes API</a>.</p>
 </section>
 
 <section id="ports">
