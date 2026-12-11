@@ -1,6 +1,8 @@
 2026-12-11 The sandboxes' one worker: the baseline
 =================================================
 
+The same series after the change: [the sandboxes' workers, after](2026-12-11-one-worker-after.md).
+
 Phases 0 to 2 of [the work plan](2026-12-11-one-worker-work-plan.md):
 the fake node against the Kubernetes controller, a bench of local
 processes, and the series W1 to W5 against the controller of master
