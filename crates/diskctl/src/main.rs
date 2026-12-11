@@ -110,7 +110,9 @@ enum Cmd {
         /// chains, and of layers that have not been pushed — those exist
         /// nowhere else. Pinned chunks stay: those of a device's layer
         /// that has not been pushed, and of a disk's own layer while no
-        /// head names it.
+        /// head names it. Held chunks stay too: those of the layer that a
+        /// seal, seal-file, bake or import-base is sealing, and of the
+        /// layer that a seal-file or bake is uploading.
         #[arg(long)]
         force: bool,
     },

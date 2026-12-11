@@ -813,7 +813,9 @@ type EvictRequest struct {
 	// Also evict what is kept otherwise: the chunks of the devices' chains,
 	// and of layers that were not pushed, which are nowhere else. Pinned
 	// chunks stay: those of a disk's layer that is not uploaded, and of its
-	// own layer while no head names it.
+	// own layer while no head names it. Held chunks stay too: those of the
+	// layer that a Seal, SealFile, Bake or ImportBase is sealing, and of
+	// the layer that a SealFile or Bake is uploading.
 	Force         bool `protobuf:"varint,2,opt,name=force,proto3" json:"force,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
