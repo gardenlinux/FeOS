@@ -73,12 +73,13 @@ pub struct DiskSvc {
     /// The journals of unheaded disks and memory layers: an append and
     /// its markers, or an expiry, at a time.
     journal_mu: Arc<tokio::sync::Mutex<()>>,
-    /// Runs in the closures of Seal and SealFile at each `SealPoint`.
+    /// Runs in the closures of Seal and SealFile, and in Evict, at each
+    /// `SealPoint`.
     #[cfg(test)]
     seal_hook: Option<Arc<dyn Fn(SealPoint) + Send + Sync>>,
 }
 
-/// Where the closures of Seal and SealFile run a test's hook.
+/// Where the closures of Seal and SealFile, and Evict, run a test's hook.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SealPoint {
@@ -91,6 +92,9 @@ enum SealPoint {
     FileAdmitted,
     /// SealFile: the layer is committed, its push has not begun.
     FileSealed,
+    /// Evict: what it keeps is read (`tenure_protected`), the eviction has
+    /// not begun.
+    Kept,
 }
 
 /// How long a call waits for the lock of its disk: a local seal of a
@@ -518,6 +522,10 @@ impl DiskSvc {
                     add_layer(&id, &mut keep);
                 }
             }
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.seal_hook {
+            hook(SealPoint::Kept);
         }
         keep
     }
@@ -3496,5 +3504,45 @@ mod tests {
         // Once uploaded, they are the budget's again.
         let st = svc.cache.stats().unwrap();
         assert_eq!((st.pinned_entries, st.bytes), (0, budget));
+    }
+
+    /// Evict reads what it keeps, the layers not pushed among it, beside
+    /// the cache's actor. A SealFile that committed its layer once that
+    /// was read, and ended its hold before the eviction, lost its chunks
+    /// to it: they were neither held nor in what it kept, and a layer not
+    /// uploaded is nowhere else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seal_file_that_ends_while_an_evict_reads_what_it_keeps_keeps_its_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut svc = svc(dir.path());
+        let memory = dump(&svc, 8);
+        let (evicting, release) = held_at(&mut svc, SealPoint::Kept, |svc| async move {
+            evict_all(&svc, false).await
+        })
+        .await;
+        // Meanwhile a seal commits its layer, not uploaded, and its call
+        // ends with its hold.
+        svc.seal_file(Request::new(pb::SealFileRequest {
+            path: memory.display().to_string(),
+            upload: false,
+            chunk_size: MEM_CHUNK,
+        }))
+        .await
+        .expect("SealFile seals its layer");
+        release.send(()).unwrap();
+        let evicted = evicting.await.unwrap();
+        assert_eq!(
+            evicted.removed_entries, 0,
+            "the evict took chunks of the layer"
+        );
+        for i in 0..8 {
+            let hash = disk_store::chunk::hash(&mem_chunk(i));
+            assert!(svc.cache.contains(&hash), "chunk {i} of the layer went");
+        }
+
+        // Its hold is over: the next Evict keeps it as a layer not pushed.
+        svc.seal_hook = None;
+        assert_eq!(svc.cache.stats().unwrap().pinned_entries, 0);
+        assert_eq!(evict_all(&svc, false).await.removed_entries, 0);
     }
 }
