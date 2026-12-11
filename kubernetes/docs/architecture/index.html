@@ -14,10 +14,39 @@
   <marker id="a-k8s" class="m-k8s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
   <marker id="a-net" class="m-net" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z"/></marker>
 </defs></svg>
-<div class="wrap">
+<div class="layout">
+<aside class="side">
+  <a class="brand" href="index.html"><span class="os">FeOS</span> sandboxes<small>on Kubernetes</small></a>
+  <nav class="side-nav" aria-label="Documentation">
+    <p class="group">Use it</p>
+    <ul>
+      <li><a href="index.html" aria-current="page">Start</a>
+        <ul class="toc">
+        <li><a href="#what">What you get</a></li>
+        <li><a href="#quickstart">Quickstart</a></li>
+        <li><a href="#model">Two APIs</a></li>
+        <li><a href="#pages">The pages</a></li>
+        </ul></li>
+      <li><a href="guide.html">Using sandboxes</a></li>
+      <li><a href="network.html">Network and credentials</a></li>
+      <li><a href="mesh.html">Service mesh</a></li>
+    </ul>
+    <p class="group">Reference</p>
+    <ul>
+      <li><a href="api.html">API reference</a></li>
+      <li><a href="sandbox-api/">API explorer</a></li>
+      <li><a href="sandbox-api.openapi.json">OpenAPI document</a></li>
+    </ul>
+    <p class="group">Run it</p>
+    <ul>
+      <li><a href="architecture.html">Architecture</a></li>
+      <li><a href="operations.html">Operations</a></li>
+    </ul>
+  </nav>
+  <div class="side-foot"><a href="https://github.com/gardenlinux/FeOS/tree/master/kubernetes">FeOS on GitHub</a><button class="theme" type="button" id="theme" aria-label="Switch theme"><svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg><svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button></div>
+</aside>
+<main class="wrap">
 <header class="top">
-  <button class="theme" type="button" id="theme">Light</button>
-  <nav class="site"><a href="index.html" aria-current="page">Start</a><a href="guide.html">Using sandboxes</a><a href="network.html">Network and credentials</a><a href="mesh.html">Service mesh</a><a href="api.html">API reference</a><a href="architecture.html">Architecture</a><a href="operations.html">Operations</a></nav>
   <p class="eyebrow">FeOS · the Kubernetes control plane</p>
   <h1><span class="os">FeOS</span> sandboxes on <span class="k8s">Kubernetes</span></h1>
   <p class="lede">FeOS runs an agent's tool calls in microVMs on your cluster's own workers. You create a sandbox as a Kubernetes object and work in it over REST or MCP. A sandbox that nobody calls costs no memory: it sleeps in an object store and is back, with its processes, on the next call.</p>
@@ -132,7 +161,8 @@ built this way: <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/ad
 <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md">ADR 0071</a> and
 <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md">ADR 0072</a>; what is still open: the
 <a href="https://github.com/gardenlinux/FeOS/blob/master/docs/adr/BACKLOG.md">BACKLOG</a>.</footer>
+</main>
 </div>
-<script src="theme.js"></script>
+<script src="docs.js"></script>
 </body>
 </html>
