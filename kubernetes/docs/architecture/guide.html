@@ -167,8 +167,10 @@ curl --cacert /etc/feos/ca.crt -H "$AUTH" $API/files/work/main.py</code></pre>
   <tr><td class="f">/mcp</td><td>all of them as one MCP server</td><td></td></tr>
 </table></div>
 <p class="prose">A path in a route is absolute: <code>/files/etc/hosts</code> is <code>/etc/hosts</code>. A tool that ran
-answers <code>200</code> with <code>{"exitCode", "output", "truncated"?}</code>, whatever its exit code. All routes with
-their parameters: <a href="api.html#routes">API reference</a>; the same as OpenAPI 3.1 in <a href="sandbox-api.openapi.json">sandbox-api.openapi.json</a>, which the sandbox API also serves at <code>GET /v1/openapi.json</code>, for generating a client. The <a href="sandbox-api/">API explorer</a> shows that document and tries its routes and a sandbox's MCP endpoint from the browser.</p>
+answers <code>200</code> with <code>{"exitCode", "output", "truncated"?}</code>, whatever its exit code. Every
+route with its parameters, answer and errors is in the <a href="sandbox-api/">API explorer</a>, which tries them from
+the browser too. It reads <a href="sandbox-api.openapi.json">sandbox-api.openapi.json</a>, OpenAPI 3.1, which the
+sandbox API also serves at <code>GET /v1/openapi.json</code>, for generating a client.</p>
 <h3>From your machine</h3>
 <pre><code>kubectl sandbox exec task-x7k2p -n agents -- ls -la /work
 kubectl sandbox port-forward task-x7k2p 8080:3000 -n agents     <span class="c"># localhost:8080 → port 3000 in the sandbox</span></code></pre>

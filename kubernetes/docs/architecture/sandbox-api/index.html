@@ -26,6 +26,8 @@
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;display:grid;grid-template-columns:280px minmax(0,1fr)}
 aside{position:sticky;top:0;height:100vh;overflow:auto;border-right:1px solid var(--line);background:var(--soft);padding:16px 12px}
 aside .title{font-weight:650;margin:0 4px 10px;overflow-wrap:anywhere}
+aside .back{display:block;margin:0 4px 12px;font-size:13px;color:var(--muted);text-decoration:none}
+aside .back:hover{color:var(--fg)}
 main{padding:28px 36px 80px;max-width:1040px;width:100%}
 input,select,textarea,button{font:inherit;color:inherit}
 input,select,textarea{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 9px;width:100%;min-width:0}
@@ -126,6 +128,7 @@ dialog h3{margin:0 0 12px}dialog label{display:block;margin:12px 0 4px;font-weig
 </head>
 <body>
 <aside>
+  <a class="back" href="../index.html">← Documentation</a>
   <div class="title" id="side-title">API</div>
   <input id="filter" type="search" placeholder="Filter" aria-label="Filter operations">
   <nav id="nav"></nav>

@@ -36,8 +36,7 @@
         <li><a href="#admission">Admission</a></li>
         <li><a href="#roles">Roles</a></li>
         <li><a href="#sandbox-api">Sandbox API</a></li>
-        <li><a href="#routes">Routes</a></li>
-        <li><a href="#tools">Tools</a></li>
+        <li><a href="#routes">Routes and tools</a></li>
         <li><a href="#mcp">MCP</a></li>
         <li><a href="#ports">Ports</a></li>
         <li><a href="#errors">Errors</a></li>
@@ -66,8 +65,7 @@
     <a href="#admission">Admission</a>
     <a href="#roles">Roles</a>
     <a href="#sandbox-api">Sandbox API</a>
-    <a href="#routes">Routes</a>
-    <a href="#tools">Tools</a>
+    <a href="#routes">Routes and tools</a>
     <a href="#mcp">MCP</a>
     <a href="#ports">Ports</a>
     <a href="#errors">Errors</a>
@@ -379,35 +377,24 @@ volumes:
 
 <!-- ============================================================ -->
 <section id="routes">
-<h2>Routes</h2>
-<p class="prose">Below <code>/v1/namespaces/{namespace}/sandboxes/{name}</code>. Each route is one tool of FeOS's
-baseline; the right is the subresource of <code>sandboxes</code> and the verb the SubjectAccessReview asks for. A path
-in a route is absolute: <code>…/files/etc/hosts</code> is <code>/etc/hosts</code>.</p>
-<p class="prose">Each route is an operation of <a href="sandbox-api.openapi.json">sandbox-api.openapi.json</a>, named
-after its tool: its parameters with their types and defaults, its body, its answer and its error codes.</p>
+<h2>Routes and tools</h2>
+<p class="prose">Every route, with its parameters, body, answer, error codes and the right it needs, is in the
+<a href="sandbox-api/">API explorer</a>, which reads <a href="sandbox-api.openapi.json">sandbox-api.openapi.json</a>
+and tries the routes from the browser. This section holds what is true of all of them.</p>
+<ul class="facts">
+  <li><b>Where.</b> Below <code>/v1/namespaces/{namespace}/sandboxes/{name}</code>: <code>exec</code>, <code>files/{path}</code>, <code>dirs/{path}</code>, <code>search</code>, <code>fetch</code>, <code>processes</code>, <code>ports/{port}</code>, <code>expose</code> and <code>mcp</code>. A path in a route is absolute: <code>…/files/etc/hosts</code> is <code>/etc/hosts</code>. Outside a sandbox: <code>GET /v1/tools</code> (the tools' names, descriptions and JSON schemas, without a token), <code>GET /v1/openapi.json</code>, <code>GET /healthz</code>, and <code>POST /v1/service-certificates</code> for the installation's sink (<a href="operations.html#observe">Operations</a>).</li>
+  <li><b>Tools.</b> Each route is one of FeOS's twelve baseline tools (<code>go/baseline</code>), the same as over <a href="#mcp">MCP</a>. They run in the sandbox's main container, as root unless a <code>uid</code> says otherwise, in <code>workdir</code> when a path is relative.</li>
+  <li><b>Limits.</b> A call into the guest is bounded by 120 s unless it names its own timeout; output is cut at 50,000 bytes; one write carries at most 4032 KiB.</li>
+  <li><b>What the image needs.</b> <code>bash</code> for the tool bash; <code>python3</code> and <code>bash</code> for the process tools. read, write, edit, ls, rg, fd and webfetch are FeOS's own and need nothing of the image. Background processes survive a pause and a hibernation, but not a restore from the disk alone.</li>
+</ul>
 <div class="tbl"><table>
-  <tr><th>Route</th><th>Tool</th><th>Right</th><th>Input</th></tr>
-  <tr><td class="nw"><span class="verb post">POST</span><code>/exec</code></td><td>bash</td><td class="nw">exec · create</td><td>JSON <code>{"command", "timeout"?, "uid"?}</code></td></tr>
-  <tr><td class="nw"><span class="verb get">GET</span><code>/files/{path}</code></td><td>read</td><td class="nw">files · get</td><td><code>?offset=</code> (first line, 1-based) <code>&amp;limit=</code> (lines)</td></tr>
-  <tr><td class="nw"><span class="verb put">PUT</span><code>/files/{path}</code></td><td>write</td><td class="nw">files · update</td><td>the file's bytes as the body, at most 4032 KiB, what one write carries into the sandbox; parents are made</td></tr>
-  <tr><td class="nw"><span class="verb patch">PATCH</span><code>/files/{path}</code></td><td>edit</td><td class="nw">files · update</td><td>JSON <code>{"edits": [{"old", "new"}]}</code></td></tr>
-  <tr><td class="nw"><span class="verb get">GET</span><code>/dirs/{path}</code></td><td>ls</td><td class="nw">files · get</td><td><code>?limit=</code> (default 500)</td></tr>
-  <tr><td class="nw"><span class="verb get">GET</span><code>/search</code></td><td>rg</td><td class="nw">files · get</td><td><code>?q=</code> (regex) <code>&amp;path= &amp;glob= &amp;ignoreCase= &amp;literal= &amp;context= &amp;limit=</code></td></tr>
-  <tr><td class="nw"><span class="verb get">GET</span><code>/search?kind=name</code></td><td>fd</td><td class="nw">files · get</td><td><code>?q=</code> (file name regex) <code>&amp;path= &amp;glob=true &amp;limit=</code></td></tr>
-  <tr><td class="nw"><span class="verb post">POST</span><code>/fetch</code></td><td>webfetch</td><td class="nw">exec · create</td><td>JSON <code>{"url"}</code></td></tr>
-  <tr><td class="nw"><span class="verb post">POST</span><code>/processes</code></td><td>process_start</td><td class="nw">exec · create</td><td>JSON <code>{"command", "timeout", "name"?, "cwd"?, "uid"?}</code></td></tr>
-  <tr><td class="nw"><span class="verb get">GET</span><code>/processes</code></td><td>process_list</td><td class="nw">exec · create</td><td>none</td></tr>
-  <tr><td class="nw"><span class="verb get">GET</span><code>/processes/{id}/logs</code></td><td>process_logs</td><td class="nw">exec · create</td><td><code>?lines=</code> (default 100)</td></tr>
-  <tr><td class="nw"><span class="verb delete">DELETE</span><code>/processes/{id}</code></td><td>process_stop</td><td class="nw">exec · create</td><td>none</td></tr>
-  <tr><td class="nw"><code>/mcp</code></td><td>all of them</td><td class="nw">per tool</td><td>MCP, Streamable HTTP (<a href="#mcp">MCP</a>)</td></tr>
-  <tr><td class="nw"><span class="verb get">GET</span><code>/ports/{port}</code></td><td>port forward</td><td class="nw">portforward · create</td><td><code>Upgrade: feos-portforward</code> (<a href="#ports">Ports</a>)</td></tr>
-  <tr><td class="nw"><span class="verb post">POST</span><code>/expose</code></td><td>expose_port</td><td class="nw">expose · create</td><td>JSON <code>{"port"}</code></td></tr>
-  <tr><td class="nw"><span class="verb delete">DELETE</span><code>/expose/{port}</code></td><td>unexpose_port</td><td class="nw">expose · create</td><td>none</td></tr>
+  <tr><th>Right on <code>sandboxes/…</code></th><th>Tools and routes</th></tr>
+  <tr><td class="f">files · get</td><td>read, ls, rg, fd</td></tr>
+  <tr><td class="f">files · update</td><td>write, edit</td></tr>
+  <tr><td class="f">exec · create</td><td>bash, webfetch, process_start, process_list, process_logs, process_stop</td></tr>
+  <tr><td class="f">portforward · create</td><td>the port forward, <code>GET …/ports/{port}</code></td></tr>
+  <tr><td class="f">expose · create</td><td>expose_port, unexpose_port</td></tr>
 </table></div>
-<p class="prose">Outside a sandbox's prefix the sandbox API serves <code>GET /v1/tools</code>, the tools' names, descriptions
-and JSON schemas without a token, <code>GET /healthz</code>, and, for the installation's sink only,
-<code>POST /v1/service-certificates</code> (<a href="operations.html#observe">Operations</a>).</p>
-
 <h3>The answer</h3>
 <p class="prose">A tool that ran answers <code>200</code>, whatever its exit code: a failing command is an answer, not an
 error.</p>
@@ -426,33 +413,7 @@ stdout and stderr together. <code>process_start</code> answers the process's han
 </section>
 
 <!-- ============================================================ -->
-<section id="tools">
-<h2>Tools</h2>
-<p class="prose">The twelve tools of FeOS's baseline (<code>go/baseline</code>), the same in FeRun, at the sandbox API's REST
-routes and over MCP; their exact descriptions and JSON schemas are at <code>GET /v1/tools</code>. Each runs in the
-sandbox's main container, as root unless a <code>uid</code> says otherwise, in <code>workdir</code> when a path is
-relative. A call into the guest is bounded by 120 s unless it names its own <code>timeout</code>; output is cut at
-50,000 bytes.</p>
-<div class="tbl"><table>
-  <tr><th>Tool</th><th>Parameters</th><th>What it does</th></tr>
-  <tr><td class="f">bash</td><td><code>command</code>, <code>timeout</code> (s, default 120), <code>uid</code></td><td><code>bash -c</code> in the container; stdout and stderr together, and the exit code. Needs <code>bash</code> in the image.</td></tr>
-  <tr><td class="f">read</td><td><code>path</code>, <code>offset</code>, <code>limit</code></td><td>A file, up to 2000 lines or 50 KB a call. png, jpg, gif and webp come back as an image (at most 3.75 MB, 8000 px a side).</td></tr>
-  <tr><td class="f">write</td><td><code>path</code>, <code>content</code></td><td>A whole file, with its parent directories.</td></tr>
-  <tr><td class="f">edit</td><td><code>path</code>, <code>edits[{old, new}]</code></td><td>Exact replacements; each <code>old</code> occurs exactly once, all apply to the file as it was.</td></tr>
-  <tr><td class="f">ls</td><td><code>path</code>, <code>limit</code> (500)</td><td>A directory, sorted, <code>/</code> after directories, dotfiles included.</td></tr>
-  <tr><td class="f">rg</td><td><code>pattern</code>, <code>path</code>, <code>glob</code>, <code>ignoreCase</code>, <code>literal</code>, <code>context</code>, <code>limit</code> (100)</td><td>ripgrep over file contents; respects <code>.gitignore</code>. Exit code 1 means no match, not an error.</td></tr>
-  <tr><td class="f">fd</td><td><code>pattern</code>, <code>path</code>, <code>glob</code>, <code>limit</code> (1000)</td><td>Files by name, smart case.</td></tr>
-  <tr><td class="f">webfetch</td><td><code>url</code></td><td>A page's readable text, fetched by the sandbox's network and egress.</td></tr>
-  <tr><td class="f">process_start</td><td><code>command</code>, <code>timeout</code> (s, 0 = no limit), <code>name</code>, <code>cwd</code>, <code>uid</code></td><td>A process that outlives the call, in a session of its own; output to a log file. A sandbox with a running process stays awake until the timeout: 0 means it never sleeps on its own.</td></tr>
-  <tr><td class="f">process_list</td><td>none</td><td>The processes with id, name, running, seconds left, exit code, command.</td></tr>
-  <tr><td class="f">process_logs</td><td><code>id</code>, <code>lines</code> (100)</td><td>The end of a process's log.</td></tr>
-  <tr><td class="f">process_stop</td><td><code>id</code></td><td>SIGTERM to its process group, SIGKILL two seconds later.</td></tr>
-</table></div>
-<p class="prose">read, write, edit, ls, rg, fd and webfetch are served by FeOS's guest and need nothing of the image.
-The process tools are Python scripts run in the container: they need <code>python3</code> and <code>bash</code> in the
-image. Their records live under <code>/var/lib/sandbox-processes/&lt;id&gt;/</code> in the container's disk, so they
-survive a pause and a hibernation; the processes themselves survive both, but not a restore from the disk alone.</p>
-</section>
+
 
 <!-- ============================================================ -->
 <section id="mcp">
