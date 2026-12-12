@@ -868,6 +868,7 @@ var wanted = map[string]bool{
 	"process_cpu_seconds_total":         true, "process_resident_memory_bytes": true, "go_goroutines": true,
 	"rest_client_requests_total": true, "feos_sandboxes": true, "feos_sandbox_transitions_total": true,
 	"feos_sandbox_placement_seconds_sum": true, "feos_sandbox_placement_seconds_count": true,
+	"feos_sandbox_node_calls": true, "feos_sandbox_conflicts_total": true, "feos_sandbox_stale_passes_total": true,
 }
 
 func scrape(c *http.Client, url string, s *sampleRow) error {
@@ -917,6 +918,8 @@ func scrape(c *http.Client, url string, s *sampleRow) error {
 			key += "/" + labels["phase"]
 		case "feos_sandbox_placement_seconds_sum", "feos_sandbox_placement_seconds_count":
 			key += "/" + labels["part"]
+		case "feos_sandbox_node_calls":
+			key += "/" + labels["call"]
 		}
 		s.Metric[key] += value
 	}
