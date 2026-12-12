@@ -1043,7 +1043,10 @@ impl FirecrackerAdapter {
                 }
                 // A std child: in FeOS the reaper owns waitpid, and a tokio child
                 // would race it.
-                let child = command.spawn().map_err(|e| {
+                let fork = feos_utils::fork_gate::forking();
+                let spawned = command.spawn();
+                drop(fork);
+                let child = spawned.map_err(|e| {
                     VmmError::ProcessSpawnFailed(format!("{}: {e}", vmm.jailer.display()))
                 })?;
                 // The jailer records the pid in the jail.

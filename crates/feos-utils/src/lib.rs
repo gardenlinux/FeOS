@@ -5,6 +5,7 @@ pub mod container_fs;
 pub mod dispatch;
 pub mod feos_logger;
 pub mod filesystem;
+pub mod fork_gate;
 pub mod fs;
 pub mod host;
 pub mod hosts;

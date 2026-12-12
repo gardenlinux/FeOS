@@ -226,6 +226,8 @@ pub fn spawn_in_cgroup(
         clone.cgroup = cgroup.as_raw_fd() as u64;
     }
     clone.exit_signal = libc::SIGCHLD as u64;
+    // The child gets none of the descriptors kept from children.
+    let fork = feos_utils::fork_gate::forking();
     // SAFETY: clone3 without CLONE_VM is a fork: the child has a copy of
     // this thread alone and runs only `exec_child` until its exec, which
     // calls async-signal-safe functions on what was made above.
@@ -248,8 +250,10 @@ pub fn spawn_in_cgroup(
             )
         }
     }
+    let clone_error = io::Error::last_os_error();
+    drop(fork);
     if pid < 0 {
-        let e = io::Error::last_os_error();
+        let e = clone_error;
         return Err(match e.raw_os_error() {
             Some(libc::ENOSYS | libc::EPERM | libc::EINVAL) => Spawn::Unsupported(e),
             _ => Spawn::Refused(e),
@@ -705,8 +709,13 @@ pub mod tap {
     /// Makes the TAP device `name` persistent and `uid`'s, so that a
     /// Firecracker running as `uid` can attach to it. Returns whether it
     /// was created.
+    ///
+    /// The descriptor that does it holds the device's one queue: no child
+    /// of this process may inherit it (`fork_gate`), or the device stays
+    /// busy for the microVM until the child closes the copy.
     pub fn ensure(name: &str, uid: u32) -> io::Result<bool> {
         let existed = Path::new("/sys/class/net").join(name).exists();
+        let _no_forks = feos_utils::fork_gate::no_forks();
         let fd = attach(name)?;
         let raw = fd.as_raw_fd();
         // SAFETY: the fd is attached to the TAP device.
@@ -715,19 +724,94 @@ pub mod tap {
             tunsetgroup(raw, uid as libc::c_int)?;
             tunsetpersist(raw, 1)?;
         }
+        drop(fd);
         Ok(!existed)
     }
 
-    /// Deletes the persistent TAP device `name`.
+    /// Deletes the persistent TAP device `name`, over rtnetlink
+    /// (RTM_DELLINK by its name), not through a descriptor of its own: one
+    /// would have to be closed under `fork_gate::no_forks`, and the close
+    /// of the last one unregisters the device, which waits for every
+    /// reference to it to go, as long as that takes, and would hold every
+    /// fork of feosd meanwhile.
     pub fn delete(name: &str) -> io::Result<()> {
-        if !Path::new("/sys/class/net").join(name).exists() {
+        let device = Path::new("/sys/class/net").join(name);
+        if !device.exists() {
             return Ok(());
         }
-        let fd = attach(name)?;
-        // SAFETY: the fd is attached to the TAP device; it goes when the fd
-        // closes.
-        unsafe { tunsetpersist(fd.as_raw_fd(), 0) }?;
-        Ok(())
+        if name.is_empty() || name.len() >= libc::IFNAMSIZ || !device.join("tun_flags").exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name:?} is no TAP device"),
+            ));
+        }
+        match delete_link(name) {
+            // Gone meanwhile.
+            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => Ok(()),
+            deleted => deleted,
+        }
+    }
+
+    /// Sends RTM_DELLINK for the device `name` and reads the kernel's
+    /// acknowledgement.
+    fn delete_link(name: &str) -> io::Result<()> {
+        use nix::sys::socket::{
+            recv, send, socket, AddressFamily, MsgFlags, SockFlag, SockProtocol, SockType,
+        };
+        const NLMSG_HDRLEN: usize = 16;
+        const IFINFOMSG_LEN: usize = 16;
+        // The name, NUL-terminated, in an attribute padded to 4 bytes.
+        let attribute_len = 4 + name.len() + 1;
+        let len = NLMSG_HDRLEN + IFINFOMSG_LEN + attribute_len.next_multiple_of(4);
+        let mut message = Vec::with_capacity(len);
+        // struct nlmsghdr: length, type, flags, sequence, port.
+        message.extend_from_slice(&(len as u32).to_ne_bytes());
+        message.extend_from_slice(&libc::RTM_DELLINK.to_ne_bytes());
+        message.extend_from_slice(&((libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16).to_ne_bytes());
+        message.extend_from_slice(&1u32.to_ne_bytes());
+        message.extend_from_slice(&0u32.to_ne_bytes());
+        // struct ifinfomsg: family, padding, type, index 0 (by name),
+        // flags, change.
+        message.extend_from_slice(&[libc::AF_UNSPEC as u8, 0]);
+        message.extend_from_slice(&0u16.to_ne_bytes());
+        message.extend_from_slice(&0i32.to_ne_bytes());
+        message.extend_from_slice(&0u32.to_ne_bytes());
+        message.extend_from_slice(&0u32.to_ne_bytes());
+        // struct rtattr: length, IFLA_IFNAME; the name.
+        message.extend_from_slice(&(attribute_len as u16).to_ne_bytes());
+        message.extend_from_slice(&libc::IFLA_IFNAME.to_ne_bytes());
+        message.extend_from_slice(name.as_bytes());
+        message.resize(len, 0);
+
+        let socket = socket(
+            AddressFamily::Netlink,
+            SockType::Raw,
+            SockFlag::SOCK_CLOEXEC,
+            SockProtocol::NetlinkRoute,
+        )?;
+        send(socket.as_raw_fd(), &message, MsgFlags::empty())?;
+        let mut reply = [0u8; 1024];
+        let read = loop {
+            match recv(socket.as_raw_fd(), &mut reply, MsgFlags::empty()) {
+                Err(nix::errno::Errno::EINTR) => continue,
+                read => break read?,
+            }
+        };
+        // struct nlmsghdr, NLMSG_ERROR, then struct nlmsgerr: its error,
+        // 0 for the acknowledgement, or a negative errno.
+        let field = |at: usize, size: usize| reply.get(at..at + size).filter(|_| at + size <= read);
+        let kind = field(4, 2).map(|b| u16::from_ne_bytes([b[0], b[1]]));
+        let error = field(NLMSG_HDRLEN, 4).map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
+        match (kind, error) {
+            (Some(kind), Some(0)) if kind == libc::NLMSG_ERROR as u16 => Ok(()),
+            (Some(kind), Some(error)) if kind == libc::NLMSG_ERROR as u16 => {
+                Err(io::Error::from_raw_os_error(-error))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("no acknowledgement of the deletion of {name}"),
+            )),
+        }
     }
 }
 

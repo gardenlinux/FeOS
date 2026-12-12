@@ -76,20 +76,24 @@ async fn run_once() -> std::io::Result<()> {
         // The reaper owns waitpid in this process: ask it for the exit code.
         // A std child handle neither waits nor reaps when dropped, unlike
         // tokio's, which would race the reaper.
+        let fork = feos_utils::fork_gate::forking();
         let child = std::process::Command::new(&binary)
             .arg("--task-service")
             .stdin(Stdio::null())
             .spawn()?;
+        drop(fork);
         let pid = child.id() as i32;
         record(pid);
         info!("TaskSupervisor: Started the task service (pid {pid})");
         let code = feos_utils::reaper::wait_for_exit(pid).await;
         warn!("TaskSupervisor: Task service (pid {pid}) exited with code {code}");
     } else {
+        let fork = feos_utils::fork_gate::forking();
         let mut child = tokio::process::Command::new(&binary)
             .arg("--task-service")
             .stdin(Stdio::null())
             .spawn()?;
+        drop(fork);
         let pid = child.id().unwrap_or_default() as i32;
         record(pid);
         info!("TaskSupervisor: Started the task service (pid {pid})");

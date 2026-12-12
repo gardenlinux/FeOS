@@ -151,14 +151,20 @@ pub fn spawn(start: &Start<'_>) -> io::Result<i32> {
     ];
     let jail = start.uid;
 
+    // The child gets none of the descriptors kept from children
+    // (`fork_gate`), such as a TAP device's that another pod's microVM is
+    // about to attach to.
+    let fork = feos_utils::fork_gate::forking();
     // SAFETY: the child makes async-signal-safe calls alone, on memory
     // allocated before the fork, and execs or exits.
     let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if pid > 0 {
-        return Ok(pid);
+    if pid != 0 {
+        let forked = match pid {
+            ..0 => Err(io::Error::last_os_error()),
+            pid => Ok(pid),
+        };
+        drop(fork);
+        return forked;
     }
     // The child.
     unsafe {
@@ -174,6 +180,31 @@ pub fn spawn(start: &Start<'_>) -> io::Result<i32> {
         if libc::setsid() < 0 {
             fail(1);
         }
+        // Above every target first, so that moving one closes no other.
+        let mut copies = [-1; 3];
+        for (copy, fd) in copies.iter_mut().zip(fds) {
+            *copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 16);
+            if *copy < 0 {
+                fail(6);
+            }
+        }
+        // dup2 leaves the new descriptor open across the exec. The
+        // binary's is closed on exec, which an ELF binary does not need;
+        // without the jail it stays open, for a script's interpreter.
+        if libc::dup2(null.as_raw_fd(), 0) < 0
+            || libc::dup2(null.as_raw_fd(), 1) < 0
+            || libc::dup2(copies[0], AUDIT_FD) < 0
+            || libc::dup2(copies[1], CONTROL_FD) < 0
+            || libc::dup2(copies[2], BINARY_FD) < 0
+            || (jail.is_some() && libc::fcntl(BINARY_FD, libc::F_SETFD, libc::FD_CLOEXEC) < 0)
+        {
+            fail(6);
+        }
+        // Everything else, before the slow steps of the jail: the mount
+        // namespace copies every mount of the node's, and the process
+        // would hold this process's descriptors meanwhile. An old kernel
+        // without close_range keeps what is closed on exec anyway.
+        libc::syscall(libc::SYS_close_range, BINARY_FD + 1, u32::MAX, 0);
         if jail.is_some() {
             if libc::unshare(libc::CLONE_NEWNS) != 0 {
                 fail(2);
@@ -219,29 +250,6 @@ pub fn spawn(start: &Start<'_>) -> io::Result<i32> {
                 fail(5);
             }
         }
-        // Above every target first, so that moving one closes no other.
-        let mut copies = [-1; 3];
-        for (copy, fd) in copies.iter_mut().zip(fds) {
-            *copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 16);
-            if *copy < 0 {
-                fail(6);
-            }
-        }
-        // dup2 leaves the new descriptor open across the exec. The
-        // binary's is closed on exec, which an ELF binary does not need;
-        // without the jail it stays open, for a script's interpreter.
-        if libc::dup2(null.as_raw_fd(), 0) < 0
-            || libc::dup2(null.as_raw_fd(), 1) < 0
-            || libc::dup2(copies[0], AUDIT_FD) < 0
-            || libc::dup2(copies[1], CONTROL_FD) < 0
-            || libc::dup2(copies[2], BINARY_FD) < 0
-            || (jail.is_some() && libc::fcntl(BINARY_FD, libc::F_SETFD, libc::FD_CLOEXEC) < 0)
-        {
-            fail(6);
-        }
-        // Everything else; an old kernel without close_range keeps what is
-        // closed on exec anyway.
-        libc::syscall(libc::SYS_close_range, BINARY_FD + 1, u32::MAX, 0);
         for (resource, limit) in RLIMITS {
             let limit = Rlimit64 {
                 current: limit,
@@ -507,5 +515,167 @@ mod tests {
             };
             assert_eq!(failed_step(code), None, "exit {code}");
         }
+    }
+
+    /// Whether this process has a network namespace other than the
+    /// machine's.
+    fn alone() -> bool {
+        let namespace = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/net")).ok();
+        namespace("self") != namespace("1")
+    }
+
+    /// Attaches to the TAP device `name` as Firecracker does when it builds
+    /// a microVM's network device (`Tap::open_named`).
+    fn open_as_firecracker(name: &str) -> io::Result<OwnedFd> {
+        nix::ioctl_write_ptr_bad!(
+            tunsetiff,
+            nix::request_code_write!(b'T', 202, size_of::<libc::c_int>()),
+            libc::ifreq
+        );
+        let fd = open(
+            "/dev/net/tun",
+            OFlag::O_RDWR | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        // SAFETY: ifreq is plain data; all zeroes is a valid value.
+        let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (dst, src) in ifr.ifr_name.iter_mut().zip(name.bytes()) {
+            *dst = src as libc::c_char;
+        }
+        ifr.ifr_ifru.ifru_flags =
+            (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short;
+        // SAFETY: the fd is the TUN device and ifr outlives the call.
+        unsafe { tunsetiff(fd.as_raw_fd(), &ifr) }?;
+        Ok(fd)
+    }
+
+    /// As root, in a network namespace and a mount namespace of its own,
+    /// with /sys mounted there again for the TAP devices:
+    ///
+    /// ```text
+    /// sudo unshare -nm sh -c 'mount -t sysfs sysfs /sys && exec <test binary> \
+    ///   --ignored --exact authn::jail::tests::a_tap_device_readied_beside_a_start_is_free_for_its_microvm'
+    /// ```
+    ///
+    /// A pod's TAP device that is readied for its microVM (the jail's
+    /// `tap::ensure`) while another pod's feos-authn starts is the
+    /// microVM's to attach to: the process, forked from feosd, never holds
+    /// a copy of the descriptor that readied it. One that did held the
+    /// device's one queue until it closed the copy, after its mount
+    /// namespace was made, and Firecracker's attach failed with EBUSY
+    /// (`Open tap device failed: ... Resource busy`), a third of a percent
+    /// of the creates under churn on a large node. Beside both, other TAP
+    /// devices come and go, as pods are taken off the network.
+    #[test]
+    #[ignore]
+    fn a_tap_device_readied_beside_a_start_is_free_for_its_microvm() {
+        use microvm_service::vmm::jail::tap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        assert!(nix::unistd::geteuid().is_root(), "run this as root");
+        assert!(alone(), "run this in a network namespace of its own");
+        let rounds: usize = std::env::var("TAP_ROUNDS")
+            .ok()
+            .and_then(|rounds| rounds.parse().ok())
+            .unwrap_or(500);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut helpers = Vec::new();
+        // feos-authn starts, each in its jail.
+        for _ in 0..2 {
+            let stop = stop.clone();
+            helpers.push(std::thread::spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let (_ours, audit) = std::os::unix::net::UnixStream::pair().unwrap();
+                let (_control_ours, control) = std::os::unix::net::UnixStream::pair().unwrap();
+                let (audit, control) = (OwnedFd::from(audit), OwnedFd::from(control));
+                let root = root_dir(dir.path(), &[]).unwrap();
+                let mut started = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    // Its exec fails in the empty root, after every step
+                    // of the jail.
+                    let pid = spawn(&Start {
+                        binary: Path::new("/bin/true"),
+                        pod_id: "p",
+                        key_type: super::super::KeyType::Ed25519,
+                        audit: &audit,
+                        control: &control,
+                        root: &root,
+                        uid: Some(UID_BASE + UID_COUNT - 1),
+                    })
+                    .unwrap();
+                    nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None).unwrap();
+                    started += 1;
+                }
+                started
+            }));
+        }
+        // Pods taken off the network and put on it: feosd's own attach
+        // to a device finds it busy as Firecracker's does.
+        let busy_changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for churn in 0..2 {
+            let (stop, busy) = (stop.clone(), busy_changes.clone());
+            helpers.push(std::thread::spawn(move || {
+                let name = format!("feos-churn{churn}");
+                let mut changes = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    for change in [
+                        tap::ensure as fn(&str, u32) -> io::Result<bool>,
+                        |name, _| tap::delete(name).map(|()| true),
+                    ] {
+                        while let Err(e) = change(&name, 0) {
+                            assert_eq!(e.raw_os_error(), Some(libc::EBUSY), "{name}: {e}");
+                            busy.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    changes += 1;
+                }
+                changes
+            }));
+        }
+        // A device of each round's own: what holds it is what readied it.
+        let mut busy = 0;
+        for round in 0..rounds {
+            let name = format!("feos-tap{round}");
+            while let Err(e) = tap::ensure(&name, 0) {
+                assert_eq!(e.raw_os_error(), Some(libc::EBUSY), "{name}: {e}");
+                busy_changes.fetch_add(1, Ordering::Relaxed);
+            }
+            // Firecracker's descriptor is its own process's, which no
+            // child of feosd inherits: here, as feosd's would be.
+            let attached = {
+                let _no_forks = feos_utils::fork_gate::no_forks();
+                open_as_firecracker(&name).map(drop)
+            };
+            match attached {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => busy += 1,
+                Err(e) => panic!("attach {name}: {e}"),
+            }
+            while let Err(e) = tap::delete(&name) {
+                assert_eq!(e.raw_os_error(), Some(libc::EBUSY), "{name}: {e}");
+                busy_changes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let done: Vec<usize> = helpers.into_iter().map(|h| h.join().unwrap()).collect();
+        let left: Vec<String> = std::fs::read_dir("/sys/class/net")
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with("feos-"))
+            .collect();
+        assert!(left.is_empty(), "TAP devices left: {left:?}");
+        let busy_changes = busy_changes.load(Ordering::Relaxed);
+        eprintln!(
+            "{rounds} attaches as Firecracker's, {busy} busy; {busy_changes} of feosd's busy; \
+             beside them feos-authn starts and TAP changes: {done:?}"
+        );
+        assert_eq!(
+            busy, 0,
+            "of {rounds} attaches, {busy} found the TAP device busy"
+        );
+        assert_eq!(
+            busy_changes, 0,
+            "feosd found a TAP device busy {busy_changes} times"
+        );
     }
 }

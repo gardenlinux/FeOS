@@ -1112,6 +1112,19 @@ a mount namespace of its own, as a user of the microVM's own, which owns
 its TAP devices. The layer creates TAP devices that do not exist and
 deletes them with the microVM.
 
+A TAP device has one queue, which a descriptor attached to it holds until
+its last copy is closed; a child of `feosd` gets a copy of every
+descriptor open at its fork and keeps it until its exec, or, for a pod's
+`feos-authn`, until it closed it. A copy of the descriptor that readied a
+pod's TAP device, held a moment too long, made Firecracker's attach fail
+with `EBUSY` and the microVM fail to boot (three creates of 902 under
+churn on a large node). So `feosd` holds a TAP device's descriptor only
+under a gate that no fork passes meanwhile (`feos_utils::fork_gate`), and
+every fork of `feosd` (the jailer, `feos-authn`, the TLS bindings'
+process, the task service) passes it; a TAP device is deleted over
+rtnetlink, with no descriptor of its own. `feos-authn` closes what it
+inherited first, before its jail's mount namespace.
+
 Every microVM has a cgroup of its own, `vms/<id>`, with `cpu.weight` 100
 per vCPU and no caps: `/sys/fs/cgroup/vms/<id>` under `feos-host-init`,
 below the cgroup `feosd` is given;

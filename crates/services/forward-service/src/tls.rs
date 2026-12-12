@@ -309,6 +309,8 @@ impl Supervisor {
                     Ok(())
                 });
             }
+            // The child gets none of the descriptors kept from children.
+            let fork = feos_utils::fork_gate::forking();
             let (pid, child) = if reaped {
                 // The reaper owns waitpid in PID 1: it gives the exit code.
                 (command.spawn()?.id() as i32, None)
@@ -316,6 +318,7 @@ impl Supervisor {
                 let child = tokio::process::Command::from(command).spawn()?;
                 (child.id().unwrap_or_default() as i32, Some(child))
             };
+            drop(fork);
             st.pid = Some(pid);
             (pid, child)
         };
