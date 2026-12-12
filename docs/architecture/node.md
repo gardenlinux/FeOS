@@ -787,11 +787,23 @@ ignore it. ICMP rules are of IPv4, ICMPv6
 rules of IPv6. Drops are logged to nflog group 2, at most 10 a second per
 pod and reason.
 
-`feosd` replaces the table at its start and whenever pods come or go or
-rules change; when only members of groups or the node's addresses change,
-it adds and removes set elements in one batch. It writes the rules again
-when a group changes and every minute, which picks up new addresses of
-the node. A new pod's rules stand before its TAP device carries a frame:
+`feosd` writes the table whole at its start, every minute (which picks
+up new addresses of the node and undoes whatever else changed the
+table), after a write that failed, and when the rules of a pod that
+stays change, as when a group's rules do. A pod that comes or goes is a
+batch of edits instead, whose cost does not grow with the pods on the
+node: its chains, its timed sets and the sets only it looks up, and its
+elements of the verdict maps, which go in after its chains and out
+before them. The kernel applies a batch whole or not at all, so a pod
+whose edits fail has no rules and its TAP is dropped, until the table is
+written whole, at once. When only members of groups or the node's
+addresses change, it adds and removes set elements in one batch. Writes
+go one at a time, each with the pods as they are when its turn comes:
+no write has older pods than the one before it, and the creates and
+deletes that wait behind a write share the next one. The kernel's work
+runs on the blocking pool, and what the resolver admits for a pod whose
+timed sets a write creates is written right after it. It writes the
+rules again when a group or the mesh's peers change. A new pod's rules stand before its TAP device carries a frame:
 `CreatePod` writes them and answers once they are written, while the
 pod's bring-up opens its disk, and the bring-up starts the microVM, which
 opens the TAP device, only once that writing has ended.

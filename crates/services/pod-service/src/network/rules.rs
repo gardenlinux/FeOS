@@ -34,13 +34,14 @@
 
 use feos_utils::nft::matches::*;
 use feos_utils::nft::{
-    ct, Chain, CmpOp, Direction, Element, ElementOp, Expr, Family, Hook, KeyType, Per,
+    ct, Chain, CmpOp, Direction, Edit, Element, ElementOp, Expr, Family, Hook, KeyType, Per,
     Policy as ChainPolicy, Rule, Set, Table, Verdict,
 };
 use network_service::{
-    AddressRange, Allow, Family as AddressFamily, Policy, Protocol, SetChange, DENY4, DENY6,
+    AddressRange, AddressSet, Allow, Family as AddressFamily, PodPolicy, PodsChange, Policy,
+    Protocol, SetChange, DENY4, DENY6,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 use traffic_service::{prefix, COPY_GROUP, COPY_SNAPLEN, DROP_GROUP};
@@ -162,49 +163,69 @@ pub fn named_flush(tap: &str) -> Vec<ElementOp> {
         .collect()
 }
 
-pub fn table(policy: &Policy, options: &Options, named: &Named) -> Table {
-    let mut sets: Vec<Set> = policy
-        .sets
-        .iter()
-        .map(|(name, set)| {
-            let key = match set.family {
-                AddressFamily::V4 => KeyType::Ipv4Addr,
-                AddressFamily::V6 => KeyType::Ipv6Addr,
-            };
-            Set::intervals(name, key, set.ranges.iter().map(element).collect())
-        })
-        .collect();
-    let map = |name: &str, chain: fn(&str) -> String| {
-        let elements = policy
-            .pods
-            .iter()
-            .map(|pod| Element::ifname(&pod.tap).with_verdict(Verdict::Goto(chain(&pod.tap))))
-            .collect();
-        Set::verdict_map(name, KeyType::IfName, elements)
-    };
-    sets.push(map(POD_IN, in_chain));
-    sets.push(map(POD_OUT, out_chain));
+/// What names a pod's chain after its TAP.
+type ChainName = fn(&str) -> String;
 
-    let mut chains = Vec::new();
-    for pod in &policy.pods {
-        chains.push(pod_chain(
+/// The verdict maps, each with what names the pod's chain it goes to.
+const MAPS: [(&str, ChainName); 2] = [(POD_IN, in_chain), (POD_OUT, out_chain)];
+
+/// A set of the policy, as the kernel keeps it.
+fn address_set(name: &str, set: &AddressSet) -> Set {
+    let key = match set.family {
+        AddressFamily::V4 => KeyType::Ipv4Addr,
+        AddressFamily::V6 => KeyType::Ipv6Addr,
+    };
+    Set::intervals(name, key, set.ranges.iter().map(element).collect())
+}
+
+/// A pod's element of a verdict map: its TAP, and the chain `chain` names.
+fn pod_element(tap: &str, chain: ChainName) -> Element {
+    Element::ifname(tap).with_verdict(Verdict::Goto(chain(tap)))
+}
+
+/// A pod's chains, in and out; `named` if its egress is restricted by
+/// name, whose out chain returns what goes to its timed sets.
+fn pod_chains(pod: &PodPolicy, named: bool) -> [Chain; 2] {
+    [
+        pod_chain(
             &in_chain(&pod.tap),
             &pod.ingress,
             End::Source,
             &[AddressFamily::V6],
             None,
-        ));
-        let by_name = named.get(&pod.tap);
-        if let Some(addresses) = by_name {
-            sets.extend(named_sets(&pod.tap, addresses));
-        }
-        chains.push(pod_chain(
+        ),
+        pod_chain(
             &out_chain(&pod.tap),
             &pod.egress,
             End::Destination,
             &[AddressFamily::V6, AddressFamily::V4],
-            by_name.map(|_| pod.tap.as_str()),
-        ));
+            named.then_some(pod.tap.as_str()),
+        ),
+    ]
+}
+
+pub fn table(policy: &Policy, options: &Options, named: &Named) -> Table {
+    let mut sets: Vec<Set> = policy
+        .sets
+        .iter()
+        .map(|(name, set)| address_set(name, set))
+        .collect();
+    for (map, chain) in MAPS {
+        let elements = policy
+            .pods
+            .iter()
+            .map(|pod| pod_element(&pod.tap, chain))
+            .collect();
+        sets.push(Set::verdict_map(map, KeyType::IfName, elements));
+    }
+
+    let mut chains = Vec::new();
+    for pod in &policy.pods {
+        let by_name = named.get(&pod.tap);
+        if let Some(addresses) = by_name {
+            sets.extend(named_sets(&pod.tap, addresses));
+        }
+        chains.extend(pod_chains(pod, by_name.is_some()));
     }
     chains.push(lookup_chain(FROM_PODS, iifname_vmap(POD_OUT)));
     chains.push(lookup_chain(TO_PODS, oifname_vmap(POD_IN)));
@@ -246,6 +267,98 @@ pub fn table(policy: &Policy, options: &Options, named: &Named) -> Table {
         sets,
         chains,
     }
+}
+
+/// The edits that turn the table of the policy before `change` into that
+/// of `policy`, in one batch, which the kernel applies whole or not at
+/// all. Pods come and go as a whole: an added pod's sets and chains come
+/// before the maps' elements that lead to them, and a removed pod's
+/// elements leave the maps before its chains go, and its chains before
+/// the sets they looked up; a TAP the maps do not have is dropped. The
+/// timed sets of an added pod are written with what `named` has for it,
+/// if anything; `had_named` are the TAPs whose pods have timed sets in
+/// the table before. Returns the table as far as the edits need it, with
+/// them.
+pub fn edits(
+    policy: &Policy,
+    change: &PodsChange,
+    had_named: &BTreeSet<String>,
+    named: &Named,
+) -> (Table, Vec<Edit>) {
+    let mut edits = Vec::new();
+    for (name, set) in &change.new_sets {
+        edits.push(Edit::AddSet(address_set(name, set)));
+    }
+    for pod in &change.added {
+        if let Some(addresses) = named.get(&pod.tap) {
+            edits.extend(named_sets(&pod.tap, addresses).map(Edit::AddSet));
+        }
+    }
+    edits.extend(
+        element_ops(&change.elements)
+            .into_iter()
+            .map(Edit::Elements),
+    );
+    for pod in &change.added {
+        let chains = pod_chains(pod, named.contains_key(&pod.tap));
+        edits.extend(chains.map(Edit::AddChain));
+    }
+    if !change.added.is_empty() {
+        for (map, chain) in MAPS {
+            edits.push(Edit::Elements(ElementOp::Add {
+                set: map.to_string(),
+                elements: change
+                    .added
+                    .iter()
+                    .map(|pod| pod_element(&pod.tap, chain))
+                    .collect(),
+            }));
+        }
+    }
+    if !change.removed.is_empty() {
+        for (map, _) in MAPS {
+            edits.push(Edit::Elements(ElementOp::Delete {
+                set: map.to_string(),
+                elements: change
+                    .removed
+                    .iter()
+                    .map(|pod| Element::ifname(&pod.tap))
+                    .collect(),
+            }));
+        }
+        for pod in &change.removed {
+            edits.push(Edit::DeleteChain(in_chain(&pod.tap)));
+            edits.push(Edit::DeleteChain(out_chain(&pod.tap)));
+            if had_named.contains(&pod.tap) {
+                for family in [AddressFamily::V4, AddressFamily::V6] {
+                    edits.push(Edit::DeleteSet(named_set(&pod.tap, family)));
+                }
+            }
+        }
+    }
+    edits.extend(change.gone_sets.iter().cloned().map(Edit::DeleteSet));
+
+    // The sets whose elements change, and the maps, as the kernel has them.
+    let mut sets: Vec<Set> = change
+        .elements
+        .keys()
+        .filter_map(|name| policy.sets.get(name).map(|set| (name, set)))
+        .map(|(name, set)| {
+            let mut set = address_set(name, set);
+            set.elements.clear();
+            set
+        })
+        .collect();
+    for (map, _) in MAPS {
+        sets.push(Set::verdict_map(map, KeyType::IfName, Vec::new()));
+    }
+    let table = Table {
+        family: Family::Inet,
+        name: TABLE.to_string(),
+        sets,
+        chains: Vec::new(),
+    };
+    (table, edits)
 }
 
 /// The changes of a delta, in one batch: removals before additions.
@@ -1146,12 +1259,18 @@ mod tests {
     }
 
     /// Whether this process has a network namespace of its own: no device
-    /// but loopback.
+    /// but loopback and the fallback devices of tunnel modules, which
+    /// every new namespace gets while they are loaded.
     fn alone() -> bool {
+        const FALLBACK: [&str; 9] = [
+            "tunl0", "sit0", "ip6tnl0", "gre0", "gretap0", "erspan0", "ip_vti0", "ip6_vti0",
+            "ip6gre0",
+        ];
         std::fs::read_to_string("/proc/self/net/dev").is_ok_and(|dev| {
-            dev.lines()
-                .skip(2)
-                .all(|line| line.trim_start().starts_with("lo:"))
+            dev.lines().skip(2).all(|line| {
+                let name = line.trim_start().split(':').next().unwrap_or_default();
+                name == "lo" || FALLBACK.contains(&name)
+            })
         })
     }
 
@@ -1187,7 +1306,8 @@ mod tests {
     }
 
     /// Writes the table of two pods, changes elements of sets of both
-    /// families, and replaces it when a pod goes, as feosd does. Needs
+    /// families, takes pods away and adds them with edits, and replaces it,
+    /// as feosd does. Needs
     /// CAP_NET_ADMIN, in a network namespace of its own: `sudo unshare -n`
     /// or a container. With nft in `$NFT`, it checks nft's listing too,
     /// which `--nocapture` prints.
@@ -1351,15 +1471,41 @@ mod tests {
         nft::update(&table, &element_ops(&back)).unwrap();
         nft_says(&["get", "element", "inet", name, DENY4, "{ 192.0.2.7 }"]);
 
-        // A pod goes: the table is replaced, and its chains go with it.
+        // Pods go and come as edits, and the table is then as if written
+        // whole: the first pod goes with the sets it alone looked up, comes
+        // back with them, and the second goes with its timed sets.
+        let named_taps = BTreeSet::from(["pod-22222222".to_string()]);
+        let whole = |policy: &Policy, named: &Named| {
+            let mut table = super::table(policy, &options(), named);
+            table.name = name.to_string();
+            table
+        };
+        let edit = |before: &Policy, after: &Policy, had: &BTreeSet<String>, named: &Named| {
+            let Delta::Pods(change) = delta(before, after) else {
+                panic!("not a change of pods");
+            };
+            let (mut table, edits) = edits(after, &change, had, named);
+            table.name = name.to_string();
+            nft::edit(&table, &edits).unwrap();
+        };
         let one = compile(&groups(&lb), &pods[1..], &denied("192.0.2.7/32"));
-        assert_eq!(delta(&nat, &one), Delta::Replace);
-        let mut table = super::table(&one, &options(), &Named::new());
-        table.name = name.to_string();
-        nft::replace(&table).unwrap();
-        assert_written(&table);
+        edit(&nat, &one, &named_taps, &named);
+        assert_written(&whole(&one, &named));
         let chains = nft::chains(Family::Inet, name).unwrap();
         assert!(!chains.contains(&"out-pod-11111111".to_string()));
+        edit(&one, &nat, &named_taps, &named);
+        assert_written(&whole(&nat, &named));
+        let first = compile(&groups(&lb), &pods[..1], &denied("192.0.2.7/32"));
+        edit(&nat, &first, &named_taps, &Named::new());
+        assert_written(&whole(&first, &Named::new()));
+        if let Some(listed) = nft_says(&["list", "table", "inet", name]) {
+            assert!(!listed.contains("named4-pod-22222222"), "{listed}");
+        }
+
+        // Replaced whole, as at a resync.
+        let table = whole(&one, &Named::new());
+        nft::replace(&table).unwrap();
+        assert_written(&table);
 
         nft::delete(Family::Inet, name).unwrap();
         assert!(nft::chains(Family::Inet, name).unwrap().is_empty());

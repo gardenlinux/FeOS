@@ -28,20 +28,24 @@ use addresses::{Ipv4Addresses, Ipv6Addresses};
 use devices::PodLink;
 use dns_service::{Egress, HttpNames, Resolver};
 use feos_proto::network_service::{
-    traffic_record, Mesh as MeshInfo, PutMeshPeersRequest, TrafficRecord, UpdateMeshPeersRequest,
+    traffic_record, Mesh as MeshInfo, PutMeshPeersRequest, SecurityGroup, TrafficRecord,
+    UpdateMeshPeersRequest,
 };
 use feos_proto::pod_service::{PodInfo, PodNetwork, PodSpec};
 use feos_utils::listen_fds;
-use feos_utils::nft::{self, Family, Table};
+use feos_utils::nft::{self, Edit, ElementOp, Family, Table};
 use log::{debug, error, info, warn};
 use mesh::Mesh;
-use network_service::{compile, delta, Delta, NameTables, Policy, Prefix, SecurityGroups};
+use network_service::{
+    compile, delta, Delta, NameTables, PodsChange, Policy, Prefix, SecurityGroups,
+};
 use rtnetlink::Handle;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::{TcpListener, UdpSocket};
@@ -305,13 +309,18 @@ fn egress(network: &PodNetwork) -> Egress {
 /// The addresses the resolver admitted to pods restricted by name (ADR
 /// 0034, revised), by TAP, each until when: what their timed sets hold.
 /// They live in memory alone: a restart of feosd starts with empty sets,
-/// which the next answers fill. The table is written whole with what has
-/// time left.
+/// which the next answers fill. A pod's sets are written with what has
+/// time left whenever the table writes them.
 #[derive(Debug, Default)]
 struct Admitted {
     pods: HashMap<String, HashMap<IpAddr, Instant>>,
     /// The pods that reached [`MAX_ADMITTED`], logged once.
     full: HashSet<String>,
+    /// Moves with every address admitted and every pod forgotten: a write
+    /// of the table that read the sets finds whether they changed since.
+    changes: u64,
+    /// The socket their writes go on, kept open (`nft::Socket`).
+    socket: Option<nft::Socket>,
 }
 
 impl Admitted {
@@ -346,13 +355,78 @@ impl Admitted {
             pod.insert(address, until);
             fresh.push((address, timeout));
         }
+        if !fresh.is_empty() {
+            self.changes += 1;
+        }
         fresh
+    }
+
+    /// Writes `ops` to the timed sets of the pod at `tap`.
+    fn write(&mut self, tap: &str, ops: &[ElementOp]) -> io::Result<()> {
+        let socket = match &mut self.socket {
+            Some(socket) => socket,
+            None => self.socket.insert(nft::Socket::open()?),
+        };
+        let written = socket.update(&rules::named_table(tap), ops);
+        // Its sets are not there yet: the socket is as good as before.
+        if written
+            .as_ref()
+            .is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
+        {
+            self.socket = None;
+        }
+        written
     }
 
     /// Forgets what was admitted to the pod at `tap`.
     fn forget(&mut self, tap: &str) {
         self.pods.remove(tap);
         self.full.remove(tap);
+        self.changes += 1;
+    }
+
+    /// What to write to the timed sets of the pod at `tap`, which a table
+    /// wrote with `written`, what [`Admitted::named`] had for it at
+    /// `then`, so that they hold what it has at `now`: what was admitted
+    /// since, or, if something written was forgotten since, a flush and
+    /// everything. Nothing if they hold it.
+    fn since(
+        &mut self,
+        tap: &str,
+        written: &[(IpAddr, Duration)],
+        then: Instant,
+        now: Instant,
+    ) -> Vec<ElementOp> {
+        let current: HashMap<IpAddr, Instant> = self
+            .pods
+            .get_mut(tap)
+            .map(|pod| {
+                pod.retain(|_, until| *until > now);
+                pod.clone()
+            })
+            .unwrap_or_default();
+        let written: HashMap<IpAddr, Instant> = written
+            .iter()
+            .map(|&(address, left)| (address, then + left))
+            .collect();
+        // What timed out meanwhile went from the kernel by itself.
+        let forgotten = written
+            .iter()
+            .any(|(address, until)| *until > now && !current.contains_key(address));
+        let mut fresh: Vec<(IpAddr, Duration)> = current
+            .iter()
+            .filter(|(address, until)| {
+                forgotten || written.get(*address).is_none_or(|was| *until > was)
+            })
+            .map(|(address, until)| (*address, *until - now))
+            .collect();
+        fresh.sort();
+        let mut ops = match forgotten {
+            true => rules::named_flush(tap),
+            false => Vec::new(),
+        };
+        ops.extend(rules::named_ops(tap, &fresh));
+        ops
     }
 
     /// Keeps the pods `restricted` alone, and what has time left at `now`;
@@ -391,7 +465,7 @@ fn admit(admitted: &Mutex<Admitted>, pod_id: &str, addresses: &[(IpAddr, Duratio
     if fresh.is_empty() {
         return;
     }
-    match nft::update(&rules::named_table(&tap), &rules::named_ops(&tap, &fresh)) {
+    match admitted.write(&tap, &rules::named_ops(&tap, &fresh)) {
         Ok(()) => {}
         // Its sets are not written yet: the table has them when it is.
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -437,9 +511,14 @@ pub struct Network {
     /// Set when the rules could not be written at the start.
     broken: Mutex<Option<String>>,
     directory: Arc<Directory>,
-    /// The policy, the TAPs of the pods restricted by name, and the table
-    /// in the kernel.
-    applied: tokio::sync::Mutex<Option<(Policy, BTreeSet<String>, Table)>>,
+    /// The writes of the pods' rules, one at a time.
+    applied: tokio::sync::Mutex<Applied>,
+    /// The requests to write the pods' rules so far.
+    requested: AtomicU64,
+    /// Whether the next write replaces the table whole.
+    resync: AtomicBool,
+    /// What writes the table: nftables.
+    kernel: Kernel,
     /// What the resolver admitted to the pods restricted by name.
     admitted: Arc<Mutex<Admitted>>,
     /// The node's addresses, as last read; None before they were.
@@ -459,6 +538,60 @@ struct Parts {
 
 /// The resolver's sockets that were handed to `feosd`, if any.
 type Handed = (Option<std::net::UdpSocket>, Option<std::net::TcpListener>);
+
+/// A write of the pods' rules to the kernel.
+enum Write<'a> {
+    /// The table, whole.
+    Replace(&'a Table),
+    /// Edits of the table in the kernel, which the table describes as far
+    /// as they need it.
+    Edit(&'a Table, &'a [Edit]),
+}
+
+/// What writes the pods' rules to the kernel: nftables, or a test's.
+type Kernel = Arc<dyn Fn(Write<'_>) -> io::Result<()> + Send + Sync>;
+
+/// nftables, on a socket kept open (`nft::Socket`). Its lock is taken on
+/// the blocking pool alone, by one write at a time.
+fn nftables() -> Kernel {
+    let socket: Mutex<Option<nft::Socket>> = Mutex::new(None);
+    Arc::new(move |write| {
+        let mut socket = lock(&socket);
+        let open = match socket.as_mut() {
+            Some(open) => open,
+            None => socket.insert(nft::Socket::open()?),
+        };
+        let written = match write {
+            Write::Replace(table) => open.replace(table),
+            Write::Edit(table, edits) => open.edit(table, edits),
+        };
+        if written.is_err() {
+            *socket = None;
+        }
+        written
+    })
+}
+
+/// What a write of the pods' rules left in the kernel.
+struct Written {
+    policy: Policy,
+    /// The TAPs of the pods whose timed sets the table has.
+    named: BTreeSet<String>,
+    options: rules::Options,
+}
+
+/// The writes of the pods' rules.
+#[derive(Default)]
+struct Applied {
+    /// The requests the last write covered: those counted before it read
+    /// the pods.
+    covered: u64,
+    /// Its error, if it failed.
+    failed: Option<(io::ErrorKind, String)>,
+    /// What is in the kernel; None if not known, and the next write
+    /// replaces the table.
+    written: Option<Written>,
+}
 
 impl Network {
     /// Sets the node up for pods: removes the first version's bridge and
@@ -562,7 +695,10 @@ impl Network {
             mesh_changes: watch::Sender::new(0),
             broken: Mutex::new(None),
             directory: Arc::default(),
-            applied: tokio::sync::Mutex::new(None),
+            applied: tokio::sync::Mutex::default(),
+            requested: AtomicU64::new(0),
+            resync: AtomicBool::new(false),
+            kernel: nftables(),
             admitted,
             node_addresses: Mutex::new(None),
             collector: Mutex::new(None),
@@ -589,7 +725,10 @@ impl Network {
             mesh_changes: watch::Sender::new(0),
             broken: Mutex::new(None),
             directory: Arc::default(),
-            applied: tokio::sync::Mutex::new(None),
+            applied: tokio::sync::Mutex::default(),
+            requested: AtomicU64::new(0),
+            resync: AtomicBool::new(false),
+            kernel: nftables(),
             admitted: Arc::default(),
             node_addresses: Mutex::new(None),
             collector: Mutex::new(None),
@@ -1134,7 +1273,7 @@ impl Network {
         if !flush {
             return;
         }
-        match nft::update(&rules::named_table(tap), &rules::named_flush(tap)) {
+        match admitted.write(tap, &rules::named_flush(tap)) {
             Ok(()) => {}
             // Not written yet: they come empty.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1196,14 +1335,36 @@ impl Network {
         }
     }
 
-    /// Writes the rules for these pods and the node's security groups:
-    /// the whole table the first time and whenever pods or rules change,
-    /// only the elements of sets that changed otherwise.
-    pub async fn apply(&self, pods: &[PodInfo]) -> io::Result<()> {
+    /// Writes the rules for the pods that `pods` lists and the node's
+    /// security groups. Writes go one at a time, and each lists the pods
+    /// when its turn comes: no write has older pods than the one before
+    /// it, and the requests that wait behind a write are all covered by the
+    /// next one. Returns once a write that listed the pods after this call
+    /// began ended, with its outcome.
+    ///
+    /// A write changes the table in the kernel by what changed since the
+    /// last one: pods that came and went, each with its chains, its timed
+    /// sets, its maps' elements and the sets only it looks up, and
+    /// elements of sets. It replaces the table whole the first time, after
+    /// a failed write, at a resync ([`Network::resync`]), when anything
+    /// else changed, and when a change fails. The kernel's work runs on
+    /// the blocking pool.
+    pub async fn apply(&self, pods: impl FnOnce() -> Vec<PodInfo>) -> io::Result<()> {
         if self.parts().is_err() {
             return Ok(());
         }
+        // What a caller changed before it asks is in the pods that a write
+        // lists after it was counted.
+        let request = self.requested.fetch_add(1, Ordering::SeqCst) + 1;
         let mut applied = self.applied.lock().await;
+        if applied.covered >= request {
+            return match &applied.failed {
+                None => Ok(()),
+                Some((kind, e)) => Err(io::Error::new(*kind, e.clone())),
+            };
+        }
+        let covers = self.requested.load(Ordering::SeqCst);
+        let whole = self.resync.swap(false, Ordering::SeqCst);
         let node = match devices::connect().await {
             Ok(handle) => devices::node_addresses(&handle).await,
             Err(e) => Err(e),
@@ -1218,49 +1379,33 @@ impl Network {
                 lock(&self.node_addresses).clone().unwrap_or_default()
             }
         };
-        let pods: Vec<&PodInfo> = pods.iter().filter(|pod| has_network(pod)).collect();
-        self.directory.set(&pods);
-        let members: Vec<network_service::Pod> = pods
-            .iter()
-            .filter_map(|pod| {
-                Some(network_service::Pod {
-                    pod_id: pod.pod_id.clone(),
-                    tap: tap_name(&pod.pod_id),
-                    address: pod.ipv6_address.parse().ok()?,
-                    groups: pod_network(pod).security_groups,
-                })
-            })
-            .collect();
-        let restricted: BTreeSet<String> = pods
-            .iter()
-            .filter(|pod| pod_network(pod).restrict_egress_names)
-            .map(|pod| tap_name(&pod.pod_id))
-            .collect();
-        let policy = compile(&self.groups.snapshot(), &members, &self.denied(&node));
-        // With what the resolver admitted, which waits meanwhile: an
-        // address admitted between the two would be lost.
-        let mut admitted = lock(&self.admitted);
-        let named = admitted.named(&restricted, Instant::now());
-        let table = rules::table(&policy, &self.rules(), &named);
-        match applied.as_ref().map(|(old, before, table)| {
-            let delta = match *before == restricted {
-                true => delta(old, &policy),
-                false => Delta::Replace,
-            };
-            (delta, table)
-        }) {
-            Some((Delta::Elements(changes), _)) if changes.is_empty() => {}
-            Some((Delta::Elements(changes), old)) => {
-                if let Err(e) = nft::update(old, &rules::element_ops(&changes)) {
-                    warn!("Network: Failed to change the sets, replacing the table: {e}");
-                    nft::replace(&table)?;
-                }
-            }
-            _ => nft::replace(&table)?,
-        }
-        drop(admitted);
-        *applied = Some((policy, restricted, table));
-        Ok(())
+        let write = Job {
+            pods: pods(),
+            directory: self.directory.clone(),
+            groups: self.groups.snapshot(),
+            denied: self.denied(&node),
+            options: self.rules(),
+            written: match whole {
+                true => None,
+                false => applied.written.take(),
+            },
+            admitted: self.admitted.clone(),
+            kernel: self.kernel.clone(),
+        };
+        let (written, result) = match tokio::task::spawn_blocking(move || write.run()).await {
+            Ok(done) => done,
+            Err(e) => (None, Err(io::Error::other(format!("the write ended: {e}")))),
+        };
+        applied.written = written;
+        applied.covered = covers;
+        applied.failed = result.as_ref().err().map(|e| (e.kind(), e.to_string()));
+        result
+    }
+
+    /// Has the next write replace the table whole, which undoes whatever
+    /// else changed it.
+    pub fn resync(&self) {
+        self.resync.store(true, Ordering::SeqCst);
     }
 
     /// What no pod reaches: the denied prefixes, the node's own addresses
@@ -1318,6 +1463,199 @@ impl Network {
             Err(e) => error!("Network: No records of flows, drops or server names: {e}"),
         }
     }
+}
+
+/// A write of the pods' rules, on the blocking pool with all its work,
+/// which grows with the pods on the node.
+struct Job {
+    pods: Vec<PodInfo>,
+    directory: Arc<Directory>,
+    groups: BTreeMap<String, SecurityGroup>,
+    denied: Vec<Prefix>,
+    options: rules::Options,
+    /// What the last write left in the kernel; None replaces the table.
+    written: Option<Written>,
+    admitted: Arc<Mutex<Admitted>>,
+    kernel: Kernel,
+}
+
+impl Job {
+    /// Writes, and returns what is in the kernel then, None if that is not
+    /// known.
+    fn run(self) -> (Option<Written>, io::Result<()>) {
+        let start = Instant::now();
+        let pods: Vec<&PodInfo> = self.pods.iter().filter(|pod| has_network(pod)).collect();
+        self.directory.set(&pods);
+        let members: Vec<network_service::Pod> = pods
+            .iter()
+            .filter_map(|pod| {
+                Some(network_service::Pod {
+                    pod_id: pod.pod_id.clone(),
+                    tap: tap_name(&pod.pod_id),
+                    address: pod.ipv6_address.parse().ok()?,
+                    groups: pod_network(pod).security_groups,
+                })
+            })
+            .collect();
+        // The TAPs of the pods restricted by name.
+        let restricted: BTreeSet<String> = pods
+            .iter()
+            .filter(|pod| pod_network(pod).restrict_egress_names)
+            .map(|pod| tap_name(&pod.pod_id))
+            .collect();
+        let policy = compile(&self.groups, &members, &self.denied);
+        let taps: BTreeSet<&str> = policy.pods.iter().map(|pod| pod.tap.as_str()).collect();
+        // The pods whose timed sets the table has.
+        let named_taps: BTreeSet<String> = restricted
+            .iter()
+            .filter(|tap| taps.contains(tap.as_str()))
+            .cloned()
+            .collect();
+        // What the resolver admitted, read without holding it while the
+        // kernel writes: neither the resolver nor a detach waits for a
+        // write. What changed meanwhile is written after (`catch_up`).
+        let then = Instant::now();
+        let (named, changes) = {
+            let mut admitted = lock(&self.admitted);
+            (admitted.named(&restricted, then), admitted.changes)
+        };
+        let change = self
+            .written
+            .as_ref()
+            .and_then(|old| plan(old, &policy, &named_taps, &self.options).map(|c| (old, c)));
+        let (result, created, how) = match change {
+            Some((_, change)) if change.is_empty() => (Ok(()), BTreeSet::new(), "nothing"),
+            Some((old, change)) => {
+                let (table, edits) = rules::edits(&policy, &change, &old.named, &named);
+                match (self.kernel)(Write::Edit(&table, &edits)) {
+                    Ok(()) => {
+                        let created = change
+                            .added
+                            .iter()
+                            .filter(|pod| named_taps.contains(&pod.tap))
+                            .map(|pod| pod.tap.clone())
+                            .collect();
+                        (Ok(()), created, "changes")
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Network: Failed to change the pods' rules, replacing the table: {e}"
+                        );
+                        (
+                            self.replace(&policy, &named),
+                            named_taps.clone(),
+                            "the table",
+                        )
+                    }
+                }
+            }
+            None => (
+                self.replace(&policy, &named),
+                named_taps.clone(),
+                "the table",
+            ),
+        };
+        let result = result
+            .and_then(|()| self.catch_up(&policy, &restricted, &created, &named, then, changes));
+        if let Err(e) = result {
+            return (None, Err(e));
+        }
+        debug!(
+            "Network: Wrote {how} of the rules of {} pods in {:.1} ms",
+            policy.pods.len(),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+        let written = Written {
+            policy,
+            named: named_taps,
+            options: self.options,
+        };
+        (Some(written), Ok(()))
+    }
+
+    fn replace(&self, policy: &Policy, named: &rules::Named) -> io::Result<()> {
+        let table = rules::table(policy, &self.options, named);
+        (self.kernel)(Write::Replace(&table))
+    }
+
+    /// Writes to the timed sets that this write created, of the pods at
+    /// `created`, what the resolver admitted or forgot since it read them
+    /// at `then`, as `named`: under the lock, as the resolver writes. If
+    /// that fails, the table is replaced with them, still under the lock;
+    /// `restricted` are the TAPs of the pods restricted by name.
+    fn catch_up(
+        &self,
+        policy: &Policy,
+        restricted: &BTreeSet<String>,
+        created: &BTreeSet<String>,
+        named: &rules::Named,
+        then: Instant,
+        changes: u64,
+    ) -> io::Result<()> {
+        let mut admitted = lock(&self.admitted);
+        if admitted.changes == changes || created.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut table = Table {
+            family: Family::Inet,
+            name: rules::TABLE.to_string(),
+            sets: Vec::new(),
+            chains: Vec::new(),
+        };
+        let mut edits = Vec::new();
+        for tap in created {
+            let written = named.get(tap).map(Vec::as_slice).unwrap_or_default();
+            let ops = admitted.since(tap, written, then, now);
+            if ops.is_empty() {
+                continue;
+            }
+            table.sets.extend(rules::named_table(tap).sets);
+            edits.extend(ops.into_iter().map(Edit::Elements));
+        }
+        if edits.is_empty() {
+            return Ok(());
+        }
+        match (self.kernel)(Write::Edit(&table, &edits)) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                warn!(
+                    "Network: The egress sets do not take what the resolver admitted \
+                     meanwhile, replacing the table: {e}"
+                );
+                let named = admitted.named(restricted, Instant::now());
+                self.replace(policy, &named)
+            }
+        }
+    }
+}
+
+/// The change from what the last write left in the kernel to `policy`,
+/// with timed sets for the pods at `named`, unless the table has to be
+/// replaced: pods that come and go, and elements of sets.
+fn plan(
+    old: &Written,
+    policy: &Policy,
+    named: &BTreeSet<String>,
+    options: &rules::Options,
+) -> Option<PodsChange> {
+    if old.options != *options {
+        return None;
+    }
+    let change = match delta(&old.policy, policy) {
+        Delta::Replace => return None,
+        Delta::Elements(elements) => PodsChange {
+            elements,
+            ..Default::default()
+        },
+        Delta::Pods(change) => *change,
+    };
+    // A pod that stays keeps its timed sets, or its lack of them.
+    let added: BTreeSet<&String> = change.added.iter().map(|pod| &pod.tap).collect();
+    let removed: BTreeSet<&String> = change.removed.iter().map(|pod| &pod.tap).collect();
+    let kept = named.difference(&old.named).all(|tap| added.contains(tap))
+        && old.named.difference(named).all(|tap| removed.contains(tap));
+    kept.then_some(change)
 }
 
 /// Sets the node up for pods, see [`Network::start`]. Every step can be
@@ -1664,7 +2002,10 @@ mod tests {
             mesh_changes: watch::Sender::new(0),
             broken: Mutex::new(None),
             directory: Arc::default(),
-            applied: tokio::sync::Mutex::new(None),
+            applied: tokio::sync::Mutex::default(),
+            requested: AtomicU64::new(0),
+            resync: AtomicBool::new(false),
+            kernel: nftables(),
             admitted: Arc::default(),
             node_addresses: Mutex::new(Some(vec!["192.0.2.7".parse().unwrap()])),
             collector: Mutex::new(None),
@@ -2353,5 +2694,631 @@ mod tests {
         assert!(dir.path().join("next-ipv6-address").exists());
         // Again, with nothing left.
         remove_old_nat64(&handle, &pins, dir.path()).await;
+    }
+
+    /// A pod of the default group with addresses of `lab`'s prefix, the
+    /// `n`th.
+    fn numbered(n: usize) -> PodInfo {
+        pod(
+            &format!("{n:08x}-0000-4000-8000-000000000000"),
+            &Ipv6Addr::from(
+                u128::from(Ipv6Addr::new(0xfd00, 0xfe05, 1, 0, 0, 0, 0, 2)) + n as u128,
+            )
+            .to_string(),
+            &Ipv4Addr::from(u32::from(Ipv4Addr::new(169, 254, 16, 2)) + n as u32).to_string(),
+        )
+    }
+
+    /// Whether this process has a network namespace of its own: no device
+    /// but loopback and the fallback devices of tunnel modules, as
+    /// `rules`' tests have it.
+    fn namespaced() -> bool {
+        const FALLBACK: [&str; 9] = [
+            "tunl0", "sit0", "ip6tnl0", "gre0", "gretap0", "erspan0", "ip_vti0", "ip6_vti0",
+            "ip6gre0",
+        ];
+        fs::read_to_string("/proc/self/net/dev").is_ok_and(|dev| {
+            dev.lines().skip(2).all(|line| {
+                let name = line.trim_start().split(':').next().unwrap_or_default();
+                name == "lo" || FALLBACK.contains(&name)
+            })
+        })
+    }
+
+    fn median(mut times: Vec<Duration>) -> f64 {
+        times.sort();
+        times[times.len() / 2].as_secs_f64() * 1000.0
+    }
+
+    /// Times a write of the pods' rules for a create and for a delete,
+    /// with so many pods on the node. Needs CAP_NET_ADMIN, in a network
+    /// namespace of its own: `sudo unshare -n <the test binary> --ignored
+    /// --nocapture writes_are_timed`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn writes_are_timed() {
+        assert!(namespaced(), "run this in a network namespace of its own");
+        const WRITES: usize = 21;
+        for n in [0, 100, 500, 1000, 2000] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut network = set_up_in(dir.path(), lab());
+            // The kernel's part of each write.
+            let kernel = Arc::new(Mutex::new(Vec::new()));
+            let (inner, spent) = (nftables(), kernel.clone());
+            network.kernel = Arc::new(move |write| {
+                let start = Instant::now();
+                let written = inner(write);
+                lock(&spent).push(start.elapsed());
+                written
+            });
+            let mut pods: Vec<PodInfo> = (0..n).map(numbered).collect();
+            let time = async |pods: &Vec<PodInfo>| {
+                lock(&kernel).clear();
+                let start = Instant::now();
+                network.apply(|| pods.clone()).await.unwrap();
+                (start.elapsed(), lock(&kernel).iter().sum::<Duration>())
+            };
+            let first = time(&pods).await;
+            let (mut creates, mut deletes) = (Vec::new(), Vec::new());
+            for k in 0..WRITES {
+                pods.push(numbered(n + k));
+                creates.push(time(&pods).await);
+            }
+            for _ in 0..WRITES {
+                pods.pop();
+                deletes.push(time(&pods).await);
+            }
+            // Back where it started: two chains a pod, and the six others.
+            let chains = nft::chains(Family::Inet, TABLE).unwrap();
+            assert_eq!(chains.len(), 2 * n + 6);
+            let both = |times: Vec<(Duration, Duration)>| {
+                let (all, kernel): (Vec<_>, Vec<_>) = times.into_iter().unzip();
+                format!("{:.2} ms (kernel {:.2} ms)", median(all), median(kernel))
+            };
+            println!(
+                "{n} pods: first {}, create {}, delete {} (medians of {WRITES})",
+                both(vec![first]),
+                both(creates),
+                both(deletes)
+            );
+        }
+        nft::delete(Family::Inet, TABLE).unwrap();
+    }
+
+    use feos_proto::network_service as proto;
+
+    /// The table in a kernel as a test's writes leave it. Edits are
+    /// checked as the kernel checks them, what they refer to is there and
+    /// what they delete is referred to no more, and apply whole or not at
+    /// all.
+    #[derive(Default)]
+    struct Simulated {
+        table: Option<Table>,
+        replaces: usize,
+        edits: usize,
+        /// The kinds of the next writes that fail, in order: a write fails
+        /// if it is of the first, "replace" or "edit".
+        fail: std::collections::VecDeque<&'static str>,
+        /// How long a write takes.
+        delay: Duration,
+        /// The pods in the table after each write.
+        pods: Vec<usize>,
+    }
+
+    fn simulated(state: &Arc<Mutex<Simulated>>) -> Kernel {
+        let state = state.clone();
+        Arc::new(move |write| {
+            let delay = lock(&state).delay;
+            std::thread::sleep(delay);
+            let mut state = lock(&state);
+            let kind = match write {
+                Write::Replace(_) => "replace",
+                Write::Edit(..) => "edit",
+            };
+            if state.fail.front() == Some(&kind) {
+                state.fail.pop_front();
+                return Err(io::Error::other(format!("{kind} fails")));
+            }
+            let table = match write {
+                Write::Replace(table) => {
+                    state.replaces += 1;
+                    table.clone()
+                }
+                Write::Edit(_, edits) => {
+                    let mut table = state
+                        .table
+                        .clone()
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no table"))?;
+                    for edit in edits {
+                        simulate(&mut table, edit)?;
+                    }
+                    state.edits += 1;
+                    table
+                }
+            };
+            let pods = table
+                .sets
+                .iter()
+                .find(|set| set.name == rules::POD_OUT)
+                .map_or(0, |map| map.elements.len());
+            state.pods.push(pods);
+            state.table = Some(table);
+            Ok(())
+        })
+    }
+
+    /// What a rule refers to: sets and chains.
+    fn references(rule: &[nft::Expr]) -> impl Iterator<Item = &String> {
+        rule.iter().filter_map(|expr| match expr {
+            nft::Expr::Lookup { set, .. } => Some(set),
+            nft::Expr::Vmap { map } => Some(map),
+            nft::Expr::Verdict(nft::Verdict::Jump(chain) | nft::Verdict::Goto(chain)) => {
+                Some(chain)
+            }
+            _ => None,
+        })
+    }
+
+    fn simulate(table: &mut Table, edit: &Edit) -> io::Result<()> {
+        let error = |kind: io::ErrorKind, what: String| Err(io::Error::new(kind, what));
+        let chains: Vec<String> = table.chains.iter().map(|c| c.name.clone()).collect();
+        let sets: Vec<String> = table.sets.iter().map(|s| s.name.clone()).collect();
+        let refers = |name: &String| {
+            table
+                .chains
+                .iter()
+                .flat_map(|chain| &chain.rules)
+                .any(|rule| references(rule).any(|r| r == name))
+                || table.sets.iter().flat_map(|set| &set.elements).any(|e| {
+                    matches!(&e.verdict,
+                    Some(nft::Verdict::Goto(c) | nft::Verdict::Jump(c)) if c == name)
+                })
+        };
+        match edit {
+            Edit::AddSet(set) => {
+                if sets.contains(&set.name) {
+                    return error(io::ErrorKind::AlreadyExists, set.name.clone());
+                }
+                table.sets.push(set.clone());
+            }
+            Edit::AddChain(chain) => {
+                if chains.contains(&chain.name) {
+                    return error(io::ErrorKind::AlreadyExists, chain.name.clone());
+                }
+                for name in chain.rules.iter().flat_map(|rule| references(rule)) {
+                    if !sets.contains(name) && !chains.contains(name) {
+                        return error(io::ErrorKind::NotFound, name.clone());
+                    }
+                }
+                table.chains.push(chain.clone());
+            }
+            Edit::DeleteChain(name) => {
+                if !chains.contains(name) {
+                    return error(io::ErrorKind::NotFound, name.clone());
+                }
+                let others = table.chains.iter().filter(|chain| chain.name != *name);
+                let jumped = others
+                    .flat_map(|chain| &chain.rules)
+                    .any(|rule| references(rule).any(|r| r == name));
+                let mapped = table.sets.iter().flat_map(|set| &set.elements).any(|e| {
+                    matches!(&e.verdict,
+                    Some(nft::Verdict::Goto(c) | nft::Verdict::Jump(c)) if c == name)
+                });
+                if jumped || mapped {
+                    return error(io::ErrorKind::ResourceBusy, name.clone());
+                }
+                table.chains.retain(|chain| chain.name != *name);
+            }
+            Edit::DeleteSet(name) => {
+                if !sets.contains(name) {
+                    return error(io::ErrorKind::NotFound, name.clone());
+                }
+                if refers(name) {
+                    return error(io::ErrorKind::ResourceBusy, name.clone());
+                }
+                table.sets.retain(|set| set.name != *name);
+            }
+            Edit::Elements(op) => {
+                let name = match op {
+                    ElementOp::Add { set, .. }
+                    | ElementOp::Delete { set, .. }
+                    | ElementOp::Flush { set } => set,
+                };
+                let Some(set) = table.sets.iter_mut().find(|set| set.name == *name) else {
+                    return error(io::ErrorKind::NotFound, name.clone());
+                };
+                let span =
+                    |e: &nft::Element| (e.key.clone(), e.last.clone().unwrap_or(e.key.clone()));
+                match op {
+                    ElementOp::Add { elements, .. } => {
+                        for element in elements {
+                            if let Some(nft::Verdict::Goto(chain)) = &element.verdict
+                                && !chains.contains(chain)
+                            {
+                                return error(io::ErrorKind::NotFound, chain.clone());
+                            }
+                            let same =
+                                |e: &nft::Element| e.key == element.key && e.last == element.last;
+                            if let Some(there) = set.elements.iter_mut().find(|e| same(e)) {
+                                there.timeout = element.timeout;
+                                continue;
+                            }
+                            let (first, last) = span(element);
+                            let overlaps = set.elements.iter().any(|e| {
+                                let (f, l) = span(e);
+                                f <= last && first <= l
+                            });
+                            if set.interval && overlaps {
+                                return error(io::ErrorKind::AlreadyExists, name.clone());
+                            }
+                            set.elements.push(element.clone());
+                        }
+                    }
+                    ElementOp::Delete { elements, .. } => {
+                        for element in elements {
+                            let at = set
+                                .elements
+                                .iter()
+                                .position(|e| e.key == element.key && e.last == element.last);
+                            match at {
+                                Some(at) => {
+                                    set.elements.remove(at);
+                                }
+                                None => return error(io::ErrorKind::NotFound, name.clone()),
+                            }
+                        }
+                    }
+                    ElementOp::Flush { .. } => set.elements.clear(),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A table in an order of its own: sets and chains by name, elements by
+    /// key, without timeouts, which count from when they were written.
+    fn normalized(state: &Arc<Mutex<Simulated>>) -> Table {
+        let mut table = lock(state).table.clone().expect("a table");
+        table.sets.sort_by(|a, b| a.name.cmp(&b.name));
+        for set in &mut table.sets {
+            for element in &mut set.elements {
+                element.timeout = None;
+            }
+            set.elements
+                .sort_by(|a, b| (&a.key, &a.last).cmp(&(&b.key, &b.last)));
+        }
+        table.chains.sort_by(|a, b| a.name.cmp(&b.name));
+        table
+    }
+
+    fn rule(
+        direction: proto::Direction,
+        protocol: proto::Protocol,
+        ports: &[u32],
+        peer: proto::rule::Peer,
+    ) -> proto::Rule {
+        proto::Rule {
+            direction: direction as i32,
+            protocol: protocol as i32,
+            ports: ports
+                .iter()
+                .map(|&first| proto::PortRange { first, last: 0 })
+                .collect(),
+            peer: Some(peer),
+        }
+    }
+
+    fn block(cidr: &str, except: &[&str]) -> proto::rule::Peer {
+        proto::rule::Peer::Block(proto::AddressBlock {
+            cidr: cidr.to_string(),
+            except: except.iter().map(|e| e.to_string()).collect(),
+        })
+    }
+
+    /// Groups that make sets of blocks and of members, of both families.
+    async fn put_groups(network: &Network) {
+        use proto::{Direction::*, Protocol::*};
+        let group = |id: &str, rules: Vec<proto::Rule>| SecurityGroup {
+            id: id.to_string(),
+            version: 1,
+            rules,
+            members: Vec::new(),
+        };
+        let lb = proto::rule::Peer::Group("lb".to_string());
+        for group in [
+            group(
+                "web",
+                vec![
+                    rule(Ingress, Tcp, &[80, 443], lb),
+                    rule(Egress, Tcp, &[443], block("0.0.0.0/0", &["10.0.0.0/8"])),
+                    rule(Egress, Any, &[], proto::rule::Peer::Group("db".to_string())),
+                ],
+            ),
+            group(
+                "db",
+                vec![
+                    rule(Ingress, Any, &[], block("::/0", &[])),
+                    rule(Egress, Udp, &[53], block("2001:4860:4860::8888/128", &[])),
+                ],
+            ),
+            group("lb", Vec::new()),
+            group("x", vec![rule(Egress, Icmp, &[], block("0.0.0.0/0", &[]))]),
+        ] {
+            network.groups.put(group).await.unwrap();
+        }
+    }
+
+    /// A pod of `groups`, restricted by name or not, the `n`th.
+    fn member(n: usize, groups: &[&str], restricted: bool) -> PodInfo {
+        let mut info = numbered(n);
+        info.spec = Some(PodSpec {
+            network: Some(PodNetwork {
+                security_groups: groups.iter().map(|g| g.to_string()).collect(),
+                restrict_egress_names: restricted,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        info
+    }
+
+    /// A xorshift: the same numbers on every run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// Pods come and go, alone and several at once, while a group's
+    /// members change: after every write of changes, the table is the one
+    /// a whole write of the same pods makes, and the kernel took every
+    /// edit in its order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_end_where_a_whole_table_does() {
+        const CHOICES: [&[&str]; 7] = [
+            &[],
+            &["web"],
+            &["db"],
+            &["web", "db"],
+            &["x"],
+            &["lb"],
+            &["nope"],
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut network = set_up_in(dir.path(), lab());
+        network.groups = SecurityGroups::open(dir.path().join("groups")).unwrap();
+        put_groups(&network).await;
+        let changes = Arc::new(Mutex::new(Simulated::default()));
+        let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15);
+        let mut pods: Vec<PodInfo> = Vec::new();
+        let mut serial = 0;
+        let mut lb_version = 1;
+        for step in 0..400 {
+            let times = match numbers.below(8) {
+                0 => 1 + numbers.below(4),
+                _ => 1,
+            };
+            for _ in 0..times {
+                match numbers.below(10) {
+                    0..=4 => {
+                        let groups = CHOICES[numbers.below(CHOICES.len())];
+                        pods.push(member(serial, groups, numbers.below(3) == 0));
+                        serial += 1;
+                    }
+                    5..=7 if !pods.is_empty() => {
+                        pods.remove(numbers.below(pods.len()));
+                    }
+                    _ => {
+                        lb_version += 1;
+                        let members = (0..numbers.below(4))
+                            .map(|_| format!("fd00:fe05:2::{:x}", 1 + numbers.below(8)))
+                            .collect();
+                        let lb = SecurityGroup {
+                            id: "lb".to_string(),
+                            version: lb_version,
+                            rules: Vec::new(),
+                            members,
+                        };
+                        network.groups.put(lb).await.unwrap();
+                    }
+                }
+            }
+            network.kernel = simulated(&changes);
+            network.apply(|| pods.clone()).await.unwrap();
+
+            let whole = Arc::new(Mutex::new(Simulated::default()));
+            network.kernel = simulated(&whole);
+            network.resync();
+            network.apply(|| pods.clone()).await.unwrap();
+            assert_eq!(lock(&whole).replaces, 1);
+            assert_eq!(normalized(&changes), normalized(&whole), "step {step}");
+        }
+        let changes = lock(&changes);
+        assert_eq!(changes.replaces, 1, "the first write alone is whole");
+        assert!(changes.edits > 300, "{} edits", changes.edits);
+    }
+
+    /// Writes requested while one is under way wait for it and are then
+    /// covered by one write; a caller returns once a write has what it
+    /// changed; and no write has fewer pods than the one before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn writes_coalesce_and_never_go_back() {
+        const CREATES: usize = 40;
+        let dir = tempfile::tempdir().unwrap();
+        let mut network = set_up_in(dir.path(), lab());
+        let state = Arc::new(Mutex::new(Simulated {
+            delay: Duration::from_millis(20),
+            ..Default::default()
+        }));
+        network.kernel = simulated(&state);
+        let network = Arc::new(network);
+        let pods = Arc::new(Mutex::new(Vec::new()));
+        let mut creates = Vec::new();
+        for n in 0..CREATES {
+            let (network, pods, state) = (network.clone(), pods.clone(), state.clone());
+            creates.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(n as u64 * 2)).await;
+                lock(&pods).push(numbered(n));
+                network.apply(|| lock(&pods).clone()).await.unwrap();
+                // The table has the pod by now.
+                let tap = tap_name(&numbered(n).pod_id);
+                let state = lock(&state);
+                let table = state.table.as_ref().unwrap();
+                assert!(table
+                    .chains
+                    .iter()
+                    .any(|c| c.name == rules::out_chain(&tap)));
+            }));
+        }
+        for create in creates {
+            create.await.unwrap();
+        }
+        let state = lock(&state);
+        assert!(
+            state.pods.windows(2).all(|w| w[0] <= w[1]),
+            "{:?}",
+            state.pods
+        );
+        assert_eq!(state.pods.last(), Some(&CREATES));
+        assert!(
+            state.pods.len() < CREATES / 2,
+            "{} writes for {CREATES} creates",
+            state.pods.len()
+        );
+    }
+
+    /// The whole tables and the edits written so far.
+    fn counts(state: &Arc<Mutex<Simulated>>) -> (usize, usize) {
+        let state = lock(state);
+        (state.replaces, state.edits)
+    }
+
+    /// A change the kernel refuses is written as a whole table at once; a
+    /// whole table it refuses leaves the next write whole too, even with
+    /// nothing changed.
+    #[tokio::test]
+    async fn failed_writes_fall_back_to_the_whole_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut network = set_up_in(dir.path(), lab());
+        let state = Arc::new(Mutex::new(Simulated::default()));
+        network.kernel = simulated(&state);
+        let mut pods = vec![numbered(0)];
+        network.apply(|| pods.clone()).await.unwrap();
+        pods.push(numbered(1));
+        network.apply(|| pods.clone()).await.unwrap();
+        assert_eq!(counts(&state), (1, 1));
+
+        // A change fails: the table is replaced, in the same write.
+        lock(&state).fail.push_back("edit");
+        pods.push(numbered(2));
+        network.apply(|| pods.clone()).await.unwrap();
+        assert_eq!(counts(&state), (2, 1));
+        assert_eq!(lock(&state).pods.last(), Some(&3));
+
+        // The whole table fails too: the write fails, and the next one is
+        // whole, with or without a change.
+        lock(&state).fail.extend(["edit", "replace"]);
+        pods.remove(0);
+        let e = network.apply(|| pods.clone()).await.unwrap_err();
+        assert!(e.to_string().contains("replace fails"), "{e}");
+        assert_eq!(
+            lock(&state).pods.last(),
+            Some(&3),
+            "the kernel kept its table"
+        );
+        network.apply(|| pods.clone()).await.unwrap();
+        assert_eq!(counts(&state), (3, 1));
+        assert_eq!(lock(&state).pods.last(), Some(&2));
+        // Then changes again.
+        pods.push(numbered(3));
+        network.apply(|| pods.clone()).await.unwrap();
+        assert_eq!(counts(&state), (3, 2));
+    }
+
+    /// The timed sets that a write created get what the resolver admitted
+    /// while the write ran, or, if it forgot what the write had, a flush
+    /// and what it has.
+    #[test]
+    fn timed_sets_catch_up_with_the_resolver() {
+        let then = Instant::now();
+        let five = Duration::from_secs(300);
+        let (v4, v6): (IpAddr, IpAddr) =
+            ("192.0.2.7".parse().unwrap(), "2001:db8::7".parse().unwrap());
+        let restricted = BTreeSet::from(["pod-a".to_string()]);
+        let mut admitted = Admitted::default();
+        admitted.admit("pod-a", &[(v4, five)], then);
+        let written = admitted.named(&restricted, then)["pod-a"].clone();
+        let now = then + Duration::from_secs(1);
+        assert!(admitted.since("pod-a", &written, then, now).is_empty());
+
+        // Admitted meanwhile, and v4 again, which grows its time.
+        let later = then + ADMIT_AGAIN + Duration::from_secs(1);
+        admitted.admit("pod-a", &[(v6, five), (v4, five)], later);
+        let ops = admitted.since("pod-a", &written, then, later);
+        assert_eq!(ops, rules::named_ops("pod-a", &[(v4, five), (v6, five)]));
+
+        // Forgotten meanwhile, as at a boot, and one admitted since.
+        admitted.forget("pod-a");
+        admitted.admit("pod-a", &[(v6, five)], later);
+        let ops = admitted.since("pod-a", &written, then, later);
+        let mut expected = rules::named_flush("pod-a");
+        expected.extend(rules::named_ops("pod-a", &[(v6, five)]));
+        assert_eq!(ops, expected);
+
+        // What timed out went by itself.
+        let gone = later + five + Duration::from_secs(1);
+        assert!(admitted.since("pod-a", &written, then, gone).is_empty());
+    }
+
+    /// While the kernel writes, what the resolver admits for a pod whose
+    /// timed sets the write creates is written right after it.
+    #[tokio::test]
+    async fn what_is_admitted_during_a_write_is_written_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut network = set_up_in(dir.path(), lab());
+        let state = Arc::new(Mutex::new(Simulated::default()));
+        let admitted = network.admitted.clone();
+        let address: IpAddr = "192.0.2.7".parse().unwrap();
+        let tap = tap_name(&numbered(1).pod_id);
+        let inner = simulated(&state);
+        let during = tap.clone();
+        network.kernel = Arc::new(move |write| {
+            if let Write::Edit(_, edits) = &write
+                && edits
+                    .iter()
+                    .any(|e| matches!(e, Edit::AddChain(c) if c.name == rules::out_chain(&during)))
+            {
+                // The resolver answers the pod while its sets are written.
+                lock(&admitted).admit(
+                    &during,
+                    &[(address, Duration::from_secs(300))],
+                    Instant::now(),
+                );
+            }
+            inner(write)
+        });
+        let mut pods = vec![numbered(0)];
+        network.apply(|| pods.clone()).await.unwrap();
+        pods.push(member(1, &[], true));
+        network.apply(|| pods.clone()).await.unwrap();
+        let state = lock(&state);
+        assert_eq!(
+            (state.replaces, state.edits),
+            (1, 2),
+            "the change, then the catch-up"
+        );
+        let table = state.table.as_ref().unwrap();
+        let set = table
+            .sets
+            .iter()
+            .find(|set| set.name == rules::named_set(&tap, network_service::Family::V4))
+            .unwrap();
+        assert_eq!(set.elements.len(), 1);
+        assert_eq!(set.elements[0].key, [192, 0, 2, 7]);
     }
 }

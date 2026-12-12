@@ -8,7 +8,8 @@
 //! A [`Table`] is replaced whole: the batch adds it (a no-op if it
 //! exists), deletes it with everything in it, and adds it again with its
 //! chains, sets and rules. [`update`] adds and deletes elements of its
-//! sets and leaves everything else as it is. A timed set's elements carry
+//! sets and leaves everything else as it is; [`edit`] also adds and
+//! deletes sets and regular chains with their rules. A timed set's elements carry
 //! a timeout, after which the kernel removes them; adding one that is
 //! there sets its timeout anew.
 
@@ -28,10 +29,13 @@ const NFT_MSG_NEWTABLE: u16 = 0;
 const NFT_MSG_DELTABLE: u16 = 2;
 const NFT_MSG_NEWCHAIN: u16 = 3;
 const NFT_MSG_GETCHAIN: u16 = 4;
+const NFT_MSG_DELCHAIN: u16 = 5;
 const NFT_MSG_NEWRULE: u16 = 6;
 const NFT_MSG_GETRULE: u16 = 7;
+const NFT_MSG_DELRULE: u16 = 8;
 const NFT_MSG_NEWSET: u16 = 9;
 const NFT_MSG_GETSET: u16 = 10;
+const NFT_MSG_DELSET: u16 = 11;
 const NFT_MSG_NEWSETELEM: u16 = 12;
 const NFT_MSG_DELSETELEM: u16 = 14;
 
@@ -399,6 +403,24 @@ pub enum ElementOp {
     Flush {
         set: String,
     },
+}
+
+/// A change of a table in the kernel, for [`edit`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Edit {
+    /// Adds a set with its elements.
+    AddSet(Set),
+    /// Adds, deletes or flushes elements of a set: one of the table's, or
+    /// one added before.
+    Elements(ElementOp),
+    /// Adds a regular chain with its rules, which may look up sets added
+    /// before.
+    AddChain(Chain),
+    /// Deletes a regular chain with its rules. What refers to it, such as
+    /// a verdict map's element, has to go before.
+    DeleteChain(String),
+    /// Deletes a set. The rules that look it up have to go before.
+    DeleteSet(String),
 }
 
 /// Expressions, evaluated in order; a rule ends with a verdict or masq.
@@ -1037,7 +1059,7 @@ pub mod matches {
 
 /// Replaces `table` atomically: whatever was in it goes.
 pub fn replace(table: &Table) -> io::Result<()> {
-    send(&replace_batch(table, 1)?)
+    Socket::open()?.replace(table)
 }
 
 /// Adds and deletes elements of the sets of `table`, in one batch: all of
@@ -1045,11 +1067,78 @@ pub fn replace(table: &Table) -> io::Result<()> {
 /// their elements are, and their elements here do not matter. Adding an
 /// element that is there is a no-op; deleting one that is not fails.
 pub fn update(table: &Table, ops: &[ElementOp]) -> io::Result<()> {
-    let batch = update_batch(table, ops, 1)?;
-    if batch.what.is_empty() {
-        return Ok(());
+    Socket::open()?.update(table, ops)
+}
+
+/// Changes `table` by `edits`, in their order, in one batch: all of them
+/// or none. As for [`update`], `table` is the one in the kernel as far as
+/// the edits need it: the sets whose elements they change say what their
+/// elements are; its chains and its sets' elements do not matter.
+pub fn edit(table: &Table, edits: &[Edit]) -> io::Result<()> {
+    Socket::open()?.edit(table, edits)
+}
+
+/// A socket to nftables for one batch after another. The functions of
+/// this module open one per batch; a writer of many batches keeps one: a
+/// socket that closes after a batch deleted something waits for the
+/// kernel to free what it deleted (`nft_rcv_nl_event` flushes the
+/// transactions' destroy work, which waits for an RCU grace period, tens
+/// of milliseconds), while one that stays open leaves that to the
+/// kernel's work queue.
+#[derive(Debug)]
+pub struct Socket {
+    fd: OwnedFd,
+    /// The sequence number of the next batch's begin.
+    seq: u32,
+}
+
+impl Socket {
+    pub fn open() -> io::Result<Self> {
+        // SAFETY: plain socket(2); the fd is owned from here on.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                NETLINK_NETFILTER,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is a socket this function just opened.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // Errors carry the failed message's header, not the whole message.
+        setsockopt(&fd, libc::SOL_NETLINK, NETLINK_CAP_ACK, 1);
+        Ok(Self { fd, seq: 1 })
     }
-    send(&batch)
+
+    /// See [`replace`].
+    pub fn replace(&mut self, table: &Table) -> io::Result<()> {
+        let batch = replace_batch(table, self.seq)?;
+        self.send(batch)
+    }
+
+    /// See [`update`].
+    pub fn update(&mut self, table: &Table, ops: &[ElementOp]) -> io::Result<()> {
+        let batch = update_batch(table, ops, self.seq)?;
+        self.send(batch)
+    }
+
+    /// See [`edit`].
+    pub fn edit(&mut self, table: &Table, edits: &[Edit]) -> io::Result<()> {
+        let batch = edit_batch(table, edits, self.seq)?;
+        self.send(batch)
+    }
+
+    fn send(&mut self, batch: Batch) -> io::Result<()> {
+        if batch.what.is_empty() {
+            return Ok(());
+        }
+        // The next batch's numbers follow this one's: an answer to this
+        // one is never taken for the next one's.
+        self.seq = batch.seq.wrapping_add(1).max(1);
+        send(&self.fd, &batch)
+    }
 }
 
 /// Deletes `table`, if it exists.
@@ -1070,7 +1159,7 @@ pub fn delete(family: Family, name: &str) -> io::Result<()> {
         |m| m.str(NFTA_TABLE_NAME, name),
     );
     batch.finish();
-    send(&batch)
+    send(&Socket::open()?.fd, &batch)
 }
 
 /// The names of the chains of a table in the kernel; none if there is no
@@ -1236,24 +1325,7 @@ fn replace_batch(table: &Table, seq: u32) -> io::Result<Batch> {
     );
     // Chains before sets and rules, whose verdicts name them.
     for chain in &table.chains {
-        batch.message(
-            format!("chain {}", chain.name),
-            NFT_MSG_NEWCHAIN,
-            NLM_F_CREATE,
-            family,
-            |m| {
-                m.str(NFTA_CHAIN_TABLE, name);
-                m.str(NFTA_CHAIN_NAME, &chain.name);
-                if let Some(base) = &chain.base {
-                    m.nested(NFTA_CHAIN_HOOK, |m| {
-                        m.u32(NFTA_HOOK_HOOKNUM, base.hook as u32);
-                        m.u32(NFTA_HOOK_PRIORITY, base.priority as u32);
-                    });
-                    m.u32(NFTA_CHAIN_POLICY, base.policy as u32);
-                    m.str(NFTA_CHAIN_TYPE, base.kind);
-                }
-            },
-        );
+        chain_message(&mut batch, family, name, chain);
     }
     // Rules find a set of this batch by name, and by its ID as nft sends
     // it.
@@ -1261,86 +1333,221 @@ fn replace_batch(table: &Table, seq: u32) -> io::Result<Batch> {
     for (index, set) in table.sets.iter().enumerate() {
         let id = index as u32 + 1;
         ids.insert(set.name.as_str(), id);
-        let elements = set_elements(set, &set.elements, Elements::Whole)?;
-        batch.message(
-            format!("set {}", set.name),
-            NFT_MSG_NEWSET,
-            NLM_F_CREATE,
-            family,
-            |m| {
-                m.str(NFTA_SET_TABLE, name);
-                m.str(NFTA_SET_NAME, &set.name);
-                let mut flags = 0;
-                if set.interval {
-                    flags |= NFT_SET_INTERVAL;
-                }
-                if set.map {
-                    flags |= NFT_SET_MAP;
-                }
-                if set.timeout {
-                    flags |= NFT_SET_TIMEOUT;
-                }
-                m.u32(NFTA_SET_FLAGS, flags);
-                m.u32(NFTA_SET_KEY_TYPE, set.key.id());
-                m.u32(NFTA_SET_KEY_LEN, set.key.len() as u32);
-                if set.map {
-                    m.u32(NFTA_SET_DATA_TYPE, NFT_DATA_VERDICT);
-                }
-                m.u32(NFTA_SET_ID, id);
-                m.bytes(
-                    NFTA_SET_USERDATA,
-                    &udata(UDATA_SET_KEYBYTEORDER, set.key.byteorder()),
-                );
-            },
-        );
-        element_messages(
-            &mut batch,
-            family,
-            name,
-            &set.name,
-            Some(id),
-            &elements,
-            false,
-        );
+        set_messages(&mut batch, family, name, set, id)?;
     }
     for chain in &table.chains {
-        for (index, rule) in chain.rules.iter().enumerate() {
-            batch.message(
-                format!("rule {} of chain {}", index + 1, chain.name),
-                NFT_MSG_NEWRULE,
-                NLM_F_CREATE | NLM_F_APPEND,
-                family,
-                |m| {
-                    m.str(NFTA_RULE_TABLE, name);
-                    m.str(NFTA_RULE_CHAIN, &chain.name);
-                    m.nested(NFTA_RULE_EXPRESSIONS, |m| {
-                        for expr in rule {
-                            m.nested(NFTA_LIST_ELEM, |m| expression(m, expr, &ids));
-                        }
-                    });
-                },
+        rule_messages(&mut batch, family, name, chain, &ids);
+    }
+    batch.finish();
+    Ok(batch)
+}
+
+/// Adds `chain`, without its rules.
+fn chain_message(batch: &mut Batch, family: Family, table: &str, chain: &Chain) {
+    batch.message(
+        format!("chain {}", chain.name),
+        NFT_MSG_NEWCHAIN,
+        NLM_F_CREATE,
+        family,
+        |m| {
+            m.str(NFTA_CHAIN_TABLE, table);
+            m.str(NFTA_CHAIN_NAME, &chain.name);
+            if let Some(base) = &chain.base {
+                m.nested(NFTA_CHAIN_HOOK, |m| {
+                    m.u32(NFTA_HOOK_HOOKNUM, base.hook as u32);
+                    m.u32(NFTA_HOOK_PRIORITY, base.priority as u32);
+                });
+                m.u32(NFTA_CHAIN_POLICY, base.policy as u32);
+                m.str(NFTA_CHAIN_TYPE, base.kind);
+            }
+        },
+    );
+}
+
+/// Adds `set` with its elements, as the batch's set `id`.
+fn set_messages(
+    batch: &mut Batch,
+    family: Family,
+    table: &str,
+    set: &Set,
+    id: u32,
+) -> io::Result<()> {
+    let elements = set_elements(set, &set.elements, Elements::Whole)?;
+    batch.message(
+        format!("set {}", set.name),
+        NFT_MSG_NEWSET,
+        NLM_F_CREATE,
+        family,
+        |m| {
+            m.str(NFTA_SET_TABLE, table);
+            m.str(NFTA_SET_NAME, &set.name);
+            let mut flags = 0;
+            if set.interval {
+                flags |= NFT_SET_INTERVAL;
+            }
+            if set.map {
+                flags |= NFT_SET_MAP;
+            }
+            if set.timeout {
+                flags |= NFT_SET_TIMEOUT;
+            }
+            m.u32(NFTA_SET_FLAGS, flags);
+            m.u32(NFTA_SET_KEY_TYPE, set.key.id());
+            m.u32(NFTA_SET_KEY_LEN, set.key.len() as u32);
+            if set.map {
+                m.u32(NFTA_SET_DATA_TYPE, NFT_DATA_VERDICT);
+            }
+            m.u32(NFTA_SET_ID, id);
+            m.bytes(
+                NFTA_SET_USERDATA,
+                &udata(UDATA_SET_KEYBYTEORDER, set.key.byteorder()),
             );
+        },
+    );
+    element_messages(batch, family, table, &set.name, Some(id), &elements, false);
+    Ok(())
+}
+
+/// Appends the rules of `chain`; `ids` are the sets of the batch.
+fn rule_messages(
+    batch: &mut Batch,
+    family: Family,
+    table: &str,
+    chain: &Chain,
+    ids: &HashMap<&str, u32>,
+) {
+    for (index, rule) in chain.rules.iter().enumerate() {
+        batch.message(
+            format!("rule {} of chain {}", index + 1, chain.name),
+            NFT_MSG_NEWRULE,
+            NLM_F_CREATE | NLM_F_APPEND,
+            family,
+            |m| {
+                m.str(NFTA_RULE_TABLE, table);
+                m.str(NFTA_RULE_CHAIN, &chain.name);
+                m.nested(NFTA_RULE_EXPRESSIONS, |m| {
+                    for expr in rule {
+                        m.nested(NFTA_LIST_ELEM, |m| expression(m, expr, ids));
+                    }
+                });
+            },
+        );
+    }
+}
+
+fn update_batch(table: &Table, ops: &[ElementOp], seq: u32) -> io::Result<Batch> {
+    let mut batch = Batch::new(seq);
+    for op in ops {
+        let set = table_set(table, op_set(op))?;
+        element_op(&mut batch, table, set, op, None)?;
+    }
+    batch.finish();
+    Ok(batch)
+}
+
+fn edit_batch(table: &Table, edits: &[Edit], seq: u32) -> io::Result<Batch> {
+    let mut batch = Batch::new(seq);
+    let family = table.family;
+    let name = table.name.as_str();
+    // The sets added by the batch, with their IDs.
+    let mut added: HashMap<&str, (&Set, u32)> = HashMap::new();
+    for (index, edit) in edits.iter().enumerate() {
+        match edit {
+            Edit::AddSet(set) => {
+                let id = index as u32 + 1;
+                set_messages(&mut batch, family, name, set, id)?;
+                added.insert(set.name.as_str(), (set, id));
+            }
+            Edit::Elements(op) => match added.get(op_set(op)) {
+                Some(&(set, id)) => element_op(&mut batch, table, set, op, Some(id))?,
+                None => element_op(&mut batch, table, table_set(table, op_set(op))?, op, None)?,
+            },
+            Edit::AddChain(chain) => {
+                if chain.base.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("chain {}: an edit adds regular chains alone", chain.name),
+                    ));
+                }
+                chain_message(&mut batch, family, name, chain);
+                let ids = added.iter().map(|(set, (_, id))| (*set, *id)).collect();
+                rule_messages(&mut batch, family, name, chain, &ids);
+            }
+            Edit::DeleteChain(chain) => {
+                // Its rules first, which a kernel that deletes no chain
+                // with rules wants.
+                batch.message(
+                    format!("flush chain {chain}"),
+                    NFT_MSG_DELRULE,
+                    0,
+                    family,
+                    |m| {
+                        m.str(NFTA_RULE_TABLE, name);
+                        m.str(NFTA_RULE_CHAIN, chain);
+                    },
+                );
+                batch.message(
+                    format!("delete chain {chain}"),
+                    NFT_MSG_DELCHAIN,
+                    0,
+                    family,
+                    |m| {
+                        m.str(NFTA_CHAIN_TABLE, name);
+                        m.str(NFTA_CHAIN_NAME, chain);
+                    },
+                );
+            }
+            Edit::DeleteSet(set) => {
+                added.remove(set.as_str());
+                batch.message(
+                    format!("delete set {set}"),
+                    NFT_MSG_DELSET,
+                    0,
+                    family,
+                    |m| {
+                        m.str(NFTA_SET_TABLE, name);
+                        m.str(NFTA_SET_NAME, set);
+                    },
+                );
+            }
         }
     }
     batch.finish();
     Ok(batch)
 }
 
-fn update_batch(table: &Table, ops: &[ElementOp], seq: u32) -> io::Result<Batch> {
-    let mut batch = Batch::new(seq);
-    for op in ops {
-        let (set, elements, delete) = match op {
-            ElementOp::Add { set, elements } => (set, elements, false),
-            ElementOp::Delete { set, elements } => (set, elements, true),
-            ElementOp::Flush { set } => (set, &Vec::new(), true),
-        };
-        let set = table.sets.iter().find(|s| s.name == *set).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("table {} has no set {set}", table.name),
-            )
-        })?;
-        if let ElementOp::Flush { .. } = op {
+/// The set an element operation is of.
+fn op_set(op: &ElementOp) -> &str {
+    match op {
+        ElementOp::Add { set, .. } | ElementOp::Delete { set, .. } | ElementOp::Flush { set } => {
+            set
+        }
+    }
+}
+
+/// The set of `table` with this name.
+fn table_set<'a>(table: &'a Table, name: &str) -> io::Result<&'a Set> {
+    table.sets.iter().find(|s| s.name == name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("table {} has no set {name}", table.name),
+        )
+    })
+}
+
+/// The messages of an element operation on `set` of `table`; `id` if the
+/// batch adds the set.
+fn element_op(
+    batch: &mut Batch,
+    table: &Table,
+    set: &Set,
+    op: &ElementOp,
+    id: Option<u32>,
+) -> io::Result<()> {
+    let (elements, delete) = match op {
+        ElementOp::Add { elements, .. } => (elements, false),
+        ElementOp::Delete { elements, .. } => (elements, true),
+        ElementOp::Flush { .. } => {
             // A delete without elements flushes the set.
             batch.message(
                 format!("flush set {}", set.name),
@@ -1352,26 +1559,25 @@ fn update_batch(table: &Table, ops: &[ElementOp], seq: u32) -> io::Result<Batch>
                     m.str(NFTA_SET_ELEM_LIST_SET, &set.name);
                 },
             );
-            continue;
+            return Ok(());
         }
-        let mode = if delete {
-            Elements::Delete
-        } else {
-            Elements::Add
-        };
-        let elements = set_elements(set, elements, mode)?;
-        element_messages(
-            &mut batch,
-            table.family,
-            &table.name,
-            &set.name,
-            None,
-            &elements,
-            delete,
-        );
-    }
-    batch.finish();
-    Ok(batch)
+    };
+    let mode = if delete {
+        Elements::Delete
+    } else {
+        Elements::Add
+    };
+    let elements = set_elements(set, elements, mode)?;
+    element_messages(
+        batch,
+        table.family,
+        &table.name,
+        &set.name,
+        id,
+        &elements,
+        delete,
+    );
+    Ok(())
 }
 
 /// What a list of elements is for.
@@ -1884,29 +2090,15 @@ impl Batch {
     }
 }
 
-/// Sends a batch and reads the kernel's answer: errors, and the last
-/// message's acknowledgement.
-fn send(batch: &Batch) -> io::Result<()> {
-    // SAFETY: plain socket(2); the fd is owned from here on.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            NETLINK_NETFILTER,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is a socket this function just opened.
-    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+/// Sends a batch on `socket` and reads the kernel's answer: errors, and
+/// the last message's acknowledgement. It reads all there is, even after
+/// an error, so that the socket can take the next batch.
+fn send(socket: &OwnedFd, batch: &Batch) -> io::Result<()> {
     // The batch is one datagram, which has to fit the send buffer: as nft
     // does, it is raised to the batch's size, past net.core.wmem_max. If
     // that fails, sendto says so.
     let size = libc::c_int::try_from(batch.buf.len()).unwrap_or(libc::c_int::MAX);
-    setsockopt(&socket, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, size);
-    // Errors carry the failed message's header, not the whole message.
-    setsockopt(&socket, libc::SOL_NETLINK, NETLINK_CAP_ACK, 1);
+    setsockopt(socket, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, size);
     // SAFETY: sockaddr_nl is plain data; all zeroes addresses the kernel.
     let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
@@ -1928,6 +2120,7 @@ fn send(batch: &Batch) -> io::Result<()> {
     // now.
     let last = batch.first + batch.what.len() as u32;
     let mut acknowledged = false;
+    let mut failed = None;
     let mut buf = vec![0u8; 65536];
     loop {
         // SAFETY: the buffer outlives the call.
@@ -1953,24 +2146,27 @@ fn send(batch: &Batch) -> io::Result<()> {
             if len < 16 || len > rest.len() {
                 break;
             }
-            // nlmsgerr: the error, and the header of the message it answers.
+            // nlmsgerr: the error, and the header of the message it answers,
+            // one of this batch's.
             if ty == NLMSG_ERROR && len >= 36 {
                 let code = i32::from_ne_bytes(rest[16..20].try_into().unwrap_or_default());
                 let seq = u32::from_ne_bytes(rest[28..32].try_into().unwrap_or_default());
-                if code != 0 {
-                    return Err(batch.error(seq, -code));
+                if (batch.first..=last).contains(&seq) {
+                    if code != 0 && failed.is_none() {
+                        failed = Some(batch.error(seq, -code));
+                    }
+                    acknowledged |= seq == last;
                 }
-                acknowledged |= seq == last;
             }
             rest = &rest[((len + 3) & !3).min(rest.len())..];
         }
     }
-    if acknowledged {
-        Ok(())
-    } else {
-        Err(io::Error::other(
+    match failed {
+        Some(e) => Err(e),
+        None if acknowledged => Ok(()),
+        None => Err(io::Error::other(
             "nftables: the kernel did not acknowledge the batch",
-        ))
+        )),
     }
 }
 
@@ -2433,6 +2629,84 @@ mod tests {
             elements: Vec::new(),
         }];
         assert!(update_batch(&table, &none, 1).unwrap().what.is_empty());
+    }
+
+    #[test]
+    fn edits_go_in_their_order() {
+        let mut table = table();
+        table
+            .sets
+            .push(Set::verdict_map("out", KeyType::IfName, Vec::new()));
+        let edits = [
+            Edit::AddSet(Set::intervals(
+                "b-new",
+                KeyType::Ipv4Addr,
+                vec![Element::ipv4(Ipv4Addr::new(192, 0, 2, 7))],
+            )),
+            Edit::AddChain(Chain::regular(
+                "out-pod-a",
+                vec![[ipv4_daddr_in("b-new"), vec![Expr::Verdict(Verdict::Return)]].concat()],
+            )),
+            Edit::Elements(ElementOp::Add {
+                set: "out".to_string(),
+                elements: vec![
+                    Element::ifname("pod-a").with_verdict(Verdict::Goto("out-pod-a".to_string()))
+                ],
+            }),
+            Edit::Elements(ElementOp::Delete {
+                set: "out".to_string(),
+                elements: vec![Element::ifname("pod-b")],
+            }),
+            Edit::DeleteChain("out-pod-b".to_string()),
+            Edit::DeleteSet("b-old".to_string()),
+        ];
+        let batch = edit_batch(&table, &edits, 1).unwrap();
+        assert_eq!(
+            batch.what,
+            [
+                "set b-new",
+                "elements of set b-new",
+                "chain out-pod-a",
+                "rule 1 of chain out-pod-a",
+                "elements of set out",
+                "delete elements of set out",
+                "flush chain out-pod-b",
+                "delete chain out-pod-b",
+                "delete set b-old",
+            ]
+        );
+        let messages = messages(&batch.buf);
+        let types: Vec<u16> = messages.iter().map(|m| m.0).collect();
+        assert_eq!(
+            types[1..types.len() - 1],
+            [
+                NFT_MSG_NEWSET,
+                NFT_MSG_NEWSETELEM,
+                NFT_MSG_NEWCHAIN,
+                NFT_MSG_NEWRULE,
+                NFT_MSG_NEWSETELEM,
+                NFT_MSG_DELSETELEM,
+                NFT_MSG_DELRULE,
+                NFT_MSG_DELCHAIN,
+                NFT_MSG_DELSET,
+            ]
+        );
+        // Elements of a set neither the table nor the batch has, and a
+        // base chain, are refused; nothing to do sends nothing.
+        let unknown = [Edit::Elements(ElementOp::Flush {
+            set: "nope".to_string(),
+        })];
+        assert!(edit_batch(&table, &unknown, 1).is_err());
+        let base = [Edit::AddChain(Chain::base(
+            "input",
+            "filter",
+            Hook::Input,
+            0,
+            Policy::Accept,
+            Vec::new(),
+        ))];
+        assert!(edit_batch(&table, &base, 1).is_err());
+        assert!(edit_batch(&table, &[], 1).unwrap().what.is_empty());
     }
 
     #[test]
