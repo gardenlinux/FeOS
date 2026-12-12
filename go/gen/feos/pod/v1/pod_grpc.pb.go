@@ -76,7 +76,11 @@ type PodServiceClient interface {
 	// running pod's containers get SIGTERM and its stop grace first, as in
 	// StopPod. Its checkpoints stay in object storage until a sweep finds
 	// no head that names them (feos.disk.v1 Sweep). Its volumes stay,
-	// attached to no pod.
+	// attached to no pod. The delete runs on its own: a call that is
+	// cancelled, or whose deadline passes, leaves it running. Until it
+	// ended the pod is POD_STATE_DELETING, and a DeletePod that comes
+	// meanwhile waits for it and gets its answer; once it ended, the pod is
+	// not found. A CreatePod with its ID waits for it too.
 	DeletePod(ctx context.Context, in *DeletePodRequest, opts ...grpc.CallOption) (*DeletePodResponse, error)
 	GetPod(ctx context.Context, in *GetPodRequest, opts ...grpc.CallOption) (*PodInfo, error)
 	ListPods(ctx context.Context, in *ListPodsRequest, opts ...grpc.CallOption) (*ListPodsResponse, error)
@@ -372,7 +376,11 @@ type PodServiceServer interface {
 	// running pod's containers get SIGTERM and its stop grace first, as in
 	// StopPod. Its checkpoints stay in object storage until a sweep finds
 	// no head that names them (feos.disk.v1 Sweep). Its volumes stay,
-	// attached to no pod.
+	// attached to no pod. The delete runs on its own: a call that is
+	// cancelled, or whose deadline passes, leaves it running. Until it
+	// ended the pod is POD_STATE_DELETING, and a DeletePod that comes
+	// meanwhile waits for it and gets its answer; once it ended, the pod is
+	// not found. A CreatePod with its ID waits for it too.
 	DeletePod(context.Context, *DeletePodRequest) (*DeletePodResponse, error)
 	GetPod(context.Context, *GetPodRequest) (*PodInfo, error)
 	ListPods(context.Context, *ListPodsRequest) (*ListPodsResponse, error)

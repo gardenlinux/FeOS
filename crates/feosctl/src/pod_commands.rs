@@ -733,6 +733,7 @@ fn state_name(state: PodState) -> &'static str {
         PodState::Suspended => "SUSPENDED",
         PodState::Failed => "FAILED",
         PodState::Hibernated => "HIBERNATED",
+        PodState::Deleting => "DELETING",
     }
 }
 

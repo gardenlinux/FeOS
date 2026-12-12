@@ -139,7 +139,9 @@ impl PodService for Pods {
         &self,
         _request: Request<ListPodsRequest>,
     ) -> Result<Response<ListPodsResponse>, Status> {
-        Ok(Response::new(ListPodsResponse { pods: self.list() }))
+        Ok(Response::new(ListPodsResponse {
+            pods: self.listed(),
+        }))
     }
 
     async fn stream_pod_events(

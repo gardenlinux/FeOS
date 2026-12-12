@@ -369,7 +369,15 @@ every call with any other ID fails with `INVALID_ARGUMENT`.
   under the pods' lock, so that no save of the pod (as of the addresses
   the network gives it when it comes up) lands behind the removal and
   writes the record back; a removal that fails puts the pod back, to be
-  deleted again.
+  deleted again. The pod is shown `DELETING` (`GetPod`, `ListPods`, an
+  event) from the delete's start until the node released all it held:
+  after the record goes, the rules are still written without the pod and
+  its addresses freed, which under load takes seconds. A **Delete** that
+  comes meanwhile, as a control plane's after its first ran into its
+  deadline, waits for the one in flight and gets its answer, instead of
+  finding no pod and letting the pod go while the node still deletes it;
+  a **Create** with its ID waits for it too. A delete that fails leaves
+  the pod in the state it put it in, `FAILED` where the disk did not go.
 - A running pod whose microVM crashes is `FAILED`; one whose microVM stops
   is `STOPPED`. Either keeps its disk, and its disk stops. Volumes go as
   the disk does.

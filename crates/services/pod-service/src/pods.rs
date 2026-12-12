@@ -214,6 +214,8 @@ struct Inner {
     disks: Disks,
     volumes: Volumes,
     pods: Mutex<HashMap<String, Pod>>,
+    /// The deletes in flight, by pod. Taken after `pods` where both are.
+    deleting: Mutex<HashMap<String, Deleting>>,
     events: broadcast::Sender<PodEvent>,
     /// feosd stops: calls that change pods are refused.
     stopping: AtomicBool,
@@ -318,6 +320,66 @@ impl Drop for BusyMark {
             pod.busy = None;
         }
     }
+}
+
+/// What a delete has ended with, once it ended.
+type DeleteOutcome = watch::Receiver<Option<Result<(), Status>>>;
+
+/// A delete of a pod in flight, from its DeletePod until the node released
+/// what the pod held: its microVM, its disk, its place on the network, its
+/// rules and its addresses. The pod is shown POD_STATE_DELETING meanwhile,
+/// also once it left the pods, which happens before its rules are written
+/// without it; a DeletePod or a CreatePod of it waits for the delete.
+struct Deleting {
+    /// The pod's record as the delete last read it, shown once the pod
+    /// left the pods.
+    info: PodInfo,
+    outcome: DeleteOutcome,
+}
+
+/// What a DeletePod does: the delete, or wait for the one in flight.
+enum Delete {
+    Leads(DeleteLead),
+    Joins(DeleteOutcome),
+}
+
+/// The delete of a pod in flight that a DeletePod leads: it ends when this
+/// drops, which takes the delete out of `Inner::deleting` and then tells
+/// the DeletePods that joined it its outcome (one that set none ended
+/// without one, as by a panic).
+struct DeleteLead {
+    pods: Pods,
+    pod_id: String,
+    outcome: Option<Result<(), Status>>,
+    tell: watch::Sender<Option<Result<(), Status>>>,
+}
+
+impl Drop for DeleteLead {
+    fn drop(&mut self) {
+        self.pods.deleting().remove(&self.pod_id);
+        let outcome = self
+            .outcome
+            .take()
+            .unwrap_or_else(|| Err(Status::internal("the delete ended without an outcome")));
+        self.tell.send_replace(Some(outcome));
+    }
+}
+
+/// The outcome of a delete in flight that a DeletePod joined.
+async fn delete_joined(mut outcome: DeleteOutcome) -> Result<(), Status> {
+    match outcome.wait_for(Option::is_some).await {
+        Ok(outcome) => outcome.clone().unwrap_or(Ok(())),
+        Err(_) => Err(Status::internal("the delete ended without an outcome")),
+    }
+}
+
+/// A pod's record as the API shows it while it is being deleted.
+fn shown_deleting(mut info: PodInfo) -> PodInfo {
+    info.state = PodState::Deleting as i32;
+    info.reason = "being deleted".to_string();
+    info.containers.clear();
+    info.microvm = None;
+    info
 }
 
 /// A stop or a delete of a pod in flight (`Pod::ending`), until dropped.
@@ -453,6 +515,7 @@ impl Pods {
                 disks,
                 volumes,
                 pods: Mutex::new(HashMap::new()),
+                deleting: Mutex::new(HashMap::new()),
                 events,
                 stopping: AtomicBool::new(false),
                 stop_record: tokio::sync::Mutex::new(()),
@@ -565,6 +628,9 @@ impl Pods {
         spec::check_id(&pod_id)?;
         let spec = spec::normalize(spec)?;
         self.inner.network.check(&spec)?;
+        // A pod with its ID that is being deleted is let go of first: the
+        // create does not find it, about to go, nor races its delete.
+        self.delete_ended(&pod_id).await;
         let existing = self.pods().get(&pod_id).map(|pod| pod.info.clone());
         if let Some(existing) = existing {
             return self.created_again(existing, spec).await;
@@ -639,6 +705,12 @@ impl Pods {
         tokio::spawn(async move {
             let _records = pods.inner.records.lock().await;
             let pod_id = info.pod_id.clone();
+            // A delete that came after the create's wait for the last one.
+            if pods.deleting().contains_key(&pod_id) {
+                return Err(Status::unavailable(format!(
+                    "pod {pod_id} is being deleted: create it again once it is gone"
+                )));
+            }
             if let Some(existing) = pods.pods().get(&pod_id).map(|pod| pod.info.clone()) {
                 return Ok(Err(existing));
             }
@@ -799,11 +871,76 @@ impl Pods {
     /// its record and its rules, and then frees its IPv4 address. Its
     /// volumes stay, stopped, and are attached to no pod then. It runs in a
     /// task of its own (`detached`): a delete that waits for the pod's
-    /// lock behind a suspend is not cut off once it has it.
+    /// lock behind a suspend is not cut off once it has it. Until it
+    /// ended, the pod is shown POD_STATE_DELETING, and a delete that comes
+    /// meanwhile waits for it and returns what it returns (`Deleting`).
     pub async fn delete(&self, pod_id: &str) -> Result<(), Status> {
+        let mut lead = match self.begin_delete(pod_id)? {
+            Delete::Joins(outcome) => {
+                info!("Pods: A delete of {pod_id} waits for the one in flight");
+                return delete_joined(outcome).await;
+            }
+            Delete::Leads(lead) => lead,
+        };
         let pod_id = pod_id.to_string();
-        self.detached(move |pods| async move { pods.delete_detached(&pod_id).await })
-            .await
+        self.detached(move |pods| async move {
+            let deleted = pods.delete_detached(&pod_id).await;
+            lead.outcome = Some(deleted.clone());
+            drop(lead);
+            deleted
+        })
+        .await
+    }
+
+    /// Starts a delete of the pod, or joins the one in flight.
+    fn begin_delete(&self, pod_id: &str) -> Result<Delete, Status> {
+        let info = {
+            let pods = self.pods();
+            let mut deleting = self.deleting();
+            if let Some(running) = deleting.get(pod_id) {
+                return Ok(Delete::Joins(running.outcome.clone()));
+            }
+            let info = pods
+                .get(pod_id)
+                .map(|pod| pod.info.clone())
+                .ok_or_else(|| Status::not_found(format!("no pod {pod_id}")))?;
+            let (tell, outcome) = watch::channel(None);
+            deleting.insert(
+                pod_id.to_string(),
+                Deleting {
+                    info: info.clone(),
+                    outcome,
+                },
+            );
+            (info, tell)
+        };
+        let (info, tell) = info;
+        self.announce(&shown_deleting(info), false);
+        Ok(Delete::Leads(DeleteLead {
+            pods: self.clone(),
+            pod_id: pod_id.to_string(),
+            outcome: None,
+            tell,
+        }))
+    }
+
+    /// Waits for the pod's delete in flight, if it has one, to end.
+    async fn delete_ended(&self, pod_id: &str) {
+        let outcome = self
+            .deleting()
+            .get(pod_id)
+            .map(|deleting| deleting.outcome.clone());
+        if let Some(outcome) = outcome {
+            info!("Pods: A create of {pod_id} waits for its delete in flight");
+            let _ = delete_joined(outcome).await;
+        }
+    }
+
+    fn deleting(&self) -> MutexGuard<'_, HashMap<String, Deleting>> {
+        self.inner
+            .deleting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     async fn delete_detached(&self, pod_id: &str) -> Result<(), Status> {
@@ -826,15 +963,18 @@ impl Pods {
             return Err(e);
         }
         let info = self.info(pod_id)?;
+        // What the pod is shown as once it left the pods, until its
+        // addresses are free.
+        if let Some(deleting) = self.deleting().get_mut(pod_id) {
+            deleting.info = info.clone();
+        }
         self.stop_volumes(&info).await;
         self.inner
             .network
             .detach(&info)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
-        if let Some(pod) = self.forget(pod_id).await? {
-            self.announce(&pod.info, true);
-        }
+        let forgotten = self.forget(pod_id).await?;
         self.inner.authn.remove(pod_id).await;
         self.inner.volumes.release(pod_id, &[]).await;
         if let Err(e) = self.apply_network().await {
@@ -842,6 +982,9 @@ impl Pods {
         }
         self.release_addresses(&info).await;
         info!("Pods: {pod_id} deleted");
+        if let Some(pod) = forgotten {
+            self.announce(&pod.info, true);
+        }
         Ok(())
     }
 
@@ -2295,9 +2438,7 @@ impl Pods {
     /// containers as the guest reports them if it runs.
     pub async fn get(&self, pod_id: &str) -> Result<PodInfo, Status> {
         let mut info = self
-            .pods()
-            .get(pod_id)
-            .map(Pod::shown)
+            .shown_pod(pod_id)
             .ok_or_else(|| Status::not_found(format!("no pod {pod_id}")))?;
         if info.state() == PodState::Running {
             info.microvm = self.microvm(pod_id).await;
@@ -2494,10 +2635,48 @@ impl Pods {
         pods
     }
 
+    /// The pods there are, as their records have them: those whose delete
+    /// is in flight while they are there.
     pub fn list(&self) -> Vec<PodInfo> {
         let mut pods: Vec<PodInfo> = self.pods().values().map(Pod::shown).collect();
         pods.sort_by(|a, b| a.pod_id.cmp(&b.pod_id));
         pods
+    }
+
+    /// The pods as the API shows them: those whose delete is in flight
+    /// POD_STATE_DELETING, until it ended.
+    pub fn listed(&self) -> Vec<PodInfo> {
+        let listed: HashMap<String, PodInfo> = {
+            let pods = self.pods();
+            let deleting = self.deleting();
+            let mut listed: HashMap<String, PodInfo> = pods
+                .iter()
+                .map(|(pod_id, pod)| (pod_id.clone(), pod.shown()))
+                .collect();
+            for (pod_id, being) in deleting.iter() {
+                let info = listed
+                    .remove(pod_id)
+                    .unwrap_or_else(|| shown(being.info.clone()));
+                listed.insert(pod_id.clone(), shown_deleting(info));
+            }
+            listed
+        };
+        let mut pods: Vec<PodInfo> = listed.into_values().collect();
+        pods.sort_by(|a, b| a.pod_id.cmp(&b.pod_id));
+        pods
+    }
+
+    /// The pod as the API shows it, also while its delete is in flight.
+    fn shown_pod(&self, pod_id: &str) -> Option<PodInfo> {
+        let pods = self.pods();
+        let deleting = self.deleting();
+        let pod = pods.get(pod_id).map(Pod::shown);
+        match deleting.get(pod_id) {
+            Some(being) => Some(shown_deleting(
+                pod.unwrap_or_else(|| shown(being.info.clone())),
+            )),
+            None => pod,
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<PodEvent> {
@@ -4641,6 +4820,7 @@ mod tests {
                 disks: disks.clone(),
                 volumes: Volumes::open(dir.join("volumes"), disks).unwrap(),
                 pods: Mutex::new(HashMap::new()),
+                deleting: Mutex::new(HashMap::new()),
                 events: broadcast::channel(16).0,
                 stopping: AtomicBool::new(false),
                 stop_record: tokio::sync::Mutex::new(()),
@@ -5189,6 +5369,160 @@ mod tests {
         let record = dir.path().join(format!("pods/{POD}.pb"));
         assert!(!record.exists(), "the deleted pod's record is back");
         assert!(pods.info(POD).is_err());
+    }
+
+    /// A pod is POD_STATE_DELETING from its delete's start until the
+    /// delete ended, and a DeletePod or a CreatePod that comes meanwhile
+    /// waits for it instead of finding the pod gone: a control plane whose
+    /// DeletePod ran out and that asked again let the pod go while the
+    /// node still deleted it. A delete that fails leaves the pod in the
+    /// state it put it in, and both DeletePods get its error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_in_flight_is_shown_and_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pods = bare_pods(dir.path());
+        let (vms, mut asked) = tokio::sync::mpsc::channel(1);
+        Arc::get_mut(&mut pods.inner).unwrap().vms = VmApiHandler::new(vms);
+        let spec = spec::normalize(PodSpec {
+            network: Some(feos_proto::pod_service::PodNetwork {
+                none: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let info = PodInfo {
+            pod_id: POD.to_string(),
+            state: PodState::Stopped as i32,
+            spec: Some(spec.clone()),
+            ..Default::default()
+        };
+        pods.inner.store.save(&info).await.unwrap();
+        pods.pods().insert(POD.to_string(), Pod::new(info));
+        let mut events = pods.subscribe();
+
+        let first = tokio::spawn({
+            let pods = pods.clone();
+            async move { pods.delete(POD).await }
+        });
+        // The microVM's deletion is held: the delete is in flight.
+        let held = timeout(Duration::from_secs(5), asked.recv()).await.unwrap();
+        let Some(microvm_service::Command::DeleteVm(request, reply)) = held else {
+            panic!("asked {held:?} instead of DeleteVm");
+        };
+        assert_eq!(request.vm_id, POD);
+        let event = events.recv().await.unwrap();
+        assert_eq!((event.state(), event.deleted), (PodState::Deleting, false));
+        assert_eq!(pods.get(POD).await.unwrap().state(), PodState::Deleting);
+        assert_eq!(
+            pods.listed()
+                .iter()
+                .map(|pod| (pod.pod_id.as_str(), pod.state()))
+                .collect::<Vec<_>>(),
+            [(POD, PodState::Deleting)]
+        );
+        assert_eq!(
+            pods.info(POD).unwrap().state(),
+            PodState::Stopped,
+            "the record keeps its state"
+        );
+        let second = tokio::spawn({
+            let pods = pods.clone();
+            async move { pods.delete(POD).await }
+        });
+        let create = tokio::spawn({
+            let pods = pods.clone();
+            async move { pods.create(POD.to_string(), spec, Beside::default()).await }
+        });
+        sleep(Duration::from_millis(200)).await;
+        assert!(
+            !second.is_finished(),
+            "a second delete did not wait for the first"
+        );
+        assert!(
+            !create.is_finished(),
+            "a create did not wait for the delete"
+        );
+
+        // Without diskd the pod's disk is not deleted: the delete fails.
+        reply.send(Ok(Default::default())).unwrap();
+        let first = timeout(Duration::from_secs(10), first)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = timeout(Duration::from_secs(5), second)
+            .await
+            .unwrap()
+            .unwrap();
+        let (first, second) = (first.unwrap_err(), second.unwrap_err());
+        assert_eq!(
+            (first.code(), first.message()),
+            (second.code(), second.message())
+        );
+        let created = timeout(Duration::from_secs(5), create)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(created.unwrap().state(), PodState::Failed);
+        assert_eq!(pods.get(POD).await.unwrap().state(), PodState::Failed);
+        assert!(pods.deleting().is_empty());
+    }
+
+    /// A pod leaves the pods before its delete writes the rules without it
+    /// and frees its addresses: it is shown deleting until then, a
+    /// DeletePod meanwhile waits, and once the delete ended it is not
+    /// found, and a create of its ID refused while it ran is let through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pod_that_left_the_pods_is_deleting_until_its_delete_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let pods = bare_pods(dir.path());
+        let info = PodInfo {
+            pod_id: POD.to_string(),
+            state: PodState::Running as i32,
+            ipv6_address: "fd00::2".to_string(),
+            ..Default::default()
+        };
+        pods.inner.store.save(&info).await.unwrap();
+        pods.pods().insert(POD.to_string(), Pod::new(info));
+        let Ok(Delete::Leads(mut lead)) = pods.begin_delete(POD) else {
+            panic!("no delete in flight to lead");
+        };
+        assert!(matches!(pods.begin_delete(POD), Ok(Delete::Joins(_))));
+        assert!(pods.forget(POD).await.unwrap().is_some());
+        let shown = pods.get(POD).await.unwrap();
+        assert_eq!(shown.state(), PodState::Deleting);
+        assert_eq!(
+            shown.ipv6_address, "fd00::2",
+            "it holds its addresses still"
+        );
+        let refused = pods.add(
+            PodInfo {
+                pod_id: POD.to_string(),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(refused.await.unwrap_err().code(), Code::Unavailable);
+        let joined = tokio::spawn({
+            let pods = pods.clone();
+            async move { pods.delete(POD).await }
+        });
+        sleep(Duration::from_millis(200)).await;
+        assert!(
+            !joined.is_finished(),
+            "a delete did not wait for the one in flight"
+        );
+
+        lead.outcome = Some(Ok(()));
+        drop(lead);
+        timeout(Duration::from_secs(5), joined)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(pods.get(POD).await.unwrap_err().code(), Code::NotFound);
+        assert!(pods.listed().is_empty());
+        assert_eq!(pods.delete(POD).await.unwrap_err().code(), Code::NotFound);
     }
 
     /// A guest's container service that holds one container, in `state`,

@@ -37,7 +37,11 @@ service PodService {
   // running pod's containers get SIGTERM and its stop grace first, as in
   // StopPod. Its checkpoints stay in object storage until a sweep finds
   // no head that names them (feos.disk.v1 Sweep). Its volumes stay,
-  // attached to no pod.
+  // attached to no pod. The delete runs on its own: a call that is
+  // cancelled, or whose deadline passes, leaves it running. Until it
+  // ended the pod is POD_STATE_DELETING, and a DeletePod that comes
+  // meanwhile waits for it and gets its answer; once it ended, the pod is
+  // not found. A CreatePod with its ID waits for it too.
   rpc DeletePod(DeletePodRequest) returns (DeletePodResponse);
   rpc GetPod(GetPodRequest) returns (PodInfo);
   rpc ListPods(ListPodsRequest) returns (ListPodsResponse);
@@ -349,6 +353,12 @@ enum PodState {
   // In object storage, its checkpoint (PodInfo.checkpoint): nothing of it
   // is on the node but its record.
   POD_STATE_HIBERNATED = 6;
+  // Being deleted (DeletePod): from the delete's start until the node
+  // released what the pod held, its microVM, its disk, its place on the
+  // network, its rules and its addresses. Never kept in its record: a
+  // delete that fails leaves the pod in the state it put it in, and a pod
+  // whose delete ended is not found.
+  POD_STATE_DELETING = 7;
 }
 
 message PodInfo {

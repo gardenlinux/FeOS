@@ -93,6 +93,12 @@ const (
 	// In object storage, its checkpoint (PodInfo.checkpoint): nothing of it
 	// is on the node but its record.
 	PodState_POD_STATE_HIBERNATED PodState = 6
+	// Being deleted (DeletePod): from the delete's start until the node
+	// released what the pod held, its microVM, its disk, its place on the
+	// network, its rules and its addresses. Never kept in its record: a
+	// delete that fails leaves the pod in the state it put it in, and a pod
+	// whose delete ended is not found.
+	PodState_POD_STATE_DELETING PodState = 7
 )
 
 // Enum value maps for PodState.
@@ -105,6 +111,7 @@ var (
 		4: "POD_STATE_SUSPENDED",
 		5: "POD_STATE_FAILED",
 		6: "POD_STATE_HIBERNATED",
+		7: "POD_STATE_DELETING",
 	}
 	PodState_value = map[string]int32{
 		"POD_STATE_UNSPECIFIED": 0,
@@ -114,6 +121,7 @@ var (
 		"POD_STATE_SUSPENDED":   4,
 		"POD_STATE_FAILED":      5,
 		"POD_STATE_HIBERNATED":  6,
+		"POD_STATE_DELETING":    7,
 	}
 )
 
@@ -3476,7 +3484,7 @@ const file_feos_pod_v1_pod_proto_rawDesc = "" +
 	"\x0fIdentityKeyType\x12!\n" +
 	"\x1dIDENTITY_KEY_TYPE_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19IDENTITY_KEY_TYPE_ED25519\x10\x01\x12 \n" +
-	"\x1cIDENTITY_KEY_TYPE_ECDSA_P256\x10\x02*\xb3\x01\n" +
+	"\x1cIDENTITY_KEY_TYPE_ECDSA_P256\x10\x02*\xcb\x01\n" +
 	"\bPodState\x12\x19\n" +
 	"\x15POD_STATE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11POD_STATE_PENDING\x10\x01\x12\x15\n" +
@@ -3484,7 +3492,8 @@ const file_feos_pod_v1_pod_proto_rawDesc = "" +
 	"\x11POD_STATE_STOPPED\x10\x03\x12\x17\n" +
 	"\x13POD_STATE_SUSPENDED\x10\x04\x12\x14\n" +
 	"\x10POD_STATE_FAILED\x10\x05\x12\x18\n" +
-	"\x14POD_STATE_HIBERNATED\x10\x06*\xbd\x02\n" +
+	"\x14POD_STATE_HIBERNATED\x10\x06\x12\x16\n" +
+	"\x12POD_STATE_DELETING\x10\a*\xbd\x02\n" +
 	"\x10HibernationPhase\x12!\n" +
 	"\x1dHIBERNATION_PHASE_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19HIBERNATION_PHASE_WAITING\x10\x01\x12 \n" +

@@ -33,7 +33,7 @@ struct Node {
 
 impl Inventory for Node {
     fn pods(&self) -> Vec<PodInfo> {
-        self.pods.list()
+        self.pods.listed()
     }
 
     fn installed(&self) -> Installed {
