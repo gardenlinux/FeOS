@@ -113,10 +113,10 @@ type Reconciler struct {
 	// 0070); empty: none.
 	ClusterDomain string
 	// Workers is how many sandboxes are reconciled at once, each by one
-	// worker at a time. With more than one, a pod's deletion runs beside
-	// the workers (deletes.go). One, or zero: one worker, which waits in
-	// each deletion for the node's answer, as the controller did before
-	// it had several.
+	// worker at a time. With more than one, the calls that change a pod
+	// on its node run beside the workers (nodecalls.go). One, or zero: one
+	// worker, which waits in each such call for the node's answer, as the
+	// controller did before it had several.
 	Workers int
 
 	events  chan event.GenericEvent
