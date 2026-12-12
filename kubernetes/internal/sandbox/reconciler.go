@@ -158,12 +158,16 @@ type activity struct {
 	// cache shows a phase other than Running, its Running is stale, and a
 	// call waits rather than reach a suspended pod.
 	suspended bool
-	// deletes are its pod's deletions on nodes that run beside the
-	// workers, by node and pod (deletes.go).
-	deletes map[string]*podDelete
+	// calls are its pod's node calls that run beside the workers, by
+	// kind, node and pod (nodecalls.go).
+	calls map[string]*nodeCall
 	// finalized is the sandbox whose finalizer the reconciler removed: a
 	// pass on a cache that still shows it is stale, and does nothing.
 	finalized types.UID
+	// retryAt is when the new pod after a failed start may be created;
+	// failedPod is the failed pod's ID, failedReason why (retryStart).
+	retryAt                 time.Time
+	failedPod, failedReason string
 }
 
 // observe notes the phase the cache shows: once it is no longer Running,
@@ -695,6 +699,10 @@ func (r *Reconciler) bringUp(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 		}
 		r.Log.Info("sandbox placed", "namespace", s.Namespace, "name", s.Name, "node", node, "pod", s.Status.PodID)
 	}
+	if reason, ok := r.retrying(key, s); ok {
+		// Its pod failed at its start, and goes before the next.
+		return r.retryStart(ctx, s, reason)
+	}
 	if r.deleteRuns(key, s.Status.Node, s.Status.PodID) {
 		// Its pod is being deleted there, left by an earlier restore
 		// elsewhere: nothing else is asked of it on that node until then.
@@ -708,42 +716,28 @@ func (r *Reconciler) bringUp(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 		}
 		return r.waiting(ctx, s, "NodeUnavailable", fmt.Sprintf("node %s: %v", s.Status.Node, err), 5*time.Second)
 	}
-	if err := putGroup(ctx, c, s); err != nil {
-		return r.waiting(ctx, s, "NetworkFailed", "put the sandbox's security group: "+err.Error(), 5*time.Second)
+	// A create, restore or resume of the pod that runs beside the workers
+	// is waited for; one that ended is taken.
+	if call, ended := r.called(key, callUp, s.Status.Node, s.Status.PodID); call != nil {
+		if !ended {
+			return ctrl.Result{RequeueAfter: callLook}, nil
+		}
+		return r.tookUp(ctx, s, call)
 	}
 	info, err := pods(c).GetPod(ctx, &podv1.GetPodRequest{PodId: s.Status.PodID})
 	switch {
 	case notFound(err) && s.Status.Checkpoint != nil:
-		begin := time.Now()
-		resp, err := pods(c).RestorePod(ctx, &podv1.RestorePodRequest{
+		req := &podv1.RestorePodRequest{
 			PodId: s.Status.PodID, HeadKey: s.Status.Checkpoint.HeadKey, LogLabels: logLabels(s),
 			SecurityGroups: securityGroups(s),
-		})
-		if err != nil {
-			r.warn(s, ReasonRestoreFailed, err)
-			return r.waiting(ctx, s, "RestoreFailed", err.Error(), 5*time.Second)
 		}
-		r.noteAt(s, corev1.EventTypeNormal, ReasonRestoring, restoringMessage(s), begin)
-		r.comingUp(key, "restored")
-		a := r.act(key)
-		r.mu.Lock()
-		if resp.GetMemoryRestored() {
-			a.upNote = "with its memory"
-		} else {
-			a.upNote = "cold boot: " + resp.GetReason()
-		}
-		r.mu.Unlock()
-		if !resp.GetMemoryRestored() {
-			if err := r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
-				setCondition(st, "MemoryRestored", false, "ColdBoot", resp.GetReason())
-			}); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		r.Log.Info("sandbox restoring", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node,
-			"memory", resp.GetMemoryRestored(), "reason", resp.GetReason())
-		return ctrl.Result{RequeueAfter: time.Second}, nil
+		return r.up(ctx, s, c, "restore", "", func(ctx context.Context) (any, error) { return pods(c).RestorePod(ctx, req) })
 	case notFound(err):
+		if wait := r.retryWait(key); wait > 0 {
+			// A new pod after one that failed at its start: not before its
+			// backoff.
+			return ctrl.Result{RequeueAfter: wait}, nil
+		}
 		b, version, berr := r.credentials(ctx, s)
 		if berr != nil {
 			return r.waiting(ctx, s, "CredentialsUnavailable", berr.Error(), resync)
@@ -759,21 +753,7 @@ func (r *Reconciler) bringUp(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 		req := createRequest(s, clearPart(b, version), r.ClusterDomain, r.idOf(s))
 		req.PullToken = token
 		req.ImageLayers = r.imageLayers(ctx, s.Status.Image)
-		begin := time.Now()
-		if _, err := pods(c).CreatePod(ctx, req); err != nil {
-			if status.Code(err) == codes.InvalidArgument || status.Code(err) == codes.AlreadyExists {
-				return r.fail(ctx, s, "Refused", err.Error())
-			}
-			r.warn(s, ReasonCreateFailed, err)
-			return r.waiting(ctx, s, "CreateFailed", err.Error(), 5*time.Second)
-		}
-		r.noteAt(s, corev1.EventTypeNormal, ReasonStarting, fmt.Sprintf("its pod of %s (node %s)", s.Status.Image, s.Status.Node), begin)
-		r.comingUp(key, "started")
-		r.Log.Info("sandbox creating", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node, "pod", s.Status.PodID)
-		if version != s.Status.CredentialsVersion {
-			_ = r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { st.CredentialsVersion = version })
-		}
-		return ctrl.Result{RequeueAfter: time.Second}, nil
+		return r.up(ctx, s, c, "create", version, func(ctx context.Context) (any, error) { return pods(c).CreatePod(ctx, req) })
 	case err != nil:
 		return r.waiting(ctx, s, "NodeUnavailable", err.Error(), 5*time.Second)
 	}
@@ -799,36 +779,192 @@ func (r *Reconciler) bringUp(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 			setCondition(st, "Ready", true, "Running", how)
 		})
 	case podv1.PodState_POD_STATE_SUSPENDED:
-		begin := time.Now()
-		if _, err := pods(c).ResumePod(ctx, &podv1.ResumePodRequest{PodId: s.Status.PodID}); err != nil {
-			r.warn(s, ReasonResumeFailed, err)
-			return r.waiting(ctx, s, "ResumeFailed", err.Error(), 5*time.Second)
-		}
-		r.noteAt(s, corev1.EventTypeNormal, ReasonResuming, "node "+s.Status.Node, begin)
-		r.comingUp(key, "resumed")
-		return ctrl.Result{RequeueAfter: time.Second}, nil
+		req := &podv1.ResumePodRequest{PodId: s.Status.PodID}
+		return r.up(ctx, s, c, "resume", "", func(ctx context.Context) (any, error) { return pods(c).ResumePod(ctx, req) })
 	case podv1.PodState_POD_STATE_HIBERNATED:
 		if s.Status.Checkpoint == nil {
 			return r.fail(ctx, s, "NoCheckpoint", "the pod is hibernated and the sandbox knows no checkpoint")
 		}
-		begin := time.Now()
-		if _, err := pods(c).RestorePod(ctx, &podv1.RestorePodRequest{
+		req := &podv1.RestorePodRequest{
 			PodId: s.Status.PodID, HeadKey: s.Status.Checkpoint.HeadKey, LogLabels: logLabels(s),
 			SecurityGroups: securityGroups(s),
-		}); err != nil {
-			r.warn(s, ReasonRestoreFailed, err)
-			return r.waiting(ctx, s, "RestoreFailed", err.Error(), 5*time.Second)
 		}
-		r.noteAt(s, corev1.EventTypeNormal, ReasonRestoring, restoringMessage(s), begin)
-		r.comingUp(key, "restored")
-		return ctrl.Result{RequeueAfter: time.Second}, nil
-	case podv1.PodState_POD_STATE_FAILED, podv1.PodState_POD_STATE_STOPPED:
+		return r.up(ctx, s, c, "restore", "", func(ctx context.Context) (any, error) { return pods(c).RestorePod(ctx, req) })
+	case podv1.PodState_POD_STATE_FAILED:
+		if s.Status.Checkpoint == nil && s.Status.StartRetries < maxStartRetries {
+			return r.retryStart(ctx, s, info.GetReason())
+		}
+		return r.fail(ctx, s, "PodFailed", info.GetReason())
+	case podv1.PodState_POD_STATE_STOPPED:
 		return r.fail(ctx, s, "PodFailed", info.GetReason())
 	}
 	return r.waiting(ctx, s, "Starting", info.GetReason(), time.Second)
 }
 
+// groupError is the failure of a sandbox's security group's put, before
+// the call that needs it.
+type groupError struct{ err error }
+
+func (e groupError) Error() string { return "put the sandbox's security group: " + e.err.Error() }
+
+// up has the node create, restore or resume the sandbox's pod, beside the
+// workers (nodecalls.go): what names the call, note is kept for the pass
+// that takes its outcome (tookUp). The sandbox's security group, if it
+// has one, is put first, as the pod needs it.
+func (r *Reconciler) up(ctx context.Context, s *sandboxv1.Sandbox, c grpc.ClientConnInterface, what, note string,
+	call func(ctx context.Context) (any, error)) (ctrl.Result, error) {
+	o := s.DeepCopy()
+	nc, done := r.beside(ctx, s, callUp, s.Status.Node, s.Status.PodID, what, note, true, func(ctx context.Context) (any, error) {
+		ctx, cancel := context.WithTimeout(ctx, callTimeout)
+		defer cancel()
+		if err := putGroup(ctx, c, o); err != nil {
+			return nil, groupError{err}
+		}
+		return call(ctx)
+	})
+	if !done {
+		return ctrl.Result{RequeueAfter: callLook}, nil
+	}
+	return r.tookUp(ctx, s, nc)
+}
+
+// tookUp goes on from the outcome of a create, restore or resume of the
+// sandbox's pod, as the pass that waited for it would have.
+func (r *Reconciler) tookUp(ctx context.Context, s *sandboxv1.Sandbox, c *nodeCall) (ctrl.Result, error) {
+	key := client.ObjectKeyFromObject(s)
+	var ge groupError
+	if errors.As(c.err, &ge) {
+		return r.waiting(ctx, s, "NetworkFailed", ge.Error(), 5*time.Second)
+	}
+	switch c.what {
+	case "create":
+		if c.err != nil {
+			if status.Code(c.err) == codes.InvalidArgument || status.Code(c.err) == codes.AlreadyExists {
+				return r.fail(ctx, s, "Refused", c.err.Error())
+			}
+			r.warn(s, ReasonCreateFailed, c.err)
+			return r.waiting(ctx, s, "CreateFailed", c.err.Error(), 5*time.Second)
+		}
+		r.noteAt(s, corev1.EventTypeNormal, ReasonStarting, fmt.Sprintf("its pod of %s (node %s)", s.Status.Image, s.Status.Node), c.begin)
+		r.comingUp(key, "started")
+		r.Log.Info("sandbox creating", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node, "pod", s.Status.PodID)
+		if c.note != s.Status.CredentialsVersion {
+			_ = r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { st.CredentialsVersion = c.note })
+		}
+	case "restore":
+		if c.err != nil {
+			r.warn(s, ReasonRestoreFailed, c.err)
+			return r.waiting(ctx, s, "RestoreFailed", c.err.Error(), 5*time.Second)
+		}
+		resp, _ := c.res.(*podv1.RestorePodResponse)
+		r.noteAt(s, corev1.EventTypeNormal, ReasonRestoring, restoringMessage(s), c.begin)
+		r.comingUp(key, "restored")
+		a := r.act(key)
+		r.mu.Lock()
+		if resp.GetMemoryRestored() {
+			a.upNote = "with its memory"
+		} else {
+			a.upNote = "cold boot: " + resp.GetReason()
+		}
+		r.mu.Unlock()
+		if !resp.GetMemoryRestored() {
+			if err := r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+				setCondition(st, "MemoryRestored", false, "ColdBoot", resp.GetReason())
+			}); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		r.Log.Info("sandbox restoring", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node,
+			"memory", resp.GetMemoryRestored(), "reason", resp.GetReason())
+	case "resume":
+		if c.err != nil {
+			r.warn(s, ReasonResumeFailed, c.err)
+			return r.waiting(ctx, s, "ResumeFailed", c.err.Error(), 5*time.Second)
+		}
+		r.noteAt(s, corev1.EventTypeNormal, ReasonResuming, "node "+s.Status.Node, c.begin)
+		r.comingUp(key, "resumed")
+	}
+	return ctrl.Result{RequeueAfter: time.Second}, nil
+}
+
+// maxStartRetries is how many new pods a sandbox that never ran gets after
+// one failed at its start, three attempts in all; startBackoff the wait
+// before the first new pod, doubled for the next.
+const (
+	maxStartRetries = 2
+	startBackoff    = time.Second
+)
+
+// retryStart gives a sandbox that never ran a new pod after its pod
+// failed at its start, a fault of the node's that the next attempt may
+// not meet (feosd's TAP device busy, its VMM killed at its start): the
+// failed pod is deleted, and once the node confirmed it the sandbox gets
+// a new pod ID, which the pass after its backoff creates (retryWait). A
+// sandbox that ran fails as before; so does the last attempt.
+func (r *Reconciler) retryStart(ctx context.Context, s *sandboxv1.Sandbox, reason string) (ctrl.Result, error) {
+	key := client.ObjectKeyFromObject(s)
+	failed := s.Status.PodID
+	a := r.act(key)
+	r.mu.Lock()
+	// Until the new pod ID is written, the pod's ID is the failed one's,
+	// which no pass creates again (retrying), whatever the node says of it.
+	a.failedPod, a.failedReason = failed, reason
+	r.mu.Unlock()
+	done, err := r.deletePod(ctx, s, s.Status.Node, failed, true)
+	if !done {
+		return ctrl.Result{RequeueAfter: deleteLook}, nil
+	}
+	if err != nil {
+		r.Log.Warn("delete a pod that failed at its start", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node, "err", err)
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+	n := s.Status.StartRetries + 1
+	wait := startBackoff << (n - 1)
+	r.mu.Lock()
+	a.retryAt = time.Now().Add(wait)
+	r.mu.Unlock()
+	msg := fmt.Sprintf("attempt %d of %d in %v: pod %s failed at its start: %s (node %s)", n+1, maxStartRetries+1, wait,
+		failed, reason, s.Status.Node)
+	r.Log.Warn("sandbox's start tried again", "namespace", s.Namespace, "name", s.Name, "node", s.Status.Node,
+		"pod", failed, "attempt", n+1, "reason", reason)
+	r.note(s, corev1.EventTypeWarning, ReasonStartRetried, msg)
+	if err := r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+		st.PodID = podid.Mint().String()
+		st.StartRetries = n
+		setCondition(st, "Ready", false, "StartRetried", msg)
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: wait}, nil
+}
+
+// retrying reports whether the sandbox's pod is one that failed at its
+// start, which retryStart replaces, and why it failed.
+func (r *Reconciler) retrying(key types.NamespacedName, s *sandboxv1.Sandbox) (string, bool) {
+	a := r.act(key)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return a.failedReason, a.failedPod != "" && a.failedPod == s.Status.PodID
+}
+
+// retryWait is how long a sandbox that got a new pod after a failed start
+// still waits before it is created.
+func (r *Reconciler) retryWait(key types.NamespacedName) time.Duration {
+	a := r.act(key)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return time.Until(a.retryAt)
+}
+
 func (r *Reconciler) running(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Result, error) {
+	// A pause that runs beside the workers is waited for; one that ended is
+	// taken.
+	if call, ended := r.called(client.ObjectKeyFromObject(s), callSuspend, s.Status.Node, s.Status.PodID); call != nil {
+		if !ended {
+			return ctrl.Result{RequeueAfter: callLook}, nil
+		}
+		return r.pauseTaken(ctx, s, call, r.draining(ctx, s.Status.Node))
+	}
 	c, err := r.conn(ctx, s.Status.Node)
 	if err != nil {
 		if r.lost(ctx, s.Status.Node) {
@@ -876,36 +1012,56 @@ func (r *Reconciler) running(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Re
 	// hibernateAfter even when that comes first.
 	if drain || (idle != nil && idle.PauseAfter != nil && r.idle(s) >= idle.PauseAfter.Duration) ||
 		(idle != nil && idle.HibernateAfter != nil && r.idle(s) >= idle.HibernateAfter.Duration) {
-		begin, idleFor := time.Now(), r.idle(s)
-		if _, err := pods(c).SuspendPod(ctx, &podv1.SuspendPodRequest{PodId: s.Status.PodID}); err != nil {
-			if drain {
-				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
-			}
-			r.Log.Warn("pause a sandbox", "namespace", s.Namespace, "name", s.Name, "err", err)
-			r.warn(s, ReasonPauseFailed, err)
-			return ctrl.Result{RequeueAfter: resync}, nil
-		}
-		a := r.act(client.ObjectKeyFromObject(s))
-		r.mu.Lock()
-		a.suspended = true
-		r.mu.Unlock()
-		r.Log.Info("sandbox paused", "namespace", s.Namespace, "name", s.Name, "idle", r.idle(s).Round(time.Second).String(), "drain", drain)
-		why := "idle for " + roundDuration(idleFor).String()
+		why := "idle for " + roundDuration(r.idle(s)).String()
 		if drain {
 			why = "its node drains"
 		}
-		r.noteAt(s, corev1.EventTypeNormal, ReasonPausing, why+" (node "+s.Status.Node+")", begin)
-		after := resync
-		if drain {
-			after = time.Second
-		}
-		return ctrl.Result{RequeueAfter: after}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
-			st.Phase = sandboxv1.PhasePaused
-			st.LastActiveTime = r.lastActive(s)
-			setCondition(st, "Ready", false, "Paused", "idle; the next call resumes it")
+		a := r.act(client.ObjectKeyFromObject(s))
+		r.mu.Lock()
+		// A call meanwhile waits for the pause, and resumes the sandbox then
+		// (wakeStep), rather than reach a pod that is being suspended.
+		a.suspended = true
+		r.mu.Unlock()
+		req := &podv1.SuspendPodRequest{PodId: s.Status.PodID}
+		nc, done := r.beside(ctx, s, callSuspend, s.Status.Node, s.Status.PodID, "", why, true, func(ctx context.Context) (any, error) {
+			ctx, cancel := context.WithTimeout(ctx, callTimeout)
+			defer cancel()
+			return pods(c).SuspendPod(ctx, req)
 		})
+		if !done {
+			return ctrl.Result{RequeueAfter: callLook}, nil
+		}
+		return r.pauseTaken(ctx, s, nc, drain)
 	}
 	return ctrl.Result{RequeueAfter: nextLook(r.idle(s), idle)}, nil
+}
+
+// pauseTaken goes on from the outcome of a running sandbox's pause, as the
+// pass that waited for it would have: Paused, or the pause tried again.
+func (r *Reconciler) pauseTaken(ctx context.Context, s *sandboxv1.Sandbox, c *nodeCall, drain bool) (ctrl.Result, error) {
+	a := r.act(client.ObjectKeyFromObject(s))
+	if c.err != nil {
+		r.mu.Lock()
+		a.suspended = false
+		r.mu.Unlock()
+		if drain {
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+		r.Log.Warn("pause a sandbox", "namespace", s.Namespace, "name", s.Name, "err", c.err)
+		r.warn(s, ReasonPauseFailed, c.err)
+		return ctrl.Result{RequeueAfter: resync}, nil
+	}
+	r.Log.Info("sandbox paused", "namespace", s.Namespace, "name", s.Name, "idle", r.idle(s).Round(time.Second).String(), "drain", drain)
+	r.noteAt(s, corev1.EventTypeNormal, ReasonPausing, c.note+" (node "+s.Status.Node+")", c.begin)
+	after := resync
+	if drain {
+		after = time.Second
+	}
+	return ctrl.Result{RequeueAfter: after}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) {
+		st.Phase = sandboxv1.PhasePaused
+		st.LastActiveTime = r.lastActive(s)
+		setCondition(st, "Ready", false, "Paused", "idle; the next call resumes it")
+	})
 }
 
 // nextLook is when to look at a running sandbox again: after resync, or
@@ -940,6 +1096,14 @@ func (r *Reconciler) paused(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Res
 	drain := r.draining(ctx, s.Status.Node)
 	if !hibernating && !drain && (idle == nil || idle.HibernateAfter == nil || r.idle(s) < idle.HibernateAfter.Duration) {
 		return ctrl.Result{RequeueAfter: resync}, nil
+	}
+	// The start of a hibernation that runs beside the workers is waited
+	// for; one that ended is taken.
+	if call, ended := r.called(key, callHibernate, s.Status.Node, s.Status.PodID); call != nil {
+		if !ended {
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+		return r.hibernateTaken(ctx, s, call)
 	}
 	c, err := r.conn(ctx, s.Status.Node)
 	if err != nil {
@@ -982,24 +1146,51 @@ func (r *Reconciler) paused(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.Res
 		if hibernating {
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
-		start := time.Now()
-		resp, err := pods(c).HibernatePod(ctx, &podv1.HibernatePodRequest{PodId: s.Status.PodID, NoAbandon: drain,
-			RequestId: string(s.UID) + "-" + fmt.Sprint(time.Now().Unix())})
-		if err != nil {
-			r.Log.Warn("hibernate a sandbox", "namespace", s.Namespace, "name", s.Name, "err", err)
-			r.warn(s, ReasonHibernateFailed, err)
-			return ctrl.Result{RequeueAfter: resync}, nil
-		}
 		r.mu.Lock()
+		// Asked: a call meanwhile waits for its restore (wakeStep).
 		a.hibernating = true
-		a.hibernateSince, a.hibernateMemory, a.hibernateDisk = start, resp.GetMemoryBytes(), resp.GetDiskBytes()
 		r.mu.Unlock()
-		r.noteAt(s, corev1.EventTypeNormal, ReasonHibernating, hibernatingMessage(resp.GetMemoryBytes(), resp.GetDiskBytes(), drain), start)
-		r.Log.Info("sandbox hibernating", "namespace", s.Namespace, "name", s.Name, "drain", drain)
-		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		req := &podv1.HibernatePodRequest{PodId: s.Status.PodID, NoAbandon: drain,
+			RequestId: string(s.UID) + "-" + fmt.Sprint(time.Now().Unix())}
+		note := ""
+		if drain {
+			note = "drain"
+		}
+		nc, done := r.beside(ctx, s, callHibernate, s.Status.Node, s.Status.PodID, "", note, true, func(ctx context.Context) (any, error) {
+			ctx, cancel := context.WithTimeout(ctx, callTimeout)
+			defer cancel()
+			return pods(c).HibernatePod(ctx, req)
+		})
+		if !done {
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+		return r.hibernateTaken(ctx, s, nc)
 	case podv1.PodState_POD_STATE_RUNNING:
 		return ctrl.Result{RequeueAfter: resync}, r.setStatus(ctx, s, func(st *sandboxv1.SandboxStatus) { st.Phase = sandboxv1.PhaseRunning })
 	}
+	return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+}
+
+// hibernateTaken goes on from the outcome of the start of a paused
+// sandbox's hibernation, as the pass that waited for it would have.
+func (r *Reconciler) hibernateTaken(ctx context.Context, s *sandboxv1.Sandbox, c *nodeCall) (ctrl.Result, error) {
+	a := r.act(client.ObjectKeyFromObject(s))
+	if c.err != nil {
+		r.mu.Lock()
+		a.hibernating = false
+		r.mu.Unlock()
+		r.Log.Warn("hibernate a sandbox", "namespace", s.Namespace, "name", s.Name, "err", c.err)
+		r.warn(s, ReasonHibernateFailed, c.err)
+		return ctrl.Result{RequeueAfter: resync}, nil
+	}
+	resp, _ := c.res.(*podv1.HibernatePodResponse)
+	drain := c.note == "drain"
+	r.mu.Lock()
+	a.hibernating = true
+	a.hibernateSince, a.hibernateMemory, a.hibernateDisk = c.begin, resp.GetMemoryBytes(), resp.GetDiskBytes()
+	r.mu.Unlock()
+	r.noteAt(s, corev1.EventTypeNormal, ReasonHibernating, hibernatingMessage(resp.GetMemoryBytes(), resp.GetDiskBytes(), drain), c.begin)
+	r.Log.Info("sandbox hibernating", "namespace", s.Namespace, "name", s.Name, "drain", drain)
 	return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 }
 
@@ -1076,6 +1267,12 @@ func (r *Reconciler) finalize(ctx context.Context, s *sandboxv1.Sandbox) (ctrl.R
 	if stale {
 		// Its finalizer is gone already; the cache has not seen it yet.
 		return ctrl.Result{}, nil
+	}
+	if r.changing(client.ObjectKeyFromObject(s), s.Status.Node, s.Status.PodID) {
+		// A create, restore, resume, pause or hibernation of its pod runs
+		// beside the workers: its deletion comes after it, or a create that
+		// ends after the deletion would leave the pod on its node.
+		return ctrl.Result{RequeueAfter: callLook}, nil
 	}
 	done, err := r.deletePod(ctx, s, s.Status.Node, s.Status.PodID, true)
 	if !done {

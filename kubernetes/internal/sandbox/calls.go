@@ -41,6 +41,9 @@ const (
 	ReasonResumeFailed    = "ResumeFailed"
 	ReasonHibernateFailed = "HibernateFailed"
 	ReasonRestoreFailed   = "RestoreFailed"
+	// StartRetried: the pod of a sandbox that never ran failed at its
+	// start, and the sandbox gets a new one (bringUp).
+	ReasonStartRetried = "StartRetried"
 )
 
 // component reports the events of calls, as the EventRecorder of the

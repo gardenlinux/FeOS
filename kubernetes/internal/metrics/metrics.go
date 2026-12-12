@@ -43,8 +43,14 @@ var (
 		Name: "feos_sandbox_placement_seconds", Help: "Placements and the other bookings of a node's memory, one at a time: the time waited for the placement lock (wait) and held it (held).",
 		Buckets: []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
 	}, []string{"part"})
+	// NodeCalls is the node calls that run beside the sandboxes' workers
+	// (a pod's create, restore, resume, pause, the start of its
+	// hibernation, its deletion), by call.
+	NodeCalls = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "feos_sandbox_node_calls", Help: "Node calls running beside the sandboxes' workers, by call (create, restore, resume, suspend, hibernate, delete).",
+	}, []string{"call"})
 )
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(Calls, CallSeconds, WakeSeconds, Transitions, Nodes, Sandboxes, Placement)
+	ctrlmetrics.Registry.MustRegister(Calls, CallSeconds, WakeSeconds, Transitions, Nodes, Sandboxes, Placement, NodeCalls)
 }

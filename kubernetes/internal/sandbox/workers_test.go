@@ -227,6 +227,7 @@ func TestADeletionThatWaitsForItsNodeHoldsNoOtherSandbox(t *testing.T) {
 		t.Fatal("the finalizer went before the node answered")
 	}
 	reconcileWithin(t, r, newKey, 2*time.Second)
+	awaitTrigger(t, r, "new") // its create, beside the workers, ended
 	if creates, _ := node.made(); creates != 1 {
 		t.Fatalf("%d pods made while the deletion waited; want the new sandbox's", creates)
 	}
