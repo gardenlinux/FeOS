@@ -38,6 +38,12 @@ pub const MAX_IO_BYTES: u32 = 1 << 20;
 /// given back to the kernel (`BufPool::trim`).
 const BUF_IDLE: Duration = Duration::from_secs(5);
 
+/// A device's cache touches go to the cache's budget actor together:
+/// once this many gathered, or the first of them is this old, or at the
+/// next trim (`Touches`).
+const TOUCH_BATCH: usize = 64;
+const TOUCH_DELAY: Duration = Duration::from_secs(1);
+
 /// The longest the fetch of a chunk takes, its answer included: the
 /// object store's client gives up on a request after 30 s and on its
 /// retries after 3 min. A read that waits for it ends then at the latest,
@@ -427,6 +433,7 @@ async fn serve(
     let _ = ctx.shared.wake.set(fetch.eventfd.clone());
     let io = Rc::new(IoCtx {
         top: top_file,
+        touches: Touches::default(),
         zero_fd: open_zero(&ctx.state_dir)?,
         pending: RefCell::new(HashMap::new()),
         resp: RefCell::new(fetch.resp_rx.take().ok_or("fetch resp taken")?),
@@ -506,6 +513,7 @@ async fn serve(
         let _ = h.await;
     }
     trim.abort();
+    io.touches.flush(&io.ctx.cache);
     info!(pod = %io.ctx.pod_id, dev_id, "device queue down");
 
     if io.ctx.shared.stop.load(Ordering::SeqCst) {
@@ -538,6 +546,8 @@ struct IoCtx {
     /// The top, open for the device's life: registered as fixed file 1,
     /// and walked for its extents by reads (`read_io`).
     top: Option<fs::File>,
+    /// The cache hits not yet told to the cache's budget actor.
+    touches: Touches,
     zero_fd: fs::File,
     /// hash → fetch state. RefCell: single-threaded queue runtime —
     /// device-local, not shared mutation.
@@ -786,6 +796,51 @@ async fn trim_bufs(io: &IoCtx) {
             Err(_) => return,
         }
         io.bufs.trim();
+        io.touches.flush(&io.ctx.cache);
+    }
+}
+
+/// A device's cache hits, told to the cache's budget actor together
+/// (`Cache::touch_all`) rather than one message, and a wakeup of its
+/// thread, a read. Its LRU order lags by TOUCH_DELAY at most, or by a
+/// trim's BUF_IDLE for a device that went idle; a chunk evicted early for
+/// it is read from the object store again (a chunk the bucket lacks is
+/// pinned, not in the LRU).
+#[derive(Default)]
+struct Touches {
+    hashes: RefCell<Vec<Hash>>,
+    /// When the first of `hashes` was touched.
+    since: std::cell::Cell<Option<Instant>>,
+}
+
+impl Touches {
+    fn touch(&self, hash: &Hash, cache: &disk_store::cache::Cache) {
+        let full = {
+            let mut hashes = self.hashes.borrow_mut();
+            // A chunk read again before the batch went counts once, at its
+            // first read.
+            if !hashes.contains(hash) {
+                hashes.push(*hash);
+            }
+            hashes.len() >= TOUCH_BATCH
+        };
+        let since = match self.since.get() {
+            Some(t) => t,
+            None => {
+                let now = Instant::now();
+                self.since.set(Some(now));
+                now
+            }
+        };
+        if full || since.elapsed() >= TOUCH_DELAY {
+            self.flush(cache);
+        }
+    }
+
+    fn flush(&self, cache: &disk_store::cache::Cache) {
+        let hashes = std::mem::take(&mut *self.hashes.borrow_mut());
+        self.since.set(None);
+        cache.touch_all(hashes);
     }
 }
 
@@ -897,6 +952,7 @@ async fn read_chain(io: &Rc<IoCtx>, chain: &[Manifest], off: u64, buf: &mut [u8]
     let cs = head.chunk_size as u64;
     let logical = head.logical_size;
     let end = off + buf.len() as u64;
+    let parents: Vec<&Manifest> = chain[..chain.len() - 1].iter().collect();
     let mut pos = off;
     while pos < end {
         let chunk_off = pos - (pos % cs);
@@ -914,7 +970,6 @@ async fn read_chain(io: &Rc<IoCtx>, chain: &[Manifest], off: u64, buf: &mut [u8]
             continue;
         }
 
-        let parents: Vec<&Manifest> = chain[..chain.len() - 1].iter().collect();
         match Manifest::resolve(head, &parents, chunk_off) {
             None
             | Some(Entry {
@@ -967,8 +1022,8 @@ async fn read_chunk(
     dst: &mut [u8],
 ) -> i32 {
     let st = &io.ctx.shared.stats;
-    if let Ok(f) = fs::File::open(io.ctx.cache.chunk_path(hash)) {
-        io.ctx.cache.touch(hash);
+    if let Ok(f) = io.ctx.cache.open_chunk(hash) {
+        io.touches.touch(hash, &io.ctx.cache);
         DevStats::bump(&st.cache_hits);
         // SAFETY: queue-slot buffer; outlives the await.
         return match unsafe {
@@ -992,7 +1047,7 @@ async fn read_chunk(
             return -libc::EIO;
         }
     }
-    match fs::File::open(io.ctx.cache.chunk_path(hash)) {
+    match io.ctx.cache.open_chunk(hash) {
         Ok(f) => {
             // SAFETY: queue-slot buffer; outlives the await.
             match unsafe {
@@ -1377,6 +1432,36 @@ mod tests {
         // Idle: nothing is held.
         pool.trim();
         assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn cache_hits_reach_the_cache_together() {
+        let dir = tempfile::tempdir().unwrap();
+        // Room for two chunks of 4 KiB.
+        let cache = disk_store::cache::Cache::open(dir.path(), 8192).unwrap();
+        let chunk = |i: u8| {
+            let data = vec![i; 4096];
+            let hash = disk_store::chunk::hash(&data);
+            cache.admit(&hash, &data).unwrap();
+            hash
+        };
+        let (a, b) = (chunk(1), chunk(2));
+        let touches = Touches::default();
+        // Gathered: `a` stays the oldest until they are told.
+        touches.touch(&a, &cache);
+        touches.touch(&a, &cache);
+        assert_eq!(touches.hashes.borrow().len(), 1, "a chunk counts once");
+        touches.flush(&cache);
+        assert!(touches.hashes.borrow().is_empty());
+        let c = chunk(3);
+        cache.stats().unwrap();
+        assert!(cache.contains(&a), "the touched chunk stays");
+        assert!(!cache.contains(&b) && cache.contains(&c));
+        // A full batch goes at once.
+        for i in 0..TOUCH_BATCH {
+            touches.touch(&disk_store::chunk::hash(&i.to_le_bytes()), &cache);
+        }
+        assert!(touches.hashes.borrow().is_empty());
     }
 
     fn answer(tx: &mpsc::Sender<(Hash, bool)>, efd: &Arc<OwnedFd>, hash: Hash) -> Answer {

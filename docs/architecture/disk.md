@@ -76,7 +76,8 @@ top      a sparse file: what the pod wrote since
   answer by then, and also when its task fails without an answer.
   A read looks for the top's data only within its own range
   (`SEEK_DATA`, `SEEK_HOLE`), so that its cost does not grow with the
-  top's extents. A device keeps its top open.
+  top's extents. A device keeps its top open, and tells the cache which
+  chunks it read once a second, or every 64 chunks.
   Writes go to the top. Discards and write-zeroes write zeroes into the
   top.
 - Layers are cut into 64 KiB chunks (memory layers into 256 KiB ones),
