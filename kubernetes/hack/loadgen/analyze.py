@@ -373,8 +373,22 @@ def analyze(R, timeline=False):
             if k.startswith('rest_client_requests_total/'):
                 meth = k.split('/')[1]
                 api[meth] = api.get(meth, 0) + d(k) / dt
+        # The placement lock: the share of the time held, and per placement
+        # (and other booking) the time held and waited.
+        pc = d('feos_sandbox_placement_seconds_count/held')
+        held, wait = d('feos_sandbox_placement_seconds_sum/held'), d('feos_sandbox_placement_seconds_sum/wait')
+        calls_max = max((sum(v for k, v in s.get('m', {}).items() if k.startswith('feos_sandbox_node_calls/'))
+                         for s in R.samples if s0['t'] <= s['t'] <= s1['t'] and 'm' in s), default=0)
         print(f"The controller from the load's start to the end ({dt:.0f} s):\n")
         table(['', 'value'], [
+            ['placements (and other bookings) a second; placement lock held, share of the time',
+             f"{pc / dt:.1f}; {held / dt * 100:.1f} %"],
+            ['placement lock per placement: ms held / ms waited',
+             f"{fmt(held / pc * 1000 if pc else float('nan'), 3)} / {fmt(wait / pc * 1000 if pc else float('nan'), 3)}"],
+            ['conflicts tried again / passes put off on a stale cache / reconcile errors',
+             f"{fmt(d('feos_sandbox_conflicts_total'))} / {fmt(d('feos_sandbox_stale_passes_total'))} / "
+             f"{fmt(d('controller_runtime_reconcile_errors_total'))}"],
+            ['node calls beside the workers, most at once', fmt(calls_max)],
             ['reconciles a second', fmt(rc / dt, 1)],
             ['reconcile time, mean ms', fmt(rsum / rc * 1000 if rc else float('nan'), 1)],
             ['reconcile time, p50 / p99 ms (histogram)',
@@ -396,7 +410,12 @@ def analyze(R, timeline=False):
         R.out.update({'reconciles_per_s': rc / dt, 'reconcile_mean_ms': rsum / rc * 1000 if rc else float('nan'),
                       'worker_busy': busy, 'queue_wait_mean_ms': qsum / qc * 1000 if qc else float('nan'),
                       'depth_max': depth_max, 'longest_running_s': longest, 'ctrl_cpu': cpu('controller'),
-                      'apiserver_cpu': cpu('apiserver'), 'machine_busy': mach, 'load1_mean': st.mean(loads)})
+                      'apiserver_cpu': cpu('apiserver'), 'machine_busy': mach, 'load1_mean': st.mean(loads),
+                      'placements_per_s': pc / dt, 'lock_held_share': held / dt,
+                      'lock_held_ms': held / pc * 1000 if pc else float('nan'),
+                      'lock_wait_ms': wait / pc * 1000 if pc else float('nan'),
+                      'conflicts': d('feos_sandbox_conflicts_total'), 'stale_passes': d('feos_sandbox_stale_passes_total'),
+                      'reconcile_errors': d('controller_runtime_reconcile_errors_total'), 'node_calls_max': calls_max})
 
     placement_curve(R)
     if timeline:

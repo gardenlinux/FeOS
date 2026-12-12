@@ -21,7 +21,8 @@
 # kube-apiserver and kubectl; default: fetched by setup-envtest, k8s
 # 1.33.0), NODES (10), NODE_MEMORY (2000GiB: 600 sandboxes of 2 GiB at the
 # controller's 60 %), PENDING_DELAY (393ms), DELETE_DELAY (10s, a delete
-# of a running pod), CTRL_ARGS (more flags of the controller), PORT_BASE
+# of a running pod), CREATE_DELAY (0: how long a CreatePod takes, as on a
+# loaded node), FAIL_BRINGUPS (0: the share of bring-ups that fail), CTRL_ARGS (more flags of the controller), PORT_BASE
 # (21000: API server +443, etcd +379/+380, registry +500, the
 # controller's nodes' port +743, metrics +80, health +81, sandbox API
 # +843, served ports +90, entrance +844). Go builds use GOCACHE as set.
@@ -166,7 +167,7 @@ start() {
     launch "$n" "$rundir/$n.log" "$bin/ferun-testnode" --name "$n" --join-token "$(cat "$state/token")" \
       --server-name feos-nodes.feos-system.svc --addr "127.0.0.1:$node_port" --trust-domain sandboxes.feos.internal \
       --state-dir "$state" --memory "${NODE_MEMORY:-2000GiB}" --pending-delay "${PENDING_DELAY:-393ms}" \
-      --delete-running-delay "${DELETE_DELAY:-10s}"
+      --delete-running-delay "${DELETE_DELAY:-10s}" --create-delay "${CREATE_DELAY:-0}" --fail-bring-ups "${FAIL_BRINGUPS:-0}"
   done
   local connected=0
   for _ in $(seq 1 240); do

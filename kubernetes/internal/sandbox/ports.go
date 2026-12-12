@@ -211,7 +211,11 @@ func (r *Reconciler) Expose(ctx context.Context, key types.NamespacedName, port 
 				url = e.URL
 			}
 		}
-		return r.C.Status().Update(ctx, &s)
+		if err := r.C.Status().Update(ctx, &s); err != nil {
+			return err
+		}
+		r.wrote(&s)
+		return nil
 	})
 	if err == nil && expose {
 		r.Log.Info("port exposed by a call", "namespace", key.Namespace, "name", key.Name, "port", port, "url", url)

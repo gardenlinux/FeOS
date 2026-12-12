@@ -156,6 +156,7 @@ restored from its checkpoint on any worker of the pool, with its processes. The 
   <tr><td class="f">phase</td><td>Pending | Running | Paused | Hibernated | Expired | Failed | Lost</td><td>Phase is where the sandbox is in its life: Pending (being placed, pulled, started or restored), Running, Paused (on its node; the next call resumes it), Hibernated (in the object store; the next call restores it), Expired, Failed, Lost (its node is gone and there is no checkpoint). The last three are not called any more.</td></tr>
   <tr><td class="f">node</td><td>string</td><td>Node is the Kubernetes node the sandbox is on, or was hibernated from.</td></tr>
   <tr><td class="f">podID</td><td>string</td><td>PodID is the FeOS pod's ID on its node.</td></tr>
+  <tr><td class="f">startRetries</td><td>int</td><td>StartRetries is how many times a sandbox that never ran got a new pod because the one before failed at its start: up to two, then the sandbox fails.</td></tr>
   <tr><td class="f">identity</td><td>string</td><td>Identity is the SPIFFE ID of the sandbox's certificate (ADR 0071).</td></tr>
   <tr><td class="f">identityKeyType</td><td>Ed25519 | P256</td><td>IdentityKeyType is the type of the sandbox's identity key, the installation's setting when the sandbox was made, and kept: its pod is made with it (ADR 0071). Empty, for a sandbox made before, is Ed25519.</td></tr>
   <tr><td class="f">image</td><td>string</td><td>Image is the image by digest.</td></tr>

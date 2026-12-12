@@ -104,7 +104,7 @@ DaemonSet, the roles and the admission policy. It names no version, bucket or do
   <tr><td>Mesh</td><td><code>--peer-roots</code>, <code>--entrance-domain</code>, <code>--identity-key-type=p256</code></td><td><a href="mesh.html#setup">Service mesh</a></td></tr>
   <tr><td>Log sink</td><td><code>--sink-endpoint</code>, <code>--sink-service-account</code></td><td><a href="#observe">Observe</a></td></tr>
   <tr><td>Sweep</td><td><code>--sweep</code></td><td><code>on</code> in the base; <code>dry-run</code> logs what it would delete.</td></tr>
-  <tr><td>Sandboxes at once</td><td><code>--sandbox-workers</code> (16)</td><td>How many sandboxes the leader works on at once. Placements stay one at a time, and a pod's deletion does not hold one of them while its worker stops the pod. <code>1</code> is the controller as it was: one sandbox at a time, waiting in each deletion, up to 10 s for a running sandbox.</td></tr>
+  <tr><td>Sandboxes at once</td><td><code>--sandbox-workers</code> (16)</td><td>How many sandboxes the leader works on at once. Placements stay one at a time, and the calls that change a pod (its create, restore, resume, pause, the start of its hibernation, its deletion) run beside them: a worker that answers slowly holds none of them. <code>1</code> is the controller as it was: one sandbox at a time, waiting in each call, up to 10 s for the deletion of a running sandbox.</td></tr>
 </table></div>
 <p class="prose"><code>feos-controller-manager --help</code> lists every flag. Giving a team a namespace:
 <a href="guide.html#namespace">Set up a namespace</a>; the role <code>sandbox-operator</code> is for a person who
@@ -137,7 +137,9 @@ cluster's log agent collects them like any pod's output; retention and access ar
 <p class="prose">Prometheus, on <code>:8080</code> of the controller manager: <code>feos_sandboxes</code> by phase,
 <code>feos_nodes</code> by readiness, <code>feos_sandbox_transitions_total</code>, <code>feos_sandbox_calls_total</code>
 by tool and outcome, <code>feos_sandbox_call_seconds</code>, <code>feos_sandbox_wake_seconds</code> by the phase a call
-found.</p>
+found; for the controller itself <code>feos_sandbox_placement_seconds</code> (the placement lock, waited and held),
+<code>feos_sandbox_node_calls</code> (calls to workers under way, by call), <code>feos_sandbox_conflicts_total</code>
+(writes that met a newer version and were tried again) and <code>feos_sandbox_stale_passes_total</code>.</p>
 <h3>A sandbox's own output</h3>
 <figure>
 <svg viewBox="0 0 1000 420" role="img" aria-label="Where a sandbox's output goes">
@@ -216,7 +218,8 @@ it is stuck.</p>
   <tr><td class="f">CredentialsUnavailable</td><td>an HTTP credential or its Secret cannot be read</td><td>the credential, the Secret's key, the same RoleBinding</td></tr>
   <tr><td class="f">NodeUnavailable</td><td>the sandbox's worker has no connection to the leader</td><td>the <code>feos-node</code> pod on that worker and its log</td></tr>
   <tr><td class="f">CreateFailed · ResumeFailed · RestoreFailed</td><td>the worker could not do the step; retried, with the error in the message</td><td>the worker's <code>feosd</code> and <code>diskd</code> logs; the object store</td></tr>
-  <tr><td class="f">PodFailed</td><td>the microVM or its container ended. <code>Failed</code>.</td><td>the message; the image's command</td></tr>
+  <tr><td class="f">StartRetried</td><td>the pod of a sandbox that never ran failed at its start; it gets a new pod, up to three attempts, 1 and 2 s apart. An event of its own per attempt.</td><td>the message; the worker's <code>feosd</code> log</td></tr>
+  <tr><td class="f">PodFailed</td><td>the microVM or its container ended, or a new sandbox's third pod failed at its start. <code>Failed</code>.</td><td>the message; the image's command</td></tr>
   <tr><td class="f">NodeLost</td><td>its worker went. <code>Lost</code> if it had no checkpoint.</td><td></td></tr>
 </table></div>
 <div class="tbl"><table>

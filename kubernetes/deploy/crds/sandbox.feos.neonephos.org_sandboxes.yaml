@@ -845,6 +845,13 @@ spec:
                     maxLength: 4096
                     type: string
                 type: object
+              startRetries:
+                description: |-
+                  StartRetries is how many times a sandbox that never ran got a new
+                  pod because the one before failed at its start: up to two, then the
+                  sandbox fails.
+                format: int32
+                type: integer
             type: object
         type: object
         x-kubernetes-validations:

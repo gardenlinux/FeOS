@@ -9,11 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -23,6 +24,7 @@ import (
 	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
 	sandboxv1 "github.com/gardenlinux/feos/kubernetes/api/v1alpha1"
 	"github.com/gardenlinux/feos/kubernetes/internal/fleet"
+	"github.com/gardenlinux/feos/kubernetes/internal/metrics"
 )
 
 // podNode is a node that makes the pods it is asked to, and keeps them
@@ -257,8 +259,9 @@ func TestANewSandboxWithoutRoomWaitsResolved(t *testing.T) {
 }
 
 // A resolve whose write meets another writer's makes no pod: the pass
-// ends on the conflict, and the next one resolves the sandbox as the API
-// has it, with one pod.
+// ends on the conflict, which it counts and asks back for without an
+// error, and the next one resolves the sandbox as the API has it, with
+// one pod.
 func TestAResolveThatConflictsMakesNoPod(t *testing.T) {
 	ctx := context.Background()
 	reg := newRegistry(t)
@@ -281,8 +284,12 @@ func TestAResolveThatConflictsMakesNoPod(t *testing.T) {
 		}
 	}
 
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); !apierrors.IsConflict(err) {
-		t.Fatalf("the pass ended with %v, want the conflict", err)
+	before := counted(t, metrics.Conflicts)
+	if res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil || res.RequeueAfter != conflictLook {
+		t.Fatalf("the pass ended with %v, back in %v; want no error and back in %v", err, res.RequeueAfter, conflictLook)
+	}
+	if n := counted(t, metrics.Conflicts) - before; n != 1 {
+		t.Fatalf("%v conflicts counted, want 1", n)
 	}
 	var now sandboxv1.Sandbox
 	if err := api.Get(ctx, key, &now); err != nil {
@@ -301,4 +308,14 @@ func TestAResolveThatConflictsMakesNoPod(t *testing.T) {
 	if creates, pods := node.made(); creates != 1 || pods[0] != now.Status.PodID || now.Status.Node != "node-a" {
 		t.Fatalf("the next pass: %d creates %v, the sandbox's pod %s on %q", creates, pods, now.Status.PodID, now.Status.Node)
 	}
+}
+
+// counted is a counter's value.
+func counted(t *testing.T, c prometheus.Counter) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := c.Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetCounter().GetValue()
 }

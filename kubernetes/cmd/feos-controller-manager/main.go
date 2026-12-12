@@ -109,7 +109,7 @@ func main() {
 	flag.StringVar(&o.identityKeyType, "identity-key-type", "ed25519", "the type of the identity key of the sandboxes made from now on: ed25519, or p256 for a mesh whose proxies take no Ed25519 key (ADR 0071); a sandbox keeps the type it was made with")
 	flag.StringVar(&o.sinkEndpoint, "sink-endpoint", "", "the installation's sink, HOST:PORT, to which the nodes ship the sandboxes' output (ADR 0072); empty: none, nothing is shipped")
 	flag.StringVar(&o.sinkServiceAccount, "sink-service-account", "", "the service account, <namespace>/<name>, whose pods the sandbox API issues the sink's certificate, spiffe://<trust domain>/sink/<name> (ADR 0072); empty: none")
-	flag.IntVar(&o.sandboxWorkers, "sandbox-workers", 16, "how many sandboxes are reconciled at once; with more than one a pod's deletion runs beside them, while placements stay one at a time; 1: one worker, which waits in each deletion for the node's answer, as before")
+	flag.IntVar(&o.sandboxWorkers, "sandbox-workers", 16, "how many sandboxes are reconciled at once; with more than one the calls that change a pod on its node run beside them, while placements stay one at a time; 1: one worker, which waits in each such call for the node's answer, as before")
 	flag.Parse()
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(log)

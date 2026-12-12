@@ -14,7 +14,9 @@
 // tails show lines) and --port-addr 8080=127.0.0.1:18080 (routes and
 // probes reach a local server). For a load test of a control plane:
 // --pending-delay 393ms and --delete-running-delay 10s, the times feosd
-// takes to bring a sandbox up and to delete a running one.
+// takes to bring a sandbox up and to delete a running one; --create-delay
+// for a loaded node's slow CreatePod, --fail-bring-ups for the share of
+// bring-ups that a loaded node failed.
 //
 // Every flag has an environment variable FERUN_TESTNODE_<NAME> (upper
 // snake case of the flag); a flag wins over its variable. SIGINT and
@@ -122,6 +124,8 @@ func parse(args []string, getenv func(string) string) (testnode.Config, slog.Lev
 	objectStoreDir := fs.String("object-store-dir", "", "a directory that holds an object store, shared by every test node that names it; empty: none")
 	pendingDelay := fs.Duration("pending-delay", 2*time.Second, "how long a pod's bring-up takes")
 	deleteRunningDelay := fs.Duration("delete-running-delay", 0, "how long a DeletePod of a running pod takes, as feosd waits up to 10s for its containers after their SIGTERM; a pod in any other state goes at once")
+	createDelay := fs.Duration("create-delay", 0, "how long a CreatePod takes before it answers, the pod recorded PENDING meanwhile, as a loaded feosd's waits for the pods' network rules")
+	failBringUps := fs.Float64("fail-bring-ups", 0, "the share of pods' bring-ups that fail at random (POD_STATE_FAILED), 0 to 1")
 	abortOnCancel := fs.Bool("abort-on-cancel", false, "mutating pod calls stop where today's feosd does when their request is cancelled")
 	maxStreams := fs.Uint("max-streams", 1024, "the HTTP/2 stream limit of the node connections")
 	cpus := fs.Uint("cpus", 16, "the CPU cores the node reports")
@@ -174,6 +178,9 @@ func parse(args []string, getenv func(string) string) (testnode.Config, slog.Lev
 	if err != nil {
 		return testnode.Config{}, level, fmt.Errorf("--disk: %w", err)
 	}
+	if *failBringUps < 0 || *failBringUps > 1 {
+		return testnode.Config{}, level, errors.New("--fail-bring-ups: want a share from 0 to 1")
+	}
 	if *maxStreams > 1<<31 || *cpus > 1<<16 {
 		return testnode.Config{}, level, errors.New("--max-streams or --cpus out of range")
 	}
@@ -195,6 +202,8 @@ func parse(args []string, getenv func(string) string) (testnode.Config, slog.Lev
 		MeshEndpoint:  *meshEndpoint,
 
 		DeleteRunningDelay:  *deleteRunningDelay,
+		CreateDelay:         *createDelay,
+		FailBringUps:        *failBringUps,
 		FakeExec:            *fakeExec,
 		CheckSecurityGroups: *checkGroups,
 		CheckNameTables:     *checkTables,

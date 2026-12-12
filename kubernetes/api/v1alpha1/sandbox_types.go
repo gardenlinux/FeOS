@@ -251,6 +251,11 @@ type SandboxStatus struct {
 	// PodID is the FeOS pod's ID on its node.
 	// +optional
 	PodID string `json:"podID,omitempty"`
+	// StartRetries is how many times a sandbox that never ran got a new
+	// pod because the one before failed at its start: up to two, then the
+	// sandbox fails.
+	// +optional
+	StartRetries int32 `json:"startRetries,omitempty"`
 	// Identity is the SPIFFE ID of the sandbox's certificate (ADR 0071).
 	// +optional
 	Identity string `json:"identity,omitempty"`
