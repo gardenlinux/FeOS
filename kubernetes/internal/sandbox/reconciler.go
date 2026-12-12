@@ -126,6 +126,9 @@ type Reconciler struct {
 	// count are one at a time (place). It guards bookings.
 	placing  sync.Mutex
 	bookings bookings
+	// sums are the memory the cache's sandboxes book on each node, kept
+	// from the informer's events (bookings.go).
+	sums sums
 
 	mu       sync.Mutex
 	activity map[types.NamespacedName]*activity
@@ -195,6 +198,9 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// informer, whose cache runs on every replica; the controller runs at
 	// the leader alone.
 	if err := r.changes.listen(context.Background(), mgr.GetCache()); err != nil {
+		return err
+	}
+	if err := r.sums.listen(context.Background(), mgr.GetCache()); err != nil {
 		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).
