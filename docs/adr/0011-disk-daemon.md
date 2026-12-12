@@ -140,8 +140,9 @@ to meanwhile. ADR 0022 decides what is baked and when; diskd only seals.
   holds from the boot before are adopted: their writable layers stay,
   their processes start anew.
 - When the microVM ends, by a stop, a suspend, a crash or the guest, the
-  disk stops and keeps its top. A started device locks its buffers in
-  memory, which a pod that runs nothing should not hold.
+  disk stops and keeps its top. A started device holds request buffers
+  only while it serves requests, and gives back what it did not use for
+  5 seconds: an idle device holds none.
 - A delete removes the disk and its top. While diskd cannot remove it,
   the delete fails and can be repeated, so that no top is left behind.
 - A hibernation stops, seals and uploads the disk, and removes it from

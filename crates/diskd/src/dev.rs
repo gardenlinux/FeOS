@@ -34,6 +34,10 @@ use crate::stats::DevStats;
 pub const QUEUE_DEPTH: u16 = 128;
 pub const MAX_IO_BYTES: u32 = 1 << 20;
 
+/// How long a request buffer stays with its device unused before it is
+/// given back to the kernel (`BufPool::trim`).
+const BUF_IDLE: Duration = Duration::from_secs(5);
+
 /// The longest the fetch of a chunk takes, its answer included: the
 /// object store's client gives up on a request after 30 s and on its
 /// retries after 3 min. A read that waits for it ends then at the latest,
@@ -285,10 +289,17 @@ async fn run_device(
         UblkFlags::UBLK_DEV_F_RECOVER_DEV
     } else {
         UblkFlags::UBLK_DEV_F_ADD_DEV
-    } | UblkFlags::UBLK_DEV_F_MLOCK_IO_BUFFER;
+    };
+    // USER_COPY: the request's data is copied between the driver and a
+    // buffer of the device's pool while the request is served (`copy_in`,
+    // `copy_out`), not into a buffer per tag that each tag holds, locked,
+    // while it waits. A recovered device keeps the flags it was added
+    // with: one that an older diskd added without USER_COPY is served
+    // with a buffer per tag (`io_task_tag_buf`).
     let ublk_flags = (libublk::sys::UBLK_F_USER_RECOVERY
         | libublk::sys::UBLK_F_USER_RECOVERY_REISSUE
-        | libublk::sys::UBLK_F_QUIESCE) as u64;
+        | libublk::sys::UBLK_F_QUIESCE
+        | libublk::sys::UBLK_F_USER_COPY) as u64;
 
     let id = if recover {
         let prev = crate::state::State::load(&ctx.state_dir)
@@ -396,6 +407,22 @@ async fn serve(
     let q = Rc::new(UblkQueue::new(0, &dev).map_err(|e| format!("queue init: {e}"))?);
 
     let t_bring = Instant::now();
+    let user_copy = ctrl.dev_info().flags & libublk::sys::UBLK_F_USER_COPY as u64 != 0;
+    let cdev = if user_copy {
+        // The driver's char device, through which requests' data is
+        // copied: libublk's fd of it, which it keeps open as long as the
+        // device, duplicated (the char device opens once only).
+        // SAFETY: `dev` holds the fd open while this borrow lives.
+        let fd = unsafe { std::os::unix::io::BorrowedFd::borrow_raw(dev.tgt.fds[0]) };
+        Some(
+            fd.try_clone_to_owned()
+                .map_err(|e| format!("char device fd: {e}"))?,
+        )
+    } else {
+        warn!(pod = %ctx.pod_id, "device without user copy (added by an older diskd): \
+              a buffer per tag");
+        None
+    };
     let fetch = FetchBridge::spawn(&ctx, FETCH_DEADLINE);
     let _ = ctx.shared.wake.set(fetch.eventfd.clone());
     let io = Rc::new(IoCtx {
@@ -403,6 +430,8 @@ async fn serve(
         pending: RefCell::new(HashMap::new()),
         resp: RefCell::new(fetch.resp_rx.take().ok_or("fetch resp taken")?),
         fetch,
+        cdev,
+        bufs: BufPool::default(),
         ctx,
     });
 
@@ -412,12 +441,22 @@ async fn serve(
         let q = q.clone();
         let io = io.clone();
         handles.push(tokio::task::spawn_local(async move {
-            match io_task(&q, tag, io).await {
+            let served = if io.cdev.is_some() {
+                io_task(&q, tag, io).await
+            } else {
+                io_task_tag_buf(&q, tag, io).await
+            };
+            match served {
                 Err(UblkError::QueueIsDown) | Ok(()) => {}
                 Err(e) => warn!(tag, error = %e, "io task failed"),
             }
         }));
     }
+    // Not among `handles`: it ends with them, aborted below.
+    let trim = {
+        let io = io.clone();
+        tokio::task::spawn_local(async move { trim_bufs(&io).await })
+    };
 
     // Drive configure+start from a sibling task (proven shape from
     // examples/ramdisk): END_USER_RECOVERY completes only once every
@@ -465,6 +504,7 @@ async fn serve(
     for h in handles {
         let _ = h.await;
     }
+    trim.abort();
     info!(pod = %io.ctx.pod_id, dev_id, "device queue down");
 
     if io.ctx.shared.stop.load(Ordering::SeqCst) {
@@ -501,10 +541,99 @@ struct IoCtx {
     /// Fetch worker responses, drained on eventfd wakeups.
     resp: RefCell<mpsc::Receiver<(Hash, bool)>>,
     fetch: FetchBridge,
+    /// The driver's char device, which requests' data is copied through;
+    /// None for a device without user copy.
+    cdev: Option<OwnedFd>,
+    /// The buffers requests are served from (user copy).
+    bufs: BufPool,
 }
 
-/// One io task per tag: prep → handle → commit, forever.
+/// One io task per tag: fetch → copy in → handle → copy out → commit,
+/// forever. The tag holds no buffer while it waits for a request: one is
+/// taken from the device's pool for the requests that carry data.
 async fn io_task(q: &UblkQueue, tag: u16, io: Rc<IoCtx>) -> Result<(), UblkError> {
+    q.submit_io_prep_cmd(tag, BufDesc::Slice(&[]), 0, None)
+        .await?;
+
+    loop {
+        // Taken from the driver; answered by the commit.
+        let held = Held::take(&io.ctx.shared.held);
+        let iod = q.get_iod(tag);
+        let op = iod.op_flags & 0xff;
+        let off = iod.start_sector << 9;
+        let bytes = iod.nr_sectors << 9;
+
+        let t0 = Instant::now();
+        let res = match op {
+            libublk::sys::UBLK_IO_OP_READ
+            | libublk::sys::UBLK_IO_OP_WRITE
+            | libublk::sys::UBLK_IO_OP_DISCARD
+            | libublk::sys::UBLK_IO_OP_WRITE_ZEROES => {
+                handle_copied(&io, q.get_qid(), tag, op, off, bytes as usize).await
+            }
+            _ => handle_io(&io, op, off, &mut [], 0).await,
+        };
+        account(&io, op, bytes, t0, res);
+
+        drop(held);
+        q.submit_io_commit_cmd(tag, BufDesc::Slice(&[]), res)
+            .await?;
+    }
+}
+
+/// A request with data, in a buffer of the pool: a write's data is
+/// copied in from the driver first, a read's out to it after.
+async fn handle_copied(io: &Rc<IoCtx>, qid: u16, tag: u16, op: u32, off: u64, bytes: usize) -> i32 {
+    let Some(cdev) = &io.cdev else {
+        return -libc::EIO;
+    };
+    if bytes > MAX_IO_BYTES as usize {
+        return -libc::EINVAL;
+    }
+    let Some(mut buf) = io.bufs.take() else {
+        return -libc::ENOMEM;
+    };
+    let pos = libublk::io::UblkIOCtx::ublk_user_copy_pos(qid, tag, 0);
+    let mut res = if op == libublk::sys::UBLK_IO_OP_WRITE {
+        copy_in(cdev, &mut buf.as_mut_slice()[..bytes], pos)
+    } else {
+        0
+    };
+    if res == 0 {
+        res = handle_io(io, op, off, buf.as_mut_slice(), bytes).await;
+    }
+    if op == libublk::sys::UBLK_IO_OP_READ && res > 0 {
+        let r = copy_out(cdev, &buf.as_mut_slice()[..res as usize], pos);
+        if r < 0 {
+            res = r;
+        }
+    }
+    io.bufs.put(buf);
+    res
+}
+
+/// A write's data, from the driver into `buf`: 0, or a negative errno.
+fn copy_in(cdev: &OwnedFd, buf: &mut [u8], pos: u64) -> i32 {
+    match nix::sys::uio::pread(cdev, buf, pos as libc::off_t) {
+        Ok(n) if n == buf.len() => 0,
+        Ok(_) => -libc::EIO,
+        Err(e) => -(e as i32),
+    }
+}
+
+/// A read's data, from `buf` to the driver: 0, or a negative errno.
+fn copy_out(cdev: &OwnedFd, buf: &[u8], pos: u64) -> i32 {
+    match nix::sys::uio::pwrite(cdev, buf, pos as libc::off_t) {
+        Ok(n) if n == buf.len() => 0,
+        Ok(_) => -libc::EIO,
+        Err(e) => -(e as i32),
+    }
+}
+
+/// One io task per tag of a device without user copy: the driver copies
+/// a request's data into and out of the tag's own buffer, which the tag
+/// holds while it waits.
+async fn io_task_tag_buf(q: &UblkQueue, tag: u16, io: Rc<IoCtx>) -> Result<(), UblkError> {
     let mut buf = libublk::helpers::IoBuf::<u8>::new(MAX_IO_BYTES as usize);
     q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()), 0, Some(&buf))
         .await?;
@@ -519,29 +648,140 @@ async fn io_task(q: &UblkQueue, tag: u16, io: Rc<IoCtx>) -> Result<(), UblkError
 
         let t0 = Instant::now();
         let res = handle_io(&io, op, off, buf.as_mut_slice(), bytes as usize).await;
-        let st = &io.ctx.shared.stats;
-        match op {
-            libublk::sys::UBLK_IO_OP_READ => {
-                DevStats::bump(&st.reads);
-                DevStats::add(&st.read_bytes, bytes as u64);
-                st.read_hist.record(t0.elapsed());
-            }
-            libublk::sys::UBLK_IO_OP_WRITE => {
-                st.write_hist.record(t0.elapsed());
-            }
-            libublk::sys::UBLK_IO_OP_FLUSH => {
-                DevStats::bump(&st.flushes);
-                st.flush_hist.record(t0.elapsed());
-            }
-            _ => {}
-        }
-        if res < 0 && res != -libc::EROFS {
-            DevStats::bump(&st.errors);
-        }
+        account(&io, op, bytes, t0, res);
 
         drop(held);
         q.submit_io_commit_cmd(tag, BufDesc::Slice(buf.as_slice()), res)
             .await?;
+    }
+}
+
+/// A served request in the device's counters.
+fn account(io: &IoCtx, op: u32, bytes: u32, t0: Instant, res: i32) {
+    let st = &io.ctx.shared.stats;
+    match op {
+        libublk::sys::UBLK_IO_OP_READ => {
+            DevStats::bump(&st.reads);
+            DevStats::add(&st.read_bytes, bytes as u64);
+            st.read_hist.record(t0.elapsed());
+        }
+        libublk::sys::UBLK_IO_OP_WRITE => {
+            st.write_hist.record(t0.elapsed());
+        }
+        libublk::sys::UBLK_IO_OP_FLUSH => {
+            DevStats::bump(&st.flushes);
+            st.flush_hist.record(t0.elapsed());
+        }
+        _ => {}
+    }
+    if res < 0 && res != -libc::EROFS {
+        DevStats::bump(&st.errors);
+    }
+}
+
+// ---- request buffers ---------------------------------------------------
+
+/// A request buffer of MAX_IO_BYTES: anonymous memory mapped by itself,
+/// so that dropping it gives it back to the kernel whatever the
+/// allocator, and only the pages a request touched are resident.
+struct Buf {
+    ptr: std::ptr::NonNull<libc::c_void>,
+}
+
+impl Buf {
+    const LEN: std::num::NonZeroUsize = match std::num::NonZeroUsize::new(MAX_IO_BYTES as usize) {
+        Some(len) => len,
+        None => panic!("MAX_IO_BYTES is zero"),
+    };
+
+    fn new() -> Option<Buf> {
+        use nix::sys::mman::{mmap_anonymous, MapFlags, ProtFlags};
+        // SAFETY: a fresh private mapping, nothing else refers to it.
+        let ptr = unsafe {
+            mmap_anonymous(
+                None,
+                Self::LEN,
+                ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
+                MapFlags::MAP_PRIVATE,
+            )
+        };
+        match ptr {
+            Ok(ptr) => Some(Buf { ptr }),
+            Err(e) => {
+                warn!(error = %e, "request buffer: mmap failed");
+                None
+            }
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: the mapping is LEN bytes, readable and writable, and
+        // owned by this Buf, which `&mut self` borrows exclusively.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr() as *mut u8, Self::LEN.get()) }
+    }
+}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        // SAFETY: the mapping is this Buf's own, and no slice of it
+        // outlives it.
+        if let Err(e) = unsafe { nix::sys::mman::munmap(self.ptr, Self::LEN.get()) } {
+            warn!(error = %e, "request buffer: munmap failed");
+        }
+    }
+}
+
+/// A device's request buffers: as many as it serves requests with data
+/// at once, kept while they are used. A buffer free since the last trim
+/// was not needed for BUF_IDLE and is given back: an idle device holds
+/// none.
+#[derive(Default)]
+struct BufPool {
+    /// Free buffers; the last one was used last.
+    free: RefCell<Vec<Buf>>,
+    /// The fewest free since the last trim: as many were not used since.
+    unused: std::cell::Cell<usize>,
+}
+
+impl BufPool {
+    fn take(&self) -> Option<Buf> {
+        let mut free = self.free.borrow_mut();
+        let buf = free.pop();
+        self.unused.set(self.unused.get().min(free.len()));
+        buf.or_else(Buf::new)
+    }
+
+    fn put(&self, buf: Buf) {
+        self.free.borrow_mut().push(buf);
+    }
+
+    /// Gives back the buffers not used since the last trim, the ones
+    /// used longest ago (at the front).
+    fn trim(&self) {
+        let mut free = self.free.borrow_mut();
+        let unused = self.unused.get().min(free.len());
+        free.drain(..unused);
+        self.unused.set(free.len());
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.free.borrow().len()
+    }
+}
+
+/// Trims the device's buffers every BUF_IDLE, until it is aborted.
+async fn trim_bufs(io: &IoCtx) {
+    loop {
+        match ops::sleep(BUF_IDLE) {
+            Ok(sleep) => {
+                if sleep.await.is_err() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+        io.bufs.trim();
     }
 }
 
@@ -1120,6 +1360,39 @@ mod tests {
         assert!(drained(&held, Duration::from_secs(10)));
         answered.join().unwrap();
         drop(one);
+    }
+
+    #[test]
+    fn an_idle_device_gives_its_buffers_back() {
+        let pool = BufPool::default();
+        // A burst of three requests at once.
+        let mut bufs: Vec<Buf> = (0..3).map(|_| pool.take().unwrap()).collect();
+        for buf in &mut bufs {
+            let slice = buf.as_mut_slice();
+            assert_eq!(slice.len(), MAX_IO_BYTES as usize);
+            slice[0] = 1;
+            slice[slice.len() - 1] = 1;
+        }
+        let hot = bufs[2].ptr;
+        bufs.drain(..).for_each(|buf| pool.put(buf));
+        assert_eq!(pool.len(), 3);
+        // The burst's period: all three were used.
+        pool.trim();
+        assert_eq!(pool.len(), 3);
+        // One request at a time: one buffer, the one used last.
+        for _ in 0..10 {
+            let buf = pool.take().unwrap();
+            assert_eq!(buf.ptr, hot);
+            pool.put(buf);
+        }
+        pool.trim();
+        assert_eq!(pool.len(), 1, "the two not used are given back");
+        assert_eq!(pool.take().map(|buf| buf.ptr), Some(hot));
+        pool.trim();
+        assert_eq!(pool.len(), 0, "taken, and not put back");
+        // Idle: nothing is held.
+        pool.trim();
+        assert_eq!(pool.len(), 0);
     }
 
     fn answer(tx: &mpsc::Sender<(Hash, bool)>, efd: &Arc<OwnedFd>, hash: Hash) -> Answer {

@@ -23,8 +23,6 @@ KillMode=process
 # stops. It belongs on a filesystem of its own, preferably XFS.
 StateDirectory=feos/disk
 StateDirectoryMode=0700
-# Every device locks its I/O buffers in memory.
-LimitMEMLOCK=infinity
 LimitNOFILE=1048576
 TasksMax=infinity
 # While diskd is down, every pod's disk waits.
