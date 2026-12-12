@@ -21,6 +21,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -68,6 +69,10 @@ enum Msg {
     Touch {
         hash: Hash,
     },
+    /// Touches, in the order they happened.
+    TouchAll {
+        hashes: Vec<Hash>,
+    },
     Remove {
         hash: Hash,
     },
@@ -112,6 +117,9 @@ pub type Refill = std::sync::Arc<dyn Fn(&Hash, u32) -> Result<Vec<u8>> + Send + 
 
 pub struct Cache {
     root: PathBuf, // state dir; chunks under root/cache, staging under root/staging
+    /// `root/cache`, open, for [`Cache::open_chunk`]: a chunk's path from
+    /// it is two names long, whatever the state directory's.
+    dir_fd: OwnedFd,
     budget: u64,
     tx: mpsc::Sender<Msg>,
     actor: Option<JoinHandle<CacheStats>>,
@@ -173,6 +181,7 @@ impl Cache {
             lru.insert(hash, len);
         }
 
+        let dir_fd = fs::File::open(&cache_dir)?.into();
         let (tx, rx) = mpsc::channel::<Msg>();
         let actor_root = cache_dir.clone();
         let actor = std::thread::Builder::new()
@@ -182,6 +191,7 @@ impl Cache {
 
         Ok(Cache {
             root: root.to_path_buf(),
+            dir_fd,
             budget: budget_bytes,
             tx,
             actor: Some(actor),
@@ -225,6 +235,33 @@ impl Cache {
 
     pub fn chunk_path(&self, hash: &Hash) -> PathBuf {
         self.dir().join(chunk::cache_rel_path(hash))
+    }
+
+    /// Opens the chunk's file for reading, relative to the cache's
+    /// directory (`openat`): the request path's open, which walks two
+    /// names instead of the state directory's whole path. `NotFound` when
+    /// the chunk is not in the cache.
+    pub fn open_chunk(&self, hash: &Hash) -> io::Result<fs::File> {
+        // "<hh>/<hex>\0", without an allocation.
+        let hex = hash.to_hex();
+        let mut path = [0u8; 2 + 1 + 64 + 1];
+        path[..2].copy_from_slice(&hex.as_bytes()[..2]);
+        path[2] = b'/';
+        path[3..67].copy_from_slice(hex.as_bytes());
+        // SAFETY: `path` is NUL-terminated and outlives the call; `dir_fd`
+        // is open as long as `self`.
+        let fd = unsafe {
+            libc::openat(
+                self.dir_fd.as_raw_fd(),
+                path.as_ptr() as *const libc::c_char,
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a fresh fd that nothing else owns.
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
     }
 
     /// Filesystem truth — does the chunk file exist right now?
@@ -321,6 +358,15 @@ impl Cache {
     /// Note an access (read hit) for LRU purposes.
     pub fn touch(&self, hash: &Hash) {
         let _ = self.tx.send(Msg::Touch { hash: *hash });
+    }
+
+    /// Note accesses, in the order they happened, with one message: a
+    /// reader that gathers its touches wakes the budget actor once for
+    /// them, not once a read.
+    pub fn touch_all(&self, hashes: Vec<Hash>) {
+        if !hashes.is_empty() {
+            let _ = self.tx.send(Msg::TouchAll { hashes });
+        }
     }
 
     /// Drop a specific chunk from the LRU knowledge (used by GC after it
@@ -582,6 +628,13 @@ fn actor_loop(
                     b.lru.insert(hash, len);
                 }
             }
+            Msg::TouchAll { hashes } => {
+                for hash in hashes {
+                    if let Some(len) = b.lru.remove(&hash) {
+                        b.lru.insert(hash, len);
+                    }
+                }
+            }
             Msg::Remove { hash } => {
                 if let Some(len) = b.lru.remove(&hash) {
                     b.bytes = b.bytes.saturating_sub(len);
@@ -724,6 +777,36 @@ mod tests {
 
     fn three_chunks(dir: &Path) -> Cache {
         Cache::open(dir, 3 * LEN as u64).unwrap()
+    }
+
+    #[test]
+    fn touches_sent_together_keep_their_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = three_chunks(dir.path());
+        let h: Vec<Hash> = (0..3).map(|i| admit(&cache, i)).collect();
+        // The oldest two, touched together: the third is the oldest now.
+        cache.touch_all(vec![h[0], h[1]]);
+        admit(&cache, 3);
+        settled(&cache);
+        assert!(cache.contains(&h[0]) && cache.contains(&h[1]));
+        assert!(!cache.contains(&h[2]), "the untouched one is evicted");
+        // In their order: h[0] is older than h[1] and goes first.
+        admit(&cache, 4);
+        settled(&cache);
+        assert!(!cache.contains(&h[0]) && cache.contains(&h[1]));
+    }
+
+    #[test]
+    fn a_chunk_opens_by_its_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = three_chunks(dir.path());
+        let h = admit(&cache, 7);
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut cache.open_chunk(&h).unwrap(), &mut got).unwrap();
+        assert_eq!(got, data(7));
+        let absent = chunk::hash(b"not in the cache");
+        let e = cache.open_chunk(&absent).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

@@ -99,10 +99,27 @@ pub type SealHook<'a> = dyn FnMut(SealStep) -> Result<()> + 'a;
 /// Walk the allocated extents of `f`. Returns byte ranges [start, end),
 /// clamped to `len`.
 pub fn data_extents(f: &fs::File, len: u64) -> io::Result<Vec<(u64, u64)>> {
-    let fd = std::os::unix::io::AsRawFd::as_raw_fd(f);
     let mut out = Vec::new();
-    let mut pos = 0u64;
-    while pos < len {
+    data_extents_in(f, 0, len, &mut out)?;
+    Ok(out)
+}
+
+/// Walk the allocated extents of `f` within [start, end) only, into `out`
+/// (cleared first): byte ranges [start, end), clamped to the range. Its
+/// cost is that of the extents in the range, not of the whole file: a
+/// read asks for its own range.
+pub fn data_extents_in(
+    f: &fs::File,
+    start: u64,
+    end: u64,
+    out: &mut Vec<(u64, u64)>,
+) -> io::Result<()> {
+    let fd = std::os::unix::io::AsRawFd::as_raw_fd(f);
+    out.clear();
+    let mut pos = start;
+    while pos < end {
+        // SAFETY: lseek on an fd `f` holds open; it moves only the file
+        // position, which no caller reads from.
         let data = unsafe { libc::lseek(fd, pos as libc::off_t, libc::SEEK_DATA) };
         if data < 0 {
             let e = io::Error::last_os_error();
@@ -112,18 +129,19 @@ pub fn data_extents(f: &fs::File, len: u64) -> io::Result<Vec<(u64, u64)>> {
             return Err(e);
         }
         let data = data as u64;
-        if data >= len {
+        if data >= end {
             break;
         }
+        // SAFETY: as above.
         let hole = unsafe { libc::lseek(fd, data as libc::off_t, libc::SEEK_HOLE) };
         if hole < 0 {
             return Err(io::Error::last_os_error());
         }
-        let end = (hole as u64).min(len);
-        out.push((data, end));
-        pos = end;
+        let stop = (hole as u64).min(end);
+        out.push((data, stop));
+        pos = stop;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Resolve which parent chunk (if any) provides bytes for chunk `offset`.
@@ -639,6 +657,45 @@ mod tests {
 
     const CHUNK: u32 = 64 * 1024;
     const SIZE: u64 = 16 * CHUNK as u64;
+
+    #[test]
+    fn a_range_walks_the_extents_within_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("top.img");
+        let f = fs::File::create(&p).unwrap();
+        f.set_len(SIZE).unwrap();
+        // Blocks of data at 64 KiB, 72 KiB and 192 KiB … 200 KiB.
+        for off in [64u64 << 10, 72 << 10, 192 << 10, 196 << 10] {
+            f.write_all_at(&[1u8; 4096], off).unwrap();
+        }
+        let f = fs::File::open(&p).unwrap();
+        let all = data_extents(&f, SIZE).unwrap();
+        let mut out = vec![(1, 2)];
+        for (start, end) in [
+            (0, SIZE),
+            (0, 4096),
+            (64 << 10, 68 << 10),
+            (66 << 10, 194 << 10),
+            (68 << 10, 72 << 10),
+            (100 << 10, 101 << 10),
+            (199 << 10, SIZE),
+        ] {
+            data_extents_in(&f, start, end, &mut out).unwrap();
+            // What the whole file's walk finds there, clamped to the range.
+            let want: Vec<(u64, u64)> = all
+                .iter()
+                .filter_map(|&(s, e)| {
+                    let (s, e) = (s.max(start), e.min(end));
+                    (s < e).then_some((s, e))
+                })
+                .collect();
+            assert_eq!(out, want, "range {start}..{end}");
+        }
+        data_extents_in(&f, 64 << 10, 68 << 10, &mut out).unwrap();
+        assert_eq!(out, vec![(64 << 10, 68 << 10)]);
+        data_extents_in(&f, 100 << 10, 101 << 10, &mut out).unwrap();
+        assert!(out.is_empty());
+    }
 
     /// A stopped disk: an L0 with data in its first chunk, and a top that
     /// wrote into that chunk and filled `chunks` more, each differently.
