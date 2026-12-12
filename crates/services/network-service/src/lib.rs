@@ -23,8 +23,8 @@ pub use group::{check_id, Protocol};
 pub use name_service::NameTables;
 pub use names::check_table_id;
 pub use policy::{
-    compile, delta, AddressRange, AddressSet, Allow, Delta, Pod, PodPolicy, Policy, SetChange,
-    DENY4, DENY6, INTERNET4, INTERNET6,
+    compile, delta, AddressRange, AddressSet, Allow, Delta, Pod, PodPolicy, PodsChange, Policy,
+    SetChange, DENY4, DENY6, INTERNET4, INTERNET6,
 };
 pub use prefix::{Family, Prefix};
 pub use registry::always_denied;

@@ -159,14 +159,46 @@ pub struct Allow {
     pub family: Family,
 }
 
-/// How the sets of one policy become those of the next.
+/// How one policy becomes the next.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta {
     /// Only elements of sets change, set by set; nothing at all if empty.
     Elements(BTreeMap<String, SetChange>),
-    /// Rules, pods or the sets themselves changed: the table is replaced
-    /// whole.
+    /// Pods come and go, each as a whole, and with them the sets that only
+    /// they look up; the pods that stay are as they were, and elements of
+    /// the sets that stay change as with [`Delta::Elements`].
+    Pods(Box<PodsChange>),
+    /// The rules of a pod that stays, or a set's family, changed: the table
+    /// is replaced whole.
     Replace,
+}
+
+/// Pods that come and go, see [`Delta::Pods`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PodsChange {
+    /// The pods of the new policy that the old one does not have, by ID.
+    pub added: Vec<PodPolicy>,
+    /// The pods of the old policy that the new one does not have, by ID.
+    pub removed: Vec<PodPolicy>,
+    /// The sets that only the new policy has, which only pods added look
+    /// up.
+    pub new_sets: BTreeMap<String, AddressSet>,
+    /// The sets that only the old policy has, which only pods removed
+    /// looked up.
+    pub gone_sets: Vec<String>,
+    /// The elements of the sets both have.
+    pub elements: BTreeMap<String, SetChange>,
+}
+
+impl PodsChange {
+    /// Whether nothing changes.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.new_sets.is_empty()
+            && self.gone_sets.is_empty()
+            && self.elements.is_empty()
+    }
 }
 
 /// The elements of a set to remove and to add, in one batch, removals
@@ -408,37 +440,89 @@ fn merge_ports(mut ports: Vec<(u16, u16)>) -> Vec<(u16, u16)> {
     merged
 }
 
-/// What changes from `old` to `new`: elements of sets, or everything.
+/// What changes from `old` to `new`: elements of sets, pods that come and
+/// go, or everything. Pods are told apart by their TAP devices, which
+/// their chains are named after.
 pub fn delta(old: &Policy, new: &Policy) -> Delta {
-    if old.pods != new.pods || !old.sets.keys().eq(new.sets.keys()) {
+    let (Some(before), Some(after)) = (by_tap(old), by_tap(new)) else {
+        // Two pods with one TAP: the table says what it says.
         return Delta::Replace;
+    };
+    let mut added = Vec::new();
+    for (tap, pod) in &after {
+        match before.get(tap) {
+            None => added.push((*pod).clone()),
+            Some(was) if was == pod => {}
+            Some(_) => return Delta::Replace,
+        }
     }
-    let mut changes = BTreeMap::new();
-    for (name, after) in &new.sets {
-        let Some(before) = old.sets.get(name) else {
-            return Delta::Replace;
-        };
-        if before.family != after.family {
+    let removed: Vec<PodPolicy> = before
+        .iter()
+        .filter(|(tap, _)| !after.contains_key(*tap))
+        .map(|(_, pod)| (*pod).clone())
+        .collect();
+
+    let mut elements = BTreeMap::new();
+    let mut new_sets = BTreeMap::new();
+    for (name, set) in &new.sets {
+        match old.sets.get(name) {
+            None => {
+                new_sets.insert(name.clone(), set.clone());
+            }
+            Some(was) if was.family != set.family => return Delta::Replace,
+            Some(was) if was == set => {}
+            Some(was) => {
+                elements.insert(name.clone(), set_change(was, set));
+            }
+        }
+    }
+    let gone_sets: Vec<String> = old
+        .sets
+        .keys()
+        .filter(|name| !new.sets.contains_key(*name))
+        .cloned()
+        .collect();
+    if added.is_empty() && removed.is_empty() {
+        // Sets come and go with the pods that look them up alone.
+        if !new_sets.is_empty() || !gone_sets.is_empty() {
             return Delta::Replace;
         }
-        if before == after {
-            continue;
-        }
-        let numbers = |set: &AddressSet| -> BTreeSet<Range> {
-            set.ranges.iter().map(AddressRange::numbers).collect()
-        };
-        let family = after.family;
-        let (before, after) = (numbers(before), numbers(after));
-        let range = |&range: &Range| AddressRange::new(family, range);
-        changes.insert(
-            name.clone(),
-            SetChange {
-                remove: before.difference(&after).map(range).collect(),
-                add: after.difference(&before).map(range).collect(),
-            },
-        );
+        return Delta::Elements(elements);
     }
-    Delta::Elements(changes)
+    // The pods that stay look up the same sets as before, and every set
+    // but the fixed ones is a pod's: one that comes is looked up by pods
+    // added alone, one that goes was by pods removed alone.
+    Delta::Pods(Box::new(PodsChange {
+        added,
+        removed,
+        new_sets,
+        gone_sets,
+        elements,
+    }))
+}
+
+/// The pods of a policy by their TAPs; None if two have one.
+fn by_tap(policy: &Policy) -> Option<BTreeMap<&str, &PodPolicy>> {
+    let pods: BTreeMap<&str, &PodPolicy> = policy
+        .pods
+        .iter()
+        .map(|pod| (pod.tap.as_str(), pod))
+        .collect();
+    (pods.len() == policy.pods.len()).then_some(pods)
+}
+
+/// The elements to remove from a set and to add to it, whole ranges.
+fn set_change(before: &AddressSet, after: &AddressSet) -> SetChange {
+    let numbers = |set: &AddressSet| -> BTreeSet<Range> {
+        set.ranges.iter().map(AddressRange::numbers).collect()
+    };
+    let family = after.family;
+    let (before, after) = (numbers(before), numbers(after));
+    let range = |&range: &Range| AddressRange::new(family, range);
+    SetChange {
+        remove: before.difference(&after).map(range).collect(),
+        add: after.difference(&before).map(range).collect(),
+    }
 }
 
 #[cfg(test)]
@@ -1021,6 +1105,80 @@ mod tests {
     }
 
     #[test]
+    fn pods_come_and_go_with_the_sets_they_alone_look_up() {
+        let web = vec![
+            ingress(proto::Protocol::Tcp, &[80], peer_group("lb")),
+            egress(proto::Protocol::Tcp, &[443], block("0.0.0.0/0", &[])),
+        ];
+        let db = vec![egress(proto::Protocol::Any, &[], block("2a00::/16", &[]))];
+        let groups = store(vec![
+            group("web", web, &[]),
+            group("db", db, &[]),
+            group("lb", vec![], &["2a00:2::5"]),
+        ]);
+        let before = compile_with(&groups, &[pod(1, &["web"]), pod(2, &[])]);
+
+        // A pod of the default group comes: no set with it.
+        let more = compile_with(&groups, &[pod(1, &["web"]), pod(2, &[]), pod(3, &[])]);
+        let Delta::Pods(change) = delta(&before, &more) else {
+            panic!("not a change of pods");
+        };
+        assert_eq!(change.added, [more.pods[2].clone()]);
+        assert!(change.removed.is_empty() && change.new_sets.is_empty());
+        assert!(change.gone_sets.is_empty() && change.elements.is_empty());
+
+        // The web pod goes, and the sets only it looked up; a db pod comes
+        // with its own; lb gains a member meanwhile.
+        let mut groups2 = groups.clone();
+        if let Some(lb) = groups2.get_mut("lb") {
+            lb.members.push("2a00:2::9".to_string());
+        }
+        let after = compile_with(&groups2, &[pod(2, &[]), pod(4, &["db"])]);
+        let Delta::Pods(change) = delta(&before, &after) else {
+            panic!("not a change of pods");
+        };
+        assert_eq!(change.added, [after.pods[1].clone()]);
+        assert_eq!(change.removed, [before.pods[0].clone()]);
+        let new_sets: Vec<&String> = change.new_sets.keys().collect();
+        assert_eq!(new_sets, [&after.pods[1].egress[0].peer]);
+        let mut gone: Vec<&String> = before.pods[0]
+            .ingress
+            .iter()
+            .chain(&before.pods[0].egress)
+            .map(|allow| &allow.peer)
+            .collect();
+        gone.sort();
+        assert_eq!(change.gone_sets.iter().collect::<Vec<_>>(), gone);
+        assert!(change.elements.is_empty(), "g-lb goes, it does not change");
+
+        // Back: the reverse.
+        let Delta::Pods(back) = delta(&after, &before) else {
+            panic!("not a change of pods");
+        };
+        assert_eq!(back.added, change.removed);
+        assert_eq!(back.removed, change.added);
+        assert_eq!(back.new_sets.keys().collect::<Vec<_>>(), gone);
+
+        // A pod comes while a set that stays gains a member.
+        let joined = compile_with(&groups2, &[pod(1, &["web"]), pod(2, &[]), pod(3, &[])]);
+        let Delta::Pods(change) = delta(&before, &joined) else {
+            panic!("not a change of pods");
+        };
+        assert_eq!(change.elements.keys().collect::<Vec<_>>(), ["g-lb"]);
+        assert_eq!(
+            change.elements["g-lb"].add,
+            [range6("2a00:2::9", "2a00:2::9")]
+        );
+
+        // All go.
+        let Delta::Pods(change) = delta(&before, &compile_with(&groups, &[])) else {
+            panic!("not a change of pods");
+        };
+        assert_eq!(change.removed.len(), 2);
+        assert!(!change.is_empty());
+    }
+
+    #[test]
     fn other_changes_replace_the_table() {
         let rules = vec![ingress(proto::Protocol::Tcp, &[80], block("::/0", &[]))];
         let groups = store(vec![group("web", rules, &[])]);
@@ -1054,10 +1212,9 @@ mod tests {
         }
 
         for (pods, why) in [
-            (vec![pod(1, &["web"]), pod(2, &[])], "a pod more"),
-            (vec![], "no pods"),
             (vec![pod(1, &["web", "db"])], "a missing group"),
             (vec![pod(1, &[])], "the default group"),
+            (vec![pod(1, &["web"]), pod(1, &[])], "two pods with one TAP"),
         ] {
             assert_eq!(
                 delta(&before, &compile_with(&groups, &pods)),

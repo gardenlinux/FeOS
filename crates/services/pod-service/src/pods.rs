@@ -93,7 +93,7 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{broadcast, watch, OwnedMutexGuard};
 use tokio::task::{AbortHandle, JoinError};
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{interval_at, sleep, timeout, Instant, MissedTickBehavior};
 use tokio_stream::{Stream, StreamExt};
 use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
@@ -3202,12 +3202,12 @@ impl Pods {
         self.inner.network.attach(&self.info(pod_id)?).await
     }
 
-    /// Writes the pods' rules for the pods there are, and tells the pods'
-    /// feos-authn what they may not dial, as the rules found the node's
-    /// addresses and the mesh's peers.
+    /// Writes the pods' rules for the pods there are when the write's turn
+    /// comes (`Network::apply`), and tells the pods' feos-authn what they
+    /// may not dial, as the rules found the node's addresses and the
+    /// mesh's peers.
     async fn apply_network(&self) -> io::Result<()> {
-        let pods = self.list();
-        let applied = self.inner.network.apply(&pods).await;
+        let applied = self.inner.network.apply(|| self.list()).await;
         if let Some(deny) = self.inner.network.authn_deny_prefixes() {
             self.inner.authn.set_deny_prefixes(deny);
         }
@@ -3215,12 +3215,15 @@ impl Pods {
     }
 
     /// Writes the pods' rules again whenever the security groups or the
-    /// mesh's peers change, and every so often.
+    /// mesh's peers change, and every so often the table whole.
     fn follow_security_groups(&self) {
         let pods = self.clone();
         let mut changes = self.inner.network.groups().subscribe();
         let mut peers = self.inner.network.subscribe_mesh();
         tokio::spawn(async move {
+            // Whatever changes meanwhile, which does not put it off.
+            let mut whole = interval_at(Instant::now() + REFRESH, REFRESH);
+            whole.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     changed = changes.changed() => {
@@ -3233,7 +3236,7 @@ impl Pods {
                             return;
                         }
                     }
-                    _ = sleep(REFRESH) => {}
+                    _ = whole.tick() => pods.inner.network.resync(),
                 }
                 if let Err(e) = pods.apply_network().await {
                     warn!("Pods: Failed to set the pods' rules: {e}");
