@@ -426,6 +426,7 @@ async fn serve(
     let fetch = FetchBridge::spawn(&ctx, FETCH_DEADLINE);
     let _ = ctx.shared.wake.set(fetch.eventfd.clone());
     let io = Rc::new(IoCtx {
+        top: top_file,
         zero_fd: open_zero(&ctx.state_dir)?,
         pending: RefCell::new(HashMap::new()),
         resp: RefCell::new(fetch.resp_rx.take().ok_or("fetch resp taken")?),
@@ -534,6 +535,9 @@ enum FetchState {
 
 struct IoCtx {
     ctx: DeviceCtx,
+    /// The top, open for the device's life: registered as fixed file 1,
+    /// and walked for its extents by reads (`read_io`).
+    top: Option<fs::File>,
     zero_fd: fs::File,
     /// hash → fetch state. RefCell: single-threaded queue runtime —
     /// device-local, not shared mutation.
@@ -829,24 +833,15 @@ async fn read_io(io: &Rc<IoCtx>, off: u64, buf: &mut [u8]) -> i32 {
     let bytes = end - off;
 
     // The top's block-granular data extents override the chain (holes
-    // inherit). Split the request into top-covered and chain spans.
-    let top_ranges: Vec<(u64, u64)> = match &io.ctx.top {
-        Some(p) => match fs::File::open(p) {
-            Ok(f) => match disk_store::seal::data_extents(&f, logical) {
-                Ok(extents) => extents
-                    .into_iter()
-                    .filter_map(|(s, e)| {
-                        let s = s.max(off);
-                        let e = e.min(end);
-                        (s < e).then_some((s, e))
-                    })
-                    .collect(),
-                Err(_) => return -libc::EIO,
-            },
-            Err(_) => return -libc::EIO,
-        },
-        None => Vec::new(),
-    };
+    // inherit). Split the request into top-covered and chain spans. Only
+    // the request's range is walked: a walk of the whole top costs a read
+    // as many seeks as the top has extents.
+    let mut top_ranges: Vec<(u64, u64)> = Vec::new();
+    if let Some(top) = &io.top
+        && disk_store::seal::data_extents_in(top, off, end, &mut top_ranges).is_err()
+    {
+        return -libc::EIO;
+    }
 
     enum Src {
         Top,
@@ -881,22 +876,13 @@ async fn read_io(io: &Rc<IoCtx>, off: u64, buf: &mut [u8]) -> i32 {
 }
 
 async fn read_top(io: &Rc<IoCtx>, off: u64, buf: &mut [u8]) -> i32 {
-    let Some(top) = &io.ctx.top else {
+    if io.top.is_none() {
         return -libc::EIO;
-    };
-    let Ok(f) = fs::File::open(top) else {
-        return -libc::EIO;
-    };
-    // SAFETY: `buf` is this tag's registered queue-slot buffer; it
-    // outlives the await and is not used concurrently.
-    match unsafe {
-        ops::read_at_raw(
-            TgtFd::Raw(f.as_raw_fd()),
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            off,
-        )
-    } {
+    }
+    // The top fd is registered as fixed file 1 whenever a top exists.
+    // SAFETY: `buf` is this request's buffer; it outlives the await and
+    // is not used concurrently.
+    match unsafe { ops::read_at_raw(TgtFd::Fixed(1), buf.as_mut_ptr(), buf.len() as u32, off) } {
         Ok(fut) => fut.await,
         Err(_) => -libc::EIO,
     }
@@ -1132,15 +1118,13 @@ async fn zero_write_io(io: &Rc<IoCtx>, off: u64, buf: &mut [u8], len: usize) -> 
 async fn flush_io(io: &Rc<IoCtx>) -> i32 {
     // The mutable top is the only runtime-writable file; a read-only
     // chain has nothing to flush.
-    match &io.ctx.top {
-        Some(p) => match fs::File::open(p) {
-            Ok(f) => match ops::fsync(TgtFd::Raw(f.as_raw_fd()), true) {
-                Ok(fut) => fut.await,
-                Err(_) => -libc::EIO,
-            },
-            Err(_) => -libc::EIO,
-        },
-        None => 0,
+    if io.top.is_none() {
+        return 0;
+    }
+    // The top fd is registered as fixed file 1 whenever a top exists.
+    match ops::fsync(TgtFd::Fixed(1), true) {
+        Ok(fut) => fut.await,
+        Err(_) => -libc::EIO,
     }
 }
 

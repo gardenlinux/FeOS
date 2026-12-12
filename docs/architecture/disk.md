@@ -74,6 +74,9 @@ top      a sparse file: what the pod wrote since
   them with `EIO`, so that none waits on and the device can stop. A fetch
   is answered within 4 minutes, as a failure if the object store did not
   answer by then, and also when its task fails without an answer.
+  A read looks for the top's data only within its own range
+  (`SEEK_DATA`, `SEEK_HOLE`), so that its cost does not grow with the
+  top's extents. A device keeps its top open.
   Writes go to the top. Discards and write-zeroes write zeroes into the
   top.
 - Layers are cut into 64 KiB chunks (memory layers into 256 KiB ones),
