@@ -1514,3 +1514,44 @@ func TestTrafficRecordsStayQuiet(t *testing.T) {
 		t.Fatalf("a record %v, or %v; want the stream open until its caller's end", rec, err)
 	}
 }
+
+// With CreateDelay a CreatePod answers after it, the pod PENDING
+// meanwhile, as a loaded feosd's answers once the pods' network rules hold
+// the new pod.
+func TestCreateDelay(t *testing.T) {
+	e := newEnv(t)
+	in := e.instance("i1", caIss)
+	const delay = 300 * time.Millisecond
+	e.start("n1", in, func(c *Config) { c.CreateDelay = delay })
+	pc := pods(t, in, "n1")
+	id := podid.Mint()
+	done := make(chan error, 1)
+	begin := time.Now()
+	go func() {
+		_, err := create(t, pc, id.String(), sandboxSpec(id, "1"))
+		done <- err
+	}()
+	waitState(t, pc, id.String(), podv1.PodState_POD_STATE_PENDING)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(begin); took < delay {
+		t.Fatalf("the create took %v, want at least %v", took, delay)
+	}
+	waitState(t, pc, id.String(), podv1.PodState_POD_STATE_RUNNING)
+}
+
+// With FailBringUps 1 every bring-up fails.
+func TestFailBringUps(t *testing.T) {
+	e := newEnv(t)
+	in := e.instance("i1", caIss)
+	e.start("n1", in, func(c *Config) { c.FailBringUps = 1 })
+	pc := pods(t, in, "n1")
+	id := podid.Mint()
+	if _, err := create(t, pc, id.String(), sandboxSpec(id, "1")); err != nil {
+		t.Fatal(err)
+	}
+	if info := waitState(t, pc, id.String(), podv1.PodState_POD_STATE_FAILED); !strings.Contains(info.Reason, "TAP device") {
+		t.Fatalf("failed with %q", info.Reason)
+	}
+}

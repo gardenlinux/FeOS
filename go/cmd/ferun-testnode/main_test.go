@@ -53,12 +53,13 @@ func TestParse(t *testing.T) {
 		t.Fatalf("FERUN_TESTNODE_FAKE_EXEC: %v, %v", cfg.FakeExec, err)
 	}
 	cfg, level, err = parse([]string{"--name", "from-flag", "--disk", "512", "--log-level", "debug", "--abort-on-cancel",
-		"--mesh-endpoint", "10.0.0.9:51820", "--delete-running-delay", "10s"}, func(k string) string { return env[k] })
+		"--mesh-endpoint", "10.0.0.9:51820", "--delete-running-delay", "10s", "--create-delay", "2s", "--fail-bring-ups", "0.02"},
+		func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.DeleteRunningDelay != 10*time.Second {
-		t.Fatalf("delete running delay %v", cfg.DeleteRunningDelay)
+	if cfg.DeleteRunningDelay != 10*time.Second || cfg.CreateDelay != 2*time.Second || cfg.FailBringUps != 0.02 {
+		t.Fatalf("delete running delay %v, create delay %v, failed bring-ups %v", cfg.DeleteRunningDelay, cfg.CreateDelay, cfg.FailBringUps)
 	}
 	if cfg.Name != "from-flag" || cfg.ServerName != "ferun.example.test" || cfg.TrustDomain != "feos.local" ||
 		!slices.Equal(cfg.Addrs, []string{"10.0.0.1:7443", "10.0.0.2:7443"}) || cfg.MemoryBytes != 8<<30 || cfg.DiskBytes != 512 ||
@@ -66,7 +67,7 @@ func TestParse(t *testing.T) {
 		level != slog.LevelDebug {
 		t.Fatalf("config %+v, level %v", cfg, level)
 	}
-	for _, bad := range [][]string{{"--memory", "lots"}, {"--log-level", "loud"}, {"extra"}, {"--pending-delay", "soon"}} {
+	for _, bad := range [][]string{{"--memory", "lots"}, {"--log-level", "loud"}, {"extra"}, {"--pending-delay", "soon"}, {"--fail-bring-ups", "2"}} {
 		if _, _, err := parse(bad, func(string) string { return "" }); err == nil {
 			t.Errorf("%v passed", bad)
 		}

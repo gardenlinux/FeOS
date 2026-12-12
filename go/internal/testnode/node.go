@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -71,6 +72,18 @@ type Config struct {
 	// adds to the script's delay of DeletePod (Script.SetDelay) and is
 	// cut where that one is.
 	DeleteRunningDelay time.Duration
+	// CreateDelay is how long a CreatePod takes before it answers, after
+	// the pod is recorded (PENDING) and before its bring-up begins, as
+	// feosd answers once the pods' network rules, written one at a time for
+	// all pods of the node, hold the new pod: seconds on a loaded node. It
+	// is the script's delay of CreatePod (Script.SetDelay), which may
+	// change it.
+	CreateDelay time.Duration
+	// FailBringUps is the share of bring-ups that fail (POD_STATE_FAILED),
+	// each at random, as a few of a loaded feosd's did (Firecracker could
+	// not open its TAP device); 0: none. A script's bring-up
+	// (Script.SetBringUp) replaces it.
+	FailBringUps float64
 	// AbortOnCancel makes mutating PodService calls stop where today's
 	// feosd does when their request is cancelled (a cancelled RestorePod
 	// leaves the pod PENDING without a bring-up, a cancelled SuspendPod
@@ -285,6 +298,15 @@ func New(cfg Config) (*Node, error) {
 	n.script = newScript(n)
 	for port, addr := range cfg.PortAddrs {
 		n.script.SetPortAddr(port, addr)
+	}
+	n.script.SetDelay(podv1.PodService_CreatePod_FullMethodName, cfg.CreateDelay)
+	if p := cfg.FailBringUps; p > 0 {
+		n.script.SetBringUp(func(context.Context, podid.ID) error {
+			if rand.Float64() < p {
+				return errors.New("scripted: the microVM could not open its TAP device: Resource busy")
+			}
+			return nil
+		})
 	}
 	n.pods = newPodService(n)
 	n.watch = newWatchService(n)
