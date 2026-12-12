@@ -28,12 +28,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	podv1 "github.com/gardenlinux/feos/go/gen/feos/pod/v1"
@@ -164,6 +166,9 @@ type activity struct {
 	// finalized is the sandbox whose finalizer the reconciler removed: a
 	// pass on a cache that still shows it is stale, and does nothing.
 	finalized types.UID
+	// wrote is the resourceVersion of the reconciler's last write of it:
+	// a cache that shows it older is behind (behind).
+	wrote uint64
 	// retryAt is when the new pod after a failed start may be created;
 	// failedPod is the failed pod's ID, failedReason why (retryStart).
 	retryAt                 time.Time
@@ -210,7 +215,13 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&sandboxv1.Sandbox{}).
 		WatchesRawSource(source.Channel(r.events, &handler.EnqueueRequestForObject{})).
-		WithOptions(controller.Options{MaxConcurrentReconciles: r.workers()}).
+		WithOptions(controller.Options{MaxConcurrentReconciles: r.workers(),
+			// Per sandbox, as controller-runtime's default, without its
+			// bucket of 10 a second for all sandboxes after a burst of 100:
+			// errors that come in bulk (an API server that refuses writes
+			// for a while) would otherwise hold every sandbox's retry
+			// behind the others'.
+			RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](5*time.Millisecond, 1000*time.Second)}).
 		Complete(r)
 }
 
@@ -303,9 +314,58 @@ func (r *Reconciler) lastActive(s *sandboxv1.Sandbox) *metav1.Time {
 // resync is how often a sandbox is looked at without news.
 const resync = 15 * time.Second
 
+// staleLook is when a pass put off because the cache did not hold the
+// reconciler's own last write of the sandbox looks again, should the
+// write's event not bring the sandbox back before; conflictLook the same
+// for a pass whose write conflicted with a newer version.
+const (
+	staleLook    = time.Second
+	conflictLook = time.Second
+)
+
 // Reconcile brings a sandbox one step towards what its spec, its idle
-// times and its calls ask.
+// times and its calls ask. A pass whose write conflicted with a newer
+// version of the sandbox is tried again, without an error: the newer
+// version's event brings it back, or conflictLook.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	res, err := r.pass(ctx, req)
+	if apierrors.IsConflict(err) {
+		metrics.Conflicts.Inc()
+		r.Log.Debug("sandbox written on a version that is no longer the API's: tried again", "namespace", req.Namespace,
+			"name", req.Name, "err", err)
+		return ctrl.Result{RequeueAfter: conflictLook}, nil
+	}
+	return res, err
+}
+
+// wrote notes the resourceVersion of the reconciler's own write of s.
+func (r *Reconciler) wrote(s *sandboxv1.Sandbox) {
+	n, ok := parseRV(s.ResourceVersion)
+	if !ok {
+		return
+	}
+	a := r.act(client.ObjectKeyFromObject(s))
+	r.mu.Lock()
+	a.wrote = max(a.wrote, n)
+	r.mu.Unlock()
+}
+
+// behind reports whether the cache's s is older than the reconciler's own
+// last write of it. With several workers a sandbox's next pass, brought by
+// its node's answer, often came before the cache held the write of the
+// pass before, and its own write then failed on the conflict.
+func (r *Reconciler) behind(s *sandboxv1.Sandbox) bool {
+	n, ok := parseRV(s.ResourceVersion)
+	if !ok {
+		return false
+	}
+	a := r.act(client.ObjectKeyFromObject(s))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return n < a.wrote
+}
+
+func (r *Reconciler) pass(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	unlock := r.locks.lock(req.NamespacedName)
 	defer unlock()
 	var s sandboxv1.Sandbox
@@ -318,6 +378,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		return ctrl.Result{}, err
 	}
+	if r.behind(&s) {
+		// The write's event brings it back once the cache holds it.
+		metrics.Stale.Inc()
+		return ctrl.Result{RequeueAfter: staleLook}, nil
+	}
 	r.observe(&s)
 	if !s.DeletionTimestamp.IsZero() {
 		return r.finalize(ctx, &s)
@@ -328,6 +393,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err := r.C.Update(ctx, &s); err != nil {
 			return ctrl.Result{}, err
 		}
+		r.wrote(&s)
 		fresh = true
 	}
 	if s.Status.Resolved == nil && !fresh {
@@ -469,6 +535,7 @@ func (r *Reconciler) setStatus(ctx context.Context, s *sandboxv1.Sandbox, f func
 	if err := r.C.Status().Update(ctx, s); err != nil {
 		return err
 	}
+	r.wrote(s)
 	if after := s.Status.Phase; after != before {
 		metrics.Transitions.WithLabelValues(string(after)).Inc()
 		if before == sandboxv1.PhaseRunning {
