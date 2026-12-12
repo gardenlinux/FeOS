@@ -60,6 +60,14 @@ top      a sparse file: what the pod wrote since
   top, and links `<state>/live/<pod>/disk` to `/dev/ublkb<N>`. A device
   has 4 KiB physical and 512 B logical blocks, one queue of depth 128,
   1 MiB requests, a volatile cache (flushes reach diskd) and discard.
+  A request's data is copied through the driver's char device (ublk's
+  user copy) into a buffer the device takes from its own pool while it
+  serves the request; a buffer not used for 5 seconds is given back, so
+  that an idle device holds none. A device that an older diskd started
+  without user copy, recovered, keeps a buffer per tag until it stops.
+  The other way round does not work: a diskd from before user copy
+  would serve a device started with it from buffers the driver does not
+  copy, so a downgrade past it stops the node's disks first.
 - Reads go top first, then down the chain: a chunk is read from the
   cache, fetched from the object store into it when missing, or zero.
   The reads of a chunk share its fetch; a fetch that fails fails each of

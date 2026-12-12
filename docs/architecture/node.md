@@ -1386,8 +1386,7 @@ both units (`Sockets=feosd.socket feosd-http.socket`). A connection while
 `diskd.service` is `Type=notify`: active once diskd serves, its devices
 recovered; `feosd.service` wants it and starts after it. `KillMode=process`
 and the devices' user recovery keep the pods' disks across a restart or
-an upgrade of diskd. `StateDirectory=feos/disk`, `LimitMEMLOCK=infinity`:
-every started device locks its buffers. `/etc/default/diskd`, mode 0600,
+an upgrade of diskd. `StateDirectory=feos/disk`. `/etc/default/diskd`, mode 0600,
 holds `DISKD_ARGS` and the object store's `S3_BUCKET` and `AWS_*`; without
 them pods do not hibernate. The package loads `ublk_drv` when it is
 installed and at every boot, and behaves like `feosd`'s on install,
