@@ -17,6 +17,12 @@
 //     last of it is gone. -delete deletes each sandbox of the load when
 //     the watch sees it Ready (ready) or Paused (paused).
 //
+// The sandboxes' command and size are -command, -cpu and -memory. With
+// -door every sandbox runs a probe twice through the sandbox API once the
+// watch sees it Ready (the first is create until the first process, as
+// startupbench's), and -delete-after deletes a sandbox of the load that
+// long after Ready instead of at once.
+//
 // Then it waits up to -settle for the load to end (every create Ready, or
 // gone when deleted) and writes into -out: sandboxes.csv, one row per
 // sandbox with the instants it sent and saw (unix ns); metrics.jsonl, one
@@ -28,6 +34,7 @@
 //
 //	loadgen -out DIR -image IMAGE [-rates 5,10] [-step 60s] [-delete none|ready|paused] ...
 //	loadgen clean [-ns loadtest]    every sandbox of the namespace gone, finalizers and all, and its events
+//	loadgen node [-interval 1s]     a FeOS node's host, one JSON line a second on stdout (node.go)
 package main
 
 import (
@@ -67,6 +74,8 @@ func main() {
 	var err error
 	if len(os.Args) > 1 && os.Args[1] == "clean" {
 		err = clean(os.Args[2:])
+	} else if len(os.Args) > 1 && os.Args[1] == "node" {
+		err = nodeStats(os.Args[2:])
 	} else {
 		err = run(os.Args[1:])
 	}
@@ -80,12 +89,20 @@ type options struct {
 	kubeconfig, ns, image, prefix, out, metrics, series string
 	pids                                                []string
 
+	command     []string
+	cpu         int
+	memory      string
+	deleteAfter time.Duration
+	door        string
+	token, ca   string
+
 	pop                    int
 	popRate                float64
 	popPhase               string
 	popPause, popHibernate string
 	popDelete              bool
 	popTimeout             time.Duration
+	popStopBacklog         int
 
 	rates            []float64
 	step             time.Duration
@@ -104,7 +121,7 @@ func (l *list) Set(v string) error { *l = append(*l, v); return nil }
 
 func parse(args []string) (options, error) {
 	var o options
-	var rates string
+	var rates, command string
 	var pids list
 	fs := flag.NewFlagSet("loadgen", flag.ContinueOnError)
 	fs.StringVar(&o.kubeconfig, "kubeconfig", os.Getenv("KUBECONFIG"), "the kubeconfig; empty: in the cluster")
@@ -123,6 +140,7 @@ func parse(args []string) (options, error) {
 	fs.BoolVar(&o.popDelete, "pop-delete", false, "delete the whole population at once as the load starts")
 	fs.DurationVar(&o.quiet, "quiet", 0, "how long to wait between the population held and the load: the controller's cost of the population alone")
 	fs.DurationVar(&o.popTimeout, "pop-timeout", 20*time.Minute, "how long the population may take to reach its phase")
+	fs.IntVar(&o.popStopBacklog, "pop-stop-backlog", 0, "stop the population's creates once this many of them are sent and not yet Ready (the node gives out); 0: never")
 	fs.StringVar(&rates, "rates", "", "the load's creates a second, one step each, comma separated; empty: no creates")
 	fs.DurationVar(&o.step, "step", time.Minute, "how long each rate is sent")
 	fs.BoolVar(&o.untilPopGone, "until-pop-gone", false, "the last step goes on until the population is gone (with -pop-delete)")
@@ -131,12 +149,26 @@ func parse(args []string) (options, error) {
 	fs.StringVar(&o.pause, "pause-after", "24h", "the load's sandboxes' pauseAfter")
 	fs.StringVar(&o.hibernate, "hibernate-after", "48h", "the load's sandboxes' hibernateAfter")
 	fs.DurationVar(&o.settle, "settle", 10*time.Minute, "how long to wait after the load for it to end: creates Ready, deletes gone; 0: not at all")
+	fs.StringVar(&command, "command", "", "the sandboxes' command: space separated, or a JSON array; empty: the image's")
+	fs.IntVar(&o.cpu, "cpu", 0, "the sandboxes' vCPUs; 0: the default")
+	fs.StringVar(&o.memory, "memory", "", "the sandboxes' memory, a quantity; empty: the default")
+	fs.DurationVar(&o.deleteAfter, "delete-after", 0, "with -delete ready: how long after Ready (and after its probes) a sandbox of the load is deleted")
+	fs.StringVar(&o.door, "door", "", "the sandbox API (the door), e.g. https://feos-sandbox-api.feos-system.svc: every sandbox, of the population and of the load, runs the probe there twice once the watch sees it Ready; empty: no probes")
+	fs.StringVar(&o.token, "token", "/var/run/secrets/door/token", "with -door: the door's token, audience sandbox.feos.neonephos.org")
+	fs.StringVar(&o.ca, "ca", "/etc/door-ca/ca.crt", "with -door: the door's CA, of ConfigMap feos-sandboxes-ca")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
 	o.pids = pids
 	if o.image == "" || o.out == "" {
 		return o, errors.New("-image and -out are required")
+	}
+	if command = strings.TrimSpace(command); strings.HasPrefix(command, "[") {
+		if err := json.Unmarshal([]byte(command), &o.command); err != nil {
+			return o, fmt.Errorf("-command: %w", err)
+		}
+	} else {
+		o.command = strings.Fields(command)
 	}
 	for _, r := range strings.Split(rates, ",") {
 		if r = strings.TrimSpace(r); r == "" {
@@ -192,6 +224,12 @@ type row struct {
 	DeleteErr  string
 	Gone       int64
 	Node       string
+	PodID      string
+	// The probes at Ready, through the door: sent, the guest's clock when
+	// the command ran, the answer read; the first's error, if any.
+	Exec1Sent, Exec1Guest, Exec1Done int64
+	Exec2Sent, Exec2Guest, Exec2Done int64
+	ExecErr                          string
 }
 
 type tracker struct {
@@ -232,6 +270,7 @@ type counts struct {
 	DeleteSent int `json:"deleteSent"`
 	Gone       int `json:"gone"`
 	PopGone    int `json:"popGone"`
+	PopBacklog int `json:"popBacklog"`
 }
 
 func (t *tracker) counts() counts {
@@ -239,6 +278,9 @@ func (t *tracker) counts() counts {
 	defer t.mu.Unlock()
 	var c counts
 	for _, r := range t.rows {
+		if r.Kind == "pop" && r.CreateSent > 0 && r.Ready == 0 && r.CreateErr == "" {
+			c.PopBacklog++
+		}
 		if r.Kind == "load" {
 			if r.CreateSent > 0 {
 				c.Sent++
@@ -296,6 +338,7 @@ func (t *tracker) waitFor(deadline time.Time, done func(rows map[string]*row) bo
 type gen struct {
 	o     options
 	sbx   dynamic.ResourceInterface
+	door  *door
 	tr    *tracker
 	start time.Time
 	seq   map[string]int
@@ -313,13 +356,31 @@ func (g *gen) name(kind string) string {
 func (g *gen) create(kind string, step int, rate float64, pause, hibernate string) {
 	r := &row{Name: g.name(kind), Kind: kind, Step: step, Rate: rate}
 	g.tr.add(r)
+	spec := map[string]any{
+		"image": g.o.image,
+		"idle":  map[string]any{"pauseAfter": pause, "hibernateAfter": hibernate},
+	}
+	if len(g.o.command) > 0 {
+		cmd := make([]any, len(g.o.command))
+		for i, c := range g.o.command {
+			cmd[i] = c
+		}
+		spec["command"] = cmd
+	}
+	res := map[string]any{}
+	if g.o.cpu > 0 {
+		res["cpu"] = int64(g.o.cpu)
+	}
+	if g.o.memory != "" {
+		res["memory"] = g.o.memory
+	}
+	if len(res) > 0 {
+		spec["resources"] = res
+	}
 	obj := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "sandbox.feos.neonephos.org/v1alpha1", "kind": "Sandbox",
 		"metadata": map[string]any{"name": r.Name, "namespace": g.o.ns},
-		"spec": map[string]any{
-			"image": g.o.image,
-			"idle":  map[string]any{"pauseAfter": pause, "hibernateAfter": hibernate},
-		},
+		"spec":     spec,
 	}}
 	g.wg.Add(1)
 	go func() {
@@ -387,23 +448,68 @@ func (g *gen) observe(obj any, gone bool) {
 	}
 	phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
 	node, _, _ := unstructured.NestedString(u.Object, "status", "node")
+	podID, _, _ := unstructured.NestedString(u.Object, "status", "podID")
 	ready := phase == "Running" && readyOf(u)
-	var del bool
+	var del, probe bool
 	g.tr.update(name, func(r *row) {
 		if node != "" {
 			r.Node = node
 		}
+		if podID != "" {
+			r.PodID = podID
+		}
 		if ready && r.Ready == 0 {
 			r.Ready = t
 			del = r.Kind == "load" && g.o.deleteRule == "ready"
+			probe = g.door != nil || (del && g.o.deleteAfter > 0)
 		}
 		if phase == "Paused" && r.Paused == 0 {
 			r.Paused = t
 			del = r.Kind == "load" && g.o.deleteRule == "paused"
 		}
 	})
+	if probe {
+		// The probes, then the delete once -delete-after has passed since
+		// Ready: in a goroutine of its own, the watch's handler goes on.
+		g.wg.Add(1)
+		go func() {
+			defer g.wg.Done()
+			g.probe(name)
+			if del {
+				time.Sleep(time.Until(time.Unix(0, t).Add(g.o.deleteAfter)))
+				g.delete(name)
+			}
+		}()
+		return
+	}
 	if del {
 		g.delete(name)
+	}
+}
+
+// probe runs the probe in the sandbox twice through the door and notes
+// both: the first is create until the first process, the second an
+// exec's round trip on a sandbox that runs.
+func (g *gen) probe(name string) {
+	if g.door == nil {
+		return
+	}
+	for i := 0; i < 2; i++ {
+		e := g.door.exec(g.o.ns, name)
+		g.tr.update(name, func(r *row) {
+			if i == 0 {
+				r.Exec1Sent, r.Exec1Guest, r.Exec1Done = e.sent, e.guest, e.done
+				r.ExecErr = e.err
+			} else {
+				r.Exec2Sent, r.Exec2Guest, r.Exec2Done = e.sent, e.guest, e.done
+				if r.ExecErr == "" && e.err != "" {
+					r.ExecErr = "second: " + e.err
+				}
+			}
+		})
+		if e.err != "" {
+			return
+		}
 	}
 }
 
@@ -465,6 +571,11 @@ func run(args []string) error {
 		return err
 	}
 	g := &gen{o: o, sbx: dyn.Resource(gvr).Namespace(o.ns), tr: newTracker(), start: time.Now(), seq: map[string]int{}}
+	if o.door != "" {
+		if g.door, err = newDoor(o.door, o.token, o.ca); err != nil {
+			return err
+		}
+	}
 	m := &meta{Series: o.series, Args: args, Image: o.image, Rates: o.rates, Step: o.step.Seconds(), Delete: o.deleteRule,
 		Pop: o.pop, PopRate: o.popRate, PopPhase: o.popPhase, PopDelete: o.popDelete, T: map[string]int64{"start": now()}, Host: host()}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -505,7 +616,13 @@ func run(args []string) error {
 	// The population.
 	if o.pop > 0 {
 		m.T["pop_start"] = now()
-		g.openLoop("pop", 0, o.popRate, time.Now(), func(i int, _ time.Time) bool { return i < o.pop }, o.popPause, o.popHibernate)
+		g.openLoop("pop", 0, o.popRate, time.Now(), func(i int, _ time.Time) bool {
+			if o.popStopBacklog > 0 && g.tr.counts().PopBacklog >= o.popStopBacklog {
+				m.Notes = append(m.Notes, fmt.Sprintf("the population stopped at %d creates: %d sent and not Ready", i, o.popStopBacklog))
+				return false
+			}
+			return i < o.pop
+		}, o.popPause, o.popHibernate)
 		m.T["pop_sent"] = now()
 		ok := g.tr.waitFor(time.Now().Add(o.popTimeout), func(rows map[string]*row) bool {
 			for _, r := range rows {
@@ -614,6 +731,14 @@ func run(args []string) error {
 		}
 	}
 	m.T["end"] = now()
+	// Probes and deletes still under way end, or are cut off after a minute.
+	inFlight := make(chan struct{})
+	go func() { g.wg.Wait(); close(inFlight) }()
+	select {
+	case <-inFlight:
+	case <-time.After(time.Minute):
+		m.Notes = append(m.Notes, "probes or deletes still under way a minute after the end")
+	}
 	time.Sleep(1500 * time.Millisecond) // a last sample
 	cancel()
 	<-sampled
@@ -637,7 +762,8 @@ func writeRows(path string, t *tracker) error {
 	defer f.Close()
 	w := csv.NewWriter(f)
 	_ = w.Write([]string{"name", "kind", "step", "rate", "create_sent", "create_done", "create_err", "ready", "paused",
-		"delete_sent", "delete_done", "delete_err", "gone", "node"})
+		"delete_sent", "delete_done", "delete_err", "gone", "node", "pod",
+		"exec1_sent", "exec1_guest", "exec1_done", "exec2_sent", "exec2_guest", "exec2_done", "exec_err"})
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	ns := func(v int64) string {
@@ -650,7 +776,8 @@ func writeRows(path string, t *tracker) error {
 		r := t.rows[n]
 		_ = w.Write([]string{r.Name, r.Kind, strconv.Itoa(r.Step), strconv.FormatFloat(r.Rate, 'g', -1, 64),
 			ns(r.CreateSent), ns(r.CreateDone), r.CreateErr, ns(r.Ready), ns(r.Paused),
-			ns(r.DeleteSent), ns(r.DeleteDone), r.DeleteErr, ns(r.Gone), r.Node})
+			ns(r.DeleteSent), ns(r.DeleteDone), r.DeleteErr, ns(r.Gone), r.Node, r.PodID,
+			ns(r.Exec1Sent), ns(r.Exec1Guest), ns(r.Exec1Done), ns(r.Exec2Sent), ns(r.Exec2Guest), ns(r.Exec2Done), r.ExecErr})
 	}
 	w.Flush()
 	return w.Error()

@@ -261,7 +261,8 @@ def analyze(R, timeline=False):
             d = lambda k: R.m(q1, k) - R.m(q0, k)
             rc = d('controller_runtime_reconcile_time_seconds_count')
             busy = (d('workqueue_work_duration_seconds_sum') + d('workqueue_unfinished_work_seconds')) / dt
-            cpu = (q1['procs'].get('controller', {}).get('cpu', 0) - q0['procs'].get('controller', {}).get('cpu', 0)) / dt
+            cpu = ((q1.get('procs', {}).get('controller', {}).get('cpu', 0) - q0.get('procs', {}).get('controller', {}).get('cpu', 0)) / dt
+                   if 'controller' in q1.get('procs', {}) else d('process_cpu_seconds_total') / dt)
             mean = d('controller_runtime_reconcile_time_seconds_sum') / rc * 1000 if rc else float('nan')
             print(f"The population alone, {dt:.0f} s quiet before the load: {rc / dt:.1f} reconciles a second "
                   f"(a look at each running sandbox every 15 s is {len(R.pop) / 15:.1f}), {mean:.2f} ms each, "
@@ -356,7 +357,12 @@ def analyze(R, timeline=False):
         # Work time ends in the sum when an item is done; until then it
         # is the unfinished work's: both together are the worker's time.
         busy = (d('workqueue_work_duration_seconds_sum') + d('workqueue_unfinished_work_seconds')) / dt
-        cpu = lambda name: (s1['procs'].get(name, {}).get('cpu', 0) - s0['procs'].get(name, {}).get('cpu', 0)) / dt
+        def cpu(name):
+            p0, p1 = s0.get('procs', {}), s1.get('procs', {})
+            if name == 'controller' and name not in p1:
+                # On a cluster: the leader's own metric.
+                return d('process_cpu_seconds_total') / dt
+            return (p1.get(name, {}).get('cpu', 0) - p0.get(name, {}).get('cpu', 0)) / dt
         nodes = sum(cpu(n) for n in s1.get('procs', {}) if n.startswith('node'))
         mach = (s1['cpuBusy'] - s0['cpuBusy']) / max(1, s1['cpuAll'] - s0['cpuAll'])
         loads = [s['load1'] for s in R.samples if s0['t'] <= s['t'] <= s1['t']]
@@ -411,7 +417,8 @@ def print_timeline(R):
         d = lambda k: R.m(b, k) - R.m(a, k)
         rc = d('controller_runtime_reconcile_time_seconds_count')
         qc = d('workqueue_queue_duration_seconds_count')
-        cpu = (b['procs'].get('controller', {}).get('cpu', 0) - a['procs'].get('controller', {}).get('cpu', 0)) / dt
+        cpu = ((b.get('procs', {}).get('controller', {}).get('cpu', 0) - a.get('procs', {}).get('controller', {}).get('cpu', 0)) / dt
+               if 'controller' in b.get('procs', {}) else d('process_cpu_seconds_total') / dt)
         rows.append([fmt((b['t'] - R.t0) / 1e9), fmt(R.m(b, 'workqueue_depth')), fmt(R.m(b, 'workqueue_longest_running_processor_seconds'), 1),
                      fmt(rc / dt, 1), fmt(d('controller_runtime_reconcile_time_seconds_sum') / rc * 1000 if rc else float('nan'), 1),
                      fmt((d('workqueue_work_duration_seconds_sum') + d('workqueue_unfinished_work_seconds')) / dt, 2),
