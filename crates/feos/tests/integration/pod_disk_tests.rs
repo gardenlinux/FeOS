@@ -114,9 +114,20 @@ pub(super) async fn wait_until_up(
     .with_context(|| format!("pod {pod_id} did not come up"))?
 }
 
-/// The pod's disk on the node: diskd's directory of it.
+/// The pod's disk on the node: diskd's directory of it, on its place
+/// (ADR 0074): in diskd's state on root, in a place's `disk/` else. The
+/// one on root when the disk is on none.
 pub(super) fn disk_dir(pod_id: &str) -> PathBuf {
-    diskd_state().join("live").join(pod_id)
+    let root = diskd_state().join("live").join(pod_id);
+    let (places, _) = feos_utils::places::Places::load(Path::new(feos_utils::places::PLACES_FILE))
+        .unwrap_or_default();
+    places
+        .list()
+        .iter()
+        .filter(|place| !place.is_root())
+        .map(|place| place.dir.join("disk/live").join(pod_id))
+        .find(|dir| dir.exists())
+        .unwrap_or(root)
 }
 
 /// Puts container records named `names` on the stopped pod's disk, as the
