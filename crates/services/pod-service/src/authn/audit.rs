@@ -265,10 +265,17 @@ pub async fn tail(
     // Which pod goes first, moved on every pass.
     let mut first = 0usize;
     loop {
-        let listed = pods.clone();
-        let ids = tokio::task::spawn_blocking(move || listed())
-            .await
-            .unwrap_or_default();
+        let (listed, below) = (pods.clone(), dir.clone());
+        // The pods a pass has something to do for, looked for on one
+        // thread of the blocking pool: an idle pod's file costs a stat
+        // and a read of its offset, not the steps of a read.
+        let ids = tokio::task::spawn_blocking(move || {
+            let mut ids = listed();
+            ids.retain(|pod_id| has_work(&below.join(pod_id), MAX_FILE));
+            ids
+        })
+        .await
+        .unwrap_or_default();
         let mut more = false;
         for turn in 0..ids.len() {
             let pod_id = &ids[(first + turn) % ids.len()];
@@ -450,8 +457,32 @@ async fn read_batch(dir: &Path, keep: &Keep) -> io::Result<Option<(Vec<Vec<u8>>,
     Ok(Some((lines, end, inode)))
 }
 
+/// Whether a pass of `tail` has something to do with the pod's audit file
+/// in `dir`: unless the file is not there, or is empty or read to its end
+/// as its kept offset says, and holds no more than `max` on disk, which
+/// `compact` would free.
+fn has_work(dir: &Path, max: u64) -> bool {
+    let meta = match std::fs::metadata(dir.join(AUDIT)) {
+        Ok(meta) => meta,
+        // What else fails is the read's to say.
+        Err(e) => return e.kind() != io::ErrorKind::NotFound,
+    };
+    if meta.blocks() * 512 > max {
+        return true;
+    }
+    let kept = std::fs::read_to_string(dir.join(OFFSET))
+        .ok()
+        .and_then(|text| parse_offset(&text));
+    let read = matches!(kept, Some((inode, offset)) if inode == meta.ino() && offset == meta.len());
+    meta.len() > 0 && !read
+}
+
 async fn load_offset(dir: &Path) -> Option<(u64, u64)> {
     let text = tokio::fs::read_to_string(dir.join(OFFSET)).await.ok()?;
+    parse_offset(&text)
+}
+
+fn parse_offset(text: &str) -> Option<(u64, u64)> {
     let (inode, offset) = text.trim().split_once(' ')?;
     Some((inode.parse().ok()?, offset.parse().ok()?))
 }
@@ -559,6 +590,30 @@ mod tests {
         assert_eq!(next(&mut stream).await.offset, 0);
         let mut stream = from(1 << 30, &id);
         assert_eq!(next(&mut stream).await.offset, 0);
+    }
+
+    /// A pass of the tail passes over a pod whose file is not there, is
+    /// empty or is read to its end, unless it is to be compacted.
+    #[tokio::test]
+    async fn the_tail_looks_at_files_with_something_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_work(dir.path(), MAX_FILE), "no file");
+        append(dir.path(), "");
+        assert!(!has_work(dir.path(), MAX_FILE), "an empty file");
+        append(dir.path(), A);
+        assert!(has_work(dir.path(), MAX_FILE), "no offset kept");
+        let inode = std::fs::metadata(dir.path().join(AUDIT)).unwrap().ino();
+        store_offset(dir.path(), inode, A.len() as u64)
+            .await
+            .unwrap();
+        assert!(!has_work(dir.path(), MAX_FILE), "read to its end");
+        assert!(has_work(dir.path(), 0), "more on disk than kept");
+        append(dir.path(), B);
+        assert!(has_work(dir.path(), MAX_FILE), "a line past its offset");
+        store_offset(dir.path(), inode + 1, (A.len() + B.len()) as u64)
+            .await
+            .unwrap();
+        assert!(has_work(dir.path(), MAX_FILE), "the offset of another file");
     }
 
     #[tokio::test]
