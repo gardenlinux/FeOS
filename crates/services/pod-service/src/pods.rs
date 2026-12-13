@@ -4973,6 +4973,11 @@ mod tests {
 
     /// Bare pods, on `places`.
     fn bare_pods_on(dir: &Path, places: PodPlaces) -> Pods {
+        bare_pods_with(dir, places, Network::absent(dir))
+    }
+
+    /// Bare pods, on `places` and `network`.
+    fn bare_pods_with(dir: &Path, places: PodPlaces, network: Network) -> Pods {
         let (vms, _) = tokio::sync::mpsc::channel(1);
         let disks = Disks::new(dir.join("no-diskd.sock"));
         Pods {
@@ -4980,7 +4985,7 @@ mod tests {
                 vms: VmApiHandler::new(vms),
                 store: Store::open(dir.join("pods")).unwrap(),
                 dir: dir.join("pods"),
-                network: Network::absent(dir),
+                network,
                 disks: disks.clone(),
                 volumes: Volumes::open(dir.join("volumes"), disks).unwrap(),
                 pods: Mutex::new(HashMap::new()),
@@ -5191,6 +5196,86 @@ mod tests {
                 median(times[5].clone()),
                 median(times[3].clone()),
                 times[3].iter().max().unwrap().as_secs_f64() * 1000.0,
+            );
+        }
+    }
+
+    /// Times creates' add() as CreatePod runs it, with addresses and a
+    /// place of six, one at a time and 50 at once, with so many pods on
+    /// the node: what each waits until it is kept, and all of them. The
+    /// records and the addresses are kept below `TMPDIR`, on a disk for
+    /// its fsyncs: `TMPDIR=<a directory on a disk> <the test binary>
+    /// --ignored --nocapture creates_at_once_are_timed`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn creates_at_once_are_timed() {
+        const ONE_BY_ONE: usize = 21;
+        const AT_ONCE: usize = 50;
+        let ms = |time: std::time::Duration| time.as_secs_f64() * 1000.0;
+        for n in [0, 900, 1800] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut listed = String::new();
+            for i in 0..6 {
+                let place = dir.path().join(format!("feos-{i}"));
+                std::fs::create_dir_all(&place).unwrap();
+                listed.push_str(&format!("feos-{i} {}\n", place.display()));
+            }
+            let (places, refused) = feos_utils::places::Places::parse(&listed);
+            assert!(refused.is_empty());
+            // The addresses are kept beside the records, as in feosd.
+            let kept = dir.path().join("pods");
+            std::fs::create_dir_all(&kept).unwrap();
+            let network = Network::addresses_only(&kept);
+            let pods = bare_pods_with(dir.path(), PodPlaces::new(places, 0), network);
+            for k in 0..n {
+                let info = sandbox(k, &format!("feos-{}", k % 6));
+                pods.pods().insert(info.pod_id.clone(), Pod::new(info));
+            }
+            let new = |k: usize| PodInfo {
+                state: PodState::Pending as i32,
+                ipv6_address: String::new(),
+                ipv4_address: String::new(),
+                ..sandbox(n + k, "")
+            };
+            let mut one = Vec::new();
+            for k in 0..ONE_BY_ONE {
+                let start = std::time::Instant::now();
+                pods.add(new(k), true, true).await.unwrap().unwrap();
+                one.push(start.elapsed());
+            }
+            let start = std::time::Instant::now();
+            let adds: Vec<_> = (0..AT_ONCE)
+                .map(|k| {
+                    let (pods, info) = (pods.clone(), new(ONE_BY_ONE + k));
+                    tokio::spawn(async move {
+                        let start = std::time::Instant::now();
+                        pods.add(info, true, true).await.unwrap().unwrap();
+                        start.elapsed()
+                    })
+                })
+                .collect();
+            let mut each = Vec::new();
+            for add in adds {
+                each.push(add.await.unwrap());
+            }
+            let all = start.elapsed();
+            let listed = pods.list();
+            assert_eq!(listed.len(), n + ONE_BY_ONE + AT_ONCE);
+            let ipv6: std::collections::HashSet<&str> =
+                listed.iter().map(|i| i.ipv6_address.as_str()).collect();
+            let ipv4: std::collections::HashSet<&str> =
+                listed.iter().map(|i| i.ipv4_address.as_str()).collect();
+            assert_eq!((ipv6.len(), ipv4.len()), (listed.len(), listed.len()));
+            let kept = pods.inner.store.load().unwrap();
+            assert_eq!(kept.len(), ONE_BY_ONE + AT_ONCE, "each is kept");
+            println!(
+                "{n} pods: one at a time {:.2} ms, at most {:.2} ms; {AT_ONCE} at once in \
+                 {:.1} ms, each {:.1} ms, at most {:.1} ms (medians)",
+                median(one.clone()),
+                ms(*one.iter().max().unwrap()),
+                ms(all),
+                median(each.clone()),
+                ms(*each.iter().max().unwrap()),
             );
         }
     }

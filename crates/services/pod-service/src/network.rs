@@ -752,6 +752,24 @@ impl Network {
         }
     }
 
+    /// For tests: a network that is not there but hands out addresses of
+    /// `fd00:fe05:1::/64` and the default IPv4 range, kept in `dir`. The
+    /// rules are not written: what writes them fails.
+    #[cfg(test)]
+    pub(crate) fn addresses_only(dir: &Path) -> Self {
+        let network = Self::absent(dir);
+        let (prefix, len) = ("fd00:fe05:1::".parse().unwrap(), 64);
+        let (range, range_len) = network.config.pod_ipv4_range;
+        let _ = network.parts.set(Parts {
+            prefix: (prefix, len),
+            ipv6: Ipv6Addresses::new(dir, prefix, len),
+            ipv4: Ipv4Addresses::new(dir, range, range_len),
+            resolver: Resolver::new(dns_service::Config::default()),
+            sockets: Mutex::new(None),
+        });
+        network
+    }
+
     pub fn groups(&self) -> &SecurityGroups {
         &self.groups
     }
