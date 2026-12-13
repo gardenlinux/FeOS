@@ -14,7 +14,7 @@
 //! again, so that the control plane counts it down (`Collector::stalled`).
 
 use crate::token::sha256_hex;
-use feos_proto::fleet_service::{Telemetry, Versions};
+use feos_proto::fleet_service::{Place, Telemetry, Versions};
 use feos_proto::pod_service::{PodInfo, PodState};
 use log::{info, warn};
 use std::future::Future;
@@ -47,6 +47,11 @@ pub trait Inventory: Send + Sync + 'static {
     /// diskd's object store and version, or None when diskd does not
     /// answer.
     fn diskd(&self) -> impl Future<Output = Option<Diskd>> + Send;
+    /// The node's places (ADR 0074), with their space and pods. It may
+    /// block, as on statvfs(2) of a disk that hangs.
+    fn places(&self) -> Vec<Place> {
+        Vec::new()
+    }
     /// The node's prefix for pods, such as "fd5e:1b2c:93a0::7:0:0/96", once
     /// it has one; the configured one is reported until then.
     fn pod_prefix(&self) -> Option<String> {
@@ -97,6 +102,9 @@ pub(crate) struct Collector<I> {
     /// The pods as feosd said them last.
     pods: Vec<PodInfo>,
     read_pods: Read<Vec<PodInfo>>,
+    /// The node's places, as feosd last said them.
+    places: Vec<Place>,
+    read_places: Read<Vec<Place>>,
     read_installed: Read<Installed>,
     pulse: Pulse,
     /// How long feosd may not move before the node stops reporting.
@@ -236,6 +244,8 @@ impl<I: Inventory> Collector<I> {
             slow: None,
             pods: Vec::new(),
             read_pods: Read::new("pods"),
+            places: Vec::new(),
+            read_places: Read::new("places"),
             read_installed: Read::new("installed versions"),
             pulse: Pulse::start(),
             stall_limit,
@@ -281,6 +291,15 @@ impl<I: Inventory> Collector<I> {
         report.pods_suspended = counts.suspended;
         report.pods_other = counts.other;
         report.inventory_hash = inventory_hash(&self.pods);
+
+        let inventory = self.inventory.clone();
+        if let Some(places) = self.read_places.get(move || inventory.places()).await {
+            self.places = places;
+        }
+        report.places = self.places.clone();
+        if let Some(space) = places_space(&self.places) {
+            (report.disk_total_bytes, report.disk_available_bytes) = space;
+        }
 
         self.refresh().await;
         if let Some((_, installed, diskd)) = &self.slow {
@@ -365,6 +384,26 @@ fn meminfo(text: &str) -> (u64, u64) {
 }
 
 /// The size of the file system of the pods' disks, and what is free of it.
+/// The space of a node with places of its own (ADR 0074): the sums of
+/// its healthy places'. None on a node with root alone, whose disk is the
+/// filesystem of diskd's state as before.
+fn places_space(places: &[Place]) -> Option<(u64, u64)> {
+    if places.iter().all(|place| place.name == "root") {
+        return None;
+    }
+    Some(
+        places
+            .iter()
+            .filter(|place| place.healthy)
+            .fold((0, 0), |(total, free), place| {
+                (
+                    total.saturating_add(place.total_bytes),
+                    free.saturating_add(place.free_bytes),
+                )
+            }),
+    )
+}
+
 fn disk() -> (u64, u64) {
     for dir in DISK_DIRS {
         if let Ok(stat) = nix::sys::statvfs::statvfs(dir) {
@@ -496,6 +535,58 @@ mod tests {
             state: state as i32,
             ..Default::default()
         }
+    }
+
+    fn place(name: &str, total_bytes: u64, free_bytes: u64, healthy: bool) -> Place {
+        Place {
+            name: name.to_string(),
+            total_bytes,
+            free_bytes,
+            pods: 1,
+            healthy,
+        }
+    }
+
+    #[test]
+    fn a_node_with_places_reports_the_space_of_its_healthy_places() {
+        assert_eq!(places_space(&[]), None, "as before");
+        assert_eq!(places_space(&[place("root", 100, 50, true)]), None);
+        let places = [
+            place("feos-0", 100, 50, true),
+            place("feos-1", 100, 10, false),
+            place("root", 30, 20, true),
+        ];
+        assert_eq!(places_space(&places), Some((130, 70)));
+    }
+
+    /// Places of a node of its own.
+    struct Placed;
+
+    impl Inventory for Placed {
+        fn pods(&self) -> Vec<PodInfo> {
+            Vec::new()
+        }
+
+        fn installed(&self) -> Installed {
+            Installed::default()
+        }
+
+        async fn diskd(&self) -> Option<Diskd> {
+            None
+        }
+
+        fn places(&self) -> Vec<Place> {
+            vec![place("feos-0", 1 << 40, 1 << 39, true)]
+        }
+    }
+
+    #[tokio::test]
+    async fn the_report_carries_the_places() {
+        let mut collector = Collector::new(Placed, "start", "0.6.0", "", Duration::from_secs(60));
+        let report = collector.collect().await;
+        assert_eq!(report.places, [place("feos-0", 1 << 40, 1 << 39, true)]);
+        assert_eq!(report.disk_total_bytes, 1 << 40);
+        assert_eq!(report.disk_available_bytes, 1 << 39);
     }
 
     #[test]

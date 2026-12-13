@@ -52,6 +52,20 @@ impl Inventory for Node {
         })
     }
 
+    fn places(&self) -> Vec<feos_proto::fleet_service::Place> {
+        self.pods
+            .places()
+            .into_iter()
+            .map(|place| feos_proto::fleet_service::Place {
+                name: place.name,
+                total_bytes: place.total_bytes,
+                free_bytes: place.free_bytes,
+                pods: u32::try_from(place.pods).unwrap_or(u32::MAX),
+                healthy: place.healthy,
+            })
+            .collect()
+    }
+
     fn pod_prefix(&self) -> Option<String> {
         let (prefix, len) = self.pods.network().pod_prefix()?;
         Some(format!("{prefix}/{len}"))

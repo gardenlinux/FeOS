@@ -153,7 +153,8 @@ message Telemetry {
   double load1 = 6;
   uint64 memory_total_bytes = 7;
   uint64 memory_available_bytes = 8;
-  // Of the file system that holds the pods' disks.
+  // Of the file system that holds the pods' disks; on a node with places
+  // of its own (ADR 0074), the sums of its healthy places'.
   uint64 disk_total_bytes = 9;
   uint64 disk_available_bytes = 10;
   // The pods on the node, by state.
@@ -180,6 +181,25 @@ message Telemetry {
   // node restores on another only if both name the same store. Empty
   // without one.
   string object_store_id = 19;
+  // The node's places (ADR 0074): the local disks its pods live on, a
+  // filesystem each, or /var/lib/feos alone ("root") on a node without.
+  // Root is listed beside a node's own places while pods are on it still.
+  repeated Place places = 20;
+}
+
+// A place of a node (ADR 0074): a directory on a local disk of its own.
+message Place {
+  // Its name in the node's places file, stable across the node's boots;
+  // "root" for /var/lib/feos.
+  string name = 1;
+  // Of its filesystem; free is what unprivileged users may take.
+  uint64 total_bytes = 2;
+  uint64 free_bytes = 3;
+  // The pods on it that are not hibernated.
+  uint32 pods = 4;
+  // Whether it takes new pods: its directory is there, and its IO has not
+  // failed since feosd started.
+  bool healthy = 5;
 }
 
 // What the node has installed (ADR 0009).
