@@ -78,22 +78,27 @@ const NETWORK_MODELS: &[&str] = &["Amazon Elastic Block Store", "nvme_card-pd"];
 /// zeros: on these, and only these, both ends being noise counts as
 /// empty too.
 const INSTANCE_STORE_MODELS: &[&str] = &["Amazon EC2 NVMe Instance Storage"];
-/// Noise, as [`noise`] tests it, block by block: in each of 4 KiB, no
-/// aligned run of 64 zeros, and at least 200 of the 256 byte values.
+/// Noise, as [`noise`] tests it, sector by sector: each sector of 512
+/// bytes is all zeros, or it has no aligned run of 64 zeros and at least
+/// 160 of the 256 byte values. Zeros are allowed for whole sectors as an
+/// instance store has them: AWS's reads as zeros in its first 16 KiB and
+/// its last 15 KiB, and as noise everywhere else.
 ///
-/// Random bytes fail either test practically never. A run of 64 bytes is
-/// all zeros with a probability of 2^-512, and both MiB have 2^15 runs:
-/// 10^-150. In 4096 random bytes a given value is missing with a
-/// probability of (255/256)^4096 = 1.1e-7, so of the 256 values 2.8e-5
-/// are missing on average; fewer than 200 distinct means 57 missing, and
-/// by the union bound over the sets of 57 values that is at most
-/// C(256,57) (199/256)^4096 = 10^58 10^-448 = 10^-390 a block, 10^-387
-/// for the 512 blocks of both MiB. Structured data fail them at once:
-/// zeros pad every header and table, and text, code or numbers use far
-/// fewer values in a block.
-const NOISE_BLOCK: usize = 4096;
+/// A sector of random bytes fails practically never. A run of 64 bytes
+/// is all zeros with a probability of 2^-512, and both MiB have 2^15
+/// runs: 10^-150. 512 random bytes have 221.5 distinct values on
+/// average, with a standard deviation of 4.5; 159 or fewer, counted
+/// exactly (the number of ways 512 bytes take k values is
+/// C(256,k) k! S(512,k), S a Stirling number of the second kind), has a
+/// probability of 10^-36.4 a sector, 10^-32.8 for the 4096 sectors of
+/// both MiB. Structured data fail it: zeros pad every header and table,
+/// text uses far fewer values, and so do most sectors of machine code
+/// (of x86-64's, 1 to 3 in 100 pass alone), while every sector of a MiB
+/// must pass. Compressed data pass, as ciphertext does: noise is what neither
+/// can be told from.
+const NOISE_SECTOR: usize = 512;
 const NOISE_ZERO_RUN: usize = 64;
-const NOISE_MIN_DISTINCT: usize = 200;
+const NOISE_MIN_DISTINCT: usize = 160;
 
 /// Which disks the step takes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -637,19 +642,25 @@ fn classify(head: &[u8], tail: &[u8], size: u64) -> Content {
     Content::Other(describe(head, tail, size))
 }
 
-/// Whether `bytes` are noise, block by block: see [`NOISE_BLOCK`].
+/// Whether `bytes` are noise, sector by sector, with sectors of zeros
+/// among them: see [`NOISE_SECTOR`].
 fn noise(bytes: &[u8]) -> bool {
-    bytes.chunks(NOISE_BLOCK).all(|block| {
+    bytes.chunks(NOISE_SECTOR).all(|sector| {
+        if sector.len() != NOISE_SECTOR {
+            return false;
+        }
+        if sector.iter().all(|b| *b == 0) {
+            return true;
+        }
         let mut seen = [false; 256];
-        for byte in block {
+        for byte in sector {
             seen[usize::from(*byte)] = true;
         }
-        block.len() == NOISE_BLOCK
-            && !block
-                .as_chunks::<NOISE_ZERO_RUN>()
-                .0
-                .iter()
-                .any(|run| run.iter().all(|b| *b == 0))
+        !sector
+            .as_chunks::<NOISE_ZERO_RUN>()
+            .0
+            .iter()
+            .any(|run| run.iter().all(|b| *b == 0))
             && seen.iter().filter(|seen| **seen).count() >= NOISE_MIN_DISTINCT
     })
 }
@@ -1485,39 +1496,90 @@ mod tests {
 
     #[test]
     fn noise_has_no_run_of_zeros_and_most_byte_values() {
-        let block = 100 * NOISE_BLOCK;
-        // A run of 64 zeros, aligned, in one block.
+        let sector = 1000 * NOISE_SECTOR;
+        // A run of 64 zeros, aligned, in one sector.
         let mut bytes = random(MIB, 3);
-        bytes[block + 128..block + 192].fill(0);
+        bytes[sector + 128..sector + 192].fill(0);
         assert!(!noise(&bytes));
         // 64 zeros across two aligned runs are none.
         let mut bytes = random(MIB, 3);
-        bytes[block + 96..block + 160].fill(0);
+        bytes[sector + 96..sector + 160].fill(0);
         assert!(noise(&bytes));
-        // A block of the values 1 to 199 only: no zeros, but too few
-        // values; 1 to 200 are enough.
-        let few = |values: u8| {
+        // A sector of zeros is allowed among noise.
+        let mut bytes = random(MIB, 3);
+        bytes[sector..sector + NOISE_SECTOR].fill(0);
+        assert!(noise(&bytes));
+        // A sector of the values 1 to 159 only: no zeros, but too few
+        // values; 1 to 160 are enough.
+        let few = |values: usize| {
             let mut bytes = random(MIB, 4);
-            for byte in &mut bytes[block..block + NOISE_BLOCK] {
-                *byte = *byte % values + 1;
+            for (i, byte) in bytes[sector..sector + NOISE_SECTOR].iter_mut().enumerate() {
+                *byte = (i % values + 1) as u8;
             }
             noise(&bytes)
         };
-        assert!(!few(199));
-        assert!(few(200));
+        assert!(!few(159));
+        assert!(few(160));
         // Text is not noise.
         let text = b"The quick brown fox jumps over the lazy dog. ".repeat(MIB / 45 + 1);
         assert!(!noise(&text[..MIB]));
-        // Nor is a MiB that is not whole blocks.
+        // Nor is a MiB that is not whole sectors.
         assert!(!noise(&random(MIB - 1, 5)));
-        // Noise at one end, zeros or text at the other, is not empty.
+        // Noise at one end and zeros at the other is noise: every
+        // sector is one or the other. Text at the other is not.
         let size = 4u64 << 30;
         assert_eq!(
             classify(&random(MIB, 1), &vec![0u8; MIB], size),
+            Content::Noise
+        );
+        assert_eq!(
+            classify(&random(MIB, 1), &text[..MIB], size),
             Content::Other("bytes that are not zero, the first at 0".to_string())
         );
+    }
+
+    /// AWS's instance store as measured on an i7i.metal-24xl: 3.75 TB, not
+    /// a multiple of 4 KiB, sectors of 512 bytes, zeros in the first
+    /// 16 KiB and in the last 15 KiB (three blocks of 4 KiB and the 3072
+    /// bytes after the last whole one), noise everywhere else.
+    #[test]
+    fn an_instance_store_as_measured_is_noise() {
+        let size: u64 = 3_750_000_000_000;
+        assert_eq!(size % 4096, 3072);
+        let mut head = random(MIB, 12);
+        head[..16 << 10].fill(0);
+        let mut tail = random(MIB, 13);
+        tail[MIB - (15 << 10)..].fill(0);
+        assert_eq!(classify(&head, &tail, size), Content::Noise);
+
+        // A structured sector among it is not noise: a GPT header in the
+        // zeros, a superblock without a signature the step knows, an
+        // MBR's partition table, text.
+        let with = |at: usize, bytes: &[u8]| {
+            let mut head = head.clone();
+            head[at..at + bytes.len()].copy_from_slice(bytes);
+            classify(&head, &tail, size)
+        };
+        let mut gpt = b"EFI PART\0\0\x01\0\x5c\0\0\0".to_vec();
+        gpt.extend_from_slice(&random(80, 14));
+        assert_eq!(
+            with(512, &gpt),
+            Content::Other("a GPT partition table".to_string())
+        );
+        // A superblock's fields, then zeros, where noise was.
+        let mut superblock = random(120, 15);
+        superblock.extend_from_slice(&[0; 392]);
+        assert!(matches!(with(64 << 10, &superblock), Content::Other(_)));
+        // The fields alone, in a sector of zeros.
+        assert!(matches!(with(4 << 10, &random(120, 16)), Content::Other(_)));
+        let text = b"#!/bin/sh\nexec /usr/sbin/diskd prepare --local-disks auto\n".repeat(9);
+        assert!(matches!(with(128 << 10, &text[..512]), Content::Other(_)));
+        // The same in the tail.
+        let mut structured = tail.clone();
+        let at = MIB - (16 << 10);
+        structured[at..at + 512].copy_from_slice(&superblock);
         assert!(matches!(
-            classify(&random(MIB, 1), &text[..MIB], size),
+            classify(&head, &structured, size),
             Content::Other(_)
         ));
     }
