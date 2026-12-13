@@ -2006,13 +2006,21 @@ impl Pods {
     /// Gives a pod that is to come back onto the node what it gave up when
     /// it hibernated: its addresses.
     /// The caller holds the pod's lock: nothing else changes its record.
-    /// It runs in a task of its own under `records`, as `add` does.
+    /// A pod that lacks them gets them in a task of its own under
+    /// `records`, as `add` does; one that has them, as every new pod,
+    /// does not wait for `records` behind the creates.
     async fn place(&self, pod_id: &str) -> Result<(), Status> {
+        let unplaced = |info: &PodInfo| {
+            info.spec.as_ref().is_some_and(spec::has_network) && info.ipv6_address.is_empty()
+        };
+        if !unplaced(&self.info(pod_id)?) {
+            return Ok(());
+        }
         let (pods, pod_id) = (self.clone(), pod_id.to_string());
         tokio::spawn(async move {
             let _records = pods.inner.records.lock().await;
             let info = pods.info(&pod_id)?;
-            if !info.spec.as_ref().is_some_and(spec::has_network) || !info.ipv6_address.is_empty() {
+            if !unplaced(&info) {
                 return Ok(());
             }
             let info = pods.allocate(info).await?;
