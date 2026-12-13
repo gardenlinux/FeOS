@@ -2277,4 +2277,181 @@ mod tests {
         assert_eq!(*exit.borrow(), None);
         let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
     }
+
+    /// The request of a pod's VM on `place`, as the pods' service makes it.
+    fn pod_request(vm_id: &str, place: &Path) -> CreateVmRequest {
+        CreateVmRequest {
+            vm_id: Some(vm_id.to_string()),
+            config: Some(VmConfig {
+                cpus: Some(CpuConfig { vcpu_count: 1 }),
+                memory: Some(MemoryConfig {
+                    size_mib: 512,
+                    balloon: None,
+                }),
+                net: vec![NetConfig {
+                    tap: Some(TapConfig {
+                        tap_name: format!("t{}", &vm_id[..8]),
+                    }),
+                    ..Default::default()
+                }],
+                data_disk: Some(DataDiskConfig {
+                    path: "/dev/ublkb1".to_string(),
+                }),
+                metadata_json: r#"{"feos": {"pod-id": "x"}}"#.to_string(),
+                place_dir: place.to_string_lossy().into_owned(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Ticks every 5 ms on the runtime until `stop`, and keeps how late
+    /// the latest was, in µs: how long its threads were held from other
+    /// work.
+    fn ticker(stop: Arc<AtomicBool>, late: Arc<std::sync::atomic::AtomicU64>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                let due = tokio::time::Instant::now() + Duration::from_millis(5);
+                tokio::time::sleep_until(due).await;
+                let us = due.elapsed().as_micros() as u64;
+                late.fetch_max(us, Ordering::Relaxed);
+            }
+        })
+    }
+
+    /// Times the create of a pod's VM, the step from the worker's
+    /// "Starting creation process" to its "completed", beside 0, 1,000
+    /// and 2,000 jails of other VMs (`JAIL_BENCH_JAILS`) on a place in
+    /// `JAIL_BENCH_DIR` (the temporary directory by default, which may be
+    /// in memory): `JAIL_BENCH_VMS` creates (200) one after another, then
+    /// as many at `JAIL_BENCH_RATE` a second (20), each count of jails
+    /// with an adapter of its own, as after a start of feosd. Also how
+    /// late a 5 ms tick of the runtime was at most meanwhile. The create
+    /// writes files only: no root.
+    ///
+    ///   JAIL_BENCH_DIR=/data/x cargo test -p microvm-service --release \
+    ///     --lib vmm::firecracker::tests::creates_beside_many_jails_are_timed \
+    ///     -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a benchmark: run by hand, on the disk to measure"]
+    async fn creates_beside_many_jails_are_timed() {
+        let env =
+            |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_string());
+        let vms: usize = env("JAIL_BENCH_VMS", "200").parse().unwrap();
+        let rate: u64 = env("JAIL_BENCH_RATE", "20").parse().unwrap();
+        let counts: Vec<usize> = env("JAIL_BENCH_JAILS", "0,1000,2000")
+            .split(',')
+            .map(|n| n.trim().parse().unwrap())
+            .collect();
+        let scratch = match std::env::var("JAIL_BENCH_DIR") {
+            Ok(dir) => tempfile::tempdir_in(dir).unwrap(),
+            Err(_) => tempfile::tempdir().unwrap(),
+        };
+        let image = image(&["vmlinuz", "initramfs"]);
+        eprintln!("creates on {}", scratch.path().display());
+        eprintln!(
+            "| jails | offered | first ms | median ms | p95 ms | max ms | tick late max ms |"
+        );
+        for (round, &count) in counts.iter().enumerate() {
+            let place = scratch.path().join(format!("place{round}"));
+            std::fs::create_dir(&place).unwrap();
+            let place_dir = place.to_string_lossy().into_owned();
+            // The other VMs' jails, as their creates and starts left them.
+            let mut ids = Vec::new();
+            for i in 0..count {
+                let vm_id = PodId::mint().to_string();
+                crate::set_vm_place(&vm_id, &place_dir);
+                std::fs::create_dir_all(vm_dir(&vm_id)).unwrap();
+                let link = |name: &str, disk: bool| jail::Link {
+                    source: PathBuf::from(format!("/usr/lib/feos/guest/0.6.1/{name}")),
+                    name: name.to_string(),
+                    disk,
+                };
+                jail::Manifest {
+                    uid: 1_000_000 + i as u32,
+                    vmm: Some(jail::Vmm {
+                        firecracker: "/usr/lib/feos/firecracker/1.13.1/firecracker".into(),
+                        jailer: "/usr/lib/feos/firecracker/1.13.1/jailer".into(),
+                    }),
+                    cpu_weight: 100,
+                    links: vec![
+                        link("vmlinuz", false),
+                        link("initramfs", false),
+                        link("data", true),
+                    ],
+                    taps: vec![format!("t{}", &vm_id[..8])],
+                    created_taps: vec![format!("t{}", &vm_id[..8])],
+                }
+                .save(&vm_id)
+                .unwrap();
+                ids.push(vm_id);
+            }
+            let adapter = Arc::new(FirecrackerAdapter::new(
+                "firecracker".into(),
+                "jailer".into(),
+            ));
+            let create = |adapter: Arc<FirecrackerAdapter>| {
+                let (image, place) = (image.path().to_path_buf(), place.clone());
+                let vm_id = PodId::mint().to_string();
+                crate::set_vm_place(&vm_id, &place.to_string_lossy());
+                let created = vm_id.clone();
+                let at = Instant::now();
+                let task = tokio::spawn(async move {
+                    adapter
+                        .create_vm(&vm_id, pod_request(&vm_id, &place), image)
+                        .await
+                        .unwrap();
+                    at.elapsed()
+                });
+                (created, task)
+            };
+            for offered in [0, rate] {
+                let (stop, late) = (Arc::new(AtomicBool::new(false)), Arc::default());
+                let ticks = ticker(stop.clone(), Arc::clone(&late));
+                let start = Instant::now();
+                let mut times = Vec::with_capacity(vms);
+                let mut tasks = Vec::with_capacity(vms);
+                for i in 0..vms {
+                    let (vm_id, task) = if offered == 0 {
+                        let (vm_id, task) = create(adapter.clone());
+                        times.push(task.await.unwrap());
+                        (vm_id, None)
+                    } else {
+                        let due = start + Duration::from_secs_f64(i as f64 / offered as f64);
+                        tokio::time::sleep_until(due.into()).await;
+                        let (vm_id, task) = create(adapter.clone());
+                        (vm_id, Some(task))
+                    };
+                    ids.push(vm_id);
+                    tasks.extend(task);
+                }
+                for task in tasks {
+                    times.push(task.await.unwrap());
+                }
+                stop.store(true, Ordering::Relaxed);
+                ticks.await.unwrap();
+                let first = times[0].as_secs_f64() * 1e3;
+                times.sort();
+                let ms = |p: usize| {
+                    times[(times.len() * p / 100).min(times.len() - 1)].as_secs_f64() * 1e3
+                };
+                let offered = match offered {
+                    0 => "one after another".to_string(),
+                    rate => format!("{rate}/s"),
+                };
+                eprintln!(
+                    "| {count} | {offered} | {first:.1} | {:.1} | {:.1} | {:.1} | {:.1} |",
+                    ms(50),
+                    ms(95),
+                    ms(100),
+                    late.load(Ordering::Relaxed) as f64 / 1e3
+                );
+            }
+            // The next count sees none of these.
+            let base = crate::chroot_base(&place_dir);
+            for vm_id in &ids {
+                crate::forget_vm_place(vm_id, &base);
+            }
+            std::fs::remove_dir_all(&place).unwrap();
+        }
+    }
 }
