@@ -10,9 +10,11 @@ maintainer: IronCore authors <ospo@sap.com>
 vendor: SAP SE
 homepage: https://github.com/gardenlinux/FeOS
 license: Apache-2.0
-# The object store's TLS.
+# The object store's TLS; mkfs.xfs for diskd prepare, which formats the
+# node's empty local disks (ADR 0074).
 depends:
   - ca-certificates
+  - xfsprogs
 description: |-
   FeOS disk daemon
   diskd serves the pods' disks as ublk devices over a chunk store that it
@@ -32,6 +34,10 @@ contents:
       mode: 0755
   - src: hack/packages/diskd/diskd.service
     dst: /usr/lib/systemd/system/diskd.service
+    file_info:
+      mode: 0644
+  - src: hack/packages/diskd/diskd-prepare.service
+    dst: /usr/lib/systemd/system/diskd-prepare.service
     file_info:
       mode: 0644
   - src: hack/packages/diskd/modules.conf

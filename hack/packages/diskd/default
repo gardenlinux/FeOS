@@ -14,4 +14,8 @@
 #   DISKD_S3_PREFIX         a key prefix in the bucket, for a bucket shared
 #                           with others; all nodes that restore each other's
 #                           pods need the same
+#   LOCAL_DISKS             the local disks as places (diskd-prepare.service,
+#                           ADR 0074): auto, the local NVMe disks that are
+#                           empty (formatted with XFS then) or FeOS's, by
+#                           default; off; or devices, comma-separated
 DISKD_ARGS=""

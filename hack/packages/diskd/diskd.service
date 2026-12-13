@@ -1,8 +1,10 @@
 [Unit]
 Description=FeOS disk daemon: pods' disks and memory over a chunk store
 Documentation=https://github.com/gardenlinux/FeOS
-After=network-online.target systemd-modules-load.service
+After=network-online.target systemd-modules-load.service diskd-prepare.service
 Wants=network-online.target
+# The node's local disks as places, before diskd reads them (ADR 0074).
+Wants=diskd-prepare.service
 # feosd's pods need their disks.
 Before=feosd.service
 
@@ -20,7 +22,8 @@ RestartSec=1
 KillMode=process
 # /var/lib/feos/disk: the chunk cache, the layers and the pods' tops,
 # which hold what pods wrote and is nowhere else. It stays when diskd
-# stops. It belongs on a filesystem of its own, preferably XFS.
+# stops. It belongs on a filesystem of its own, preferably XFS; the
+# node's local disks are places of their own (diskd-prepare.service).
 StateDirectory=feos/disk
 StateDirectoryMode=0700
 LimitNOFILE=1048576

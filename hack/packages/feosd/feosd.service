@@ -1,7 +1,7 @@
 [Unit]
 Description=FeOS node agent
 Documentation=https://github.com/gardenlinux/FeOS
-After=network-online.target diskd.service feos-vms.service
+After=network-online.target diskd.service feos-vms.service diskd-prepare.service
 Wants=network-online.target diskd.service feos-vms.service
 # The pods' resolver's sockets and the HTTP bindings' listeners, which
 # outlive feosd (feosd.socket, feosd-http.socket).

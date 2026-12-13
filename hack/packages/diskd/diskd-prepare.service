@@ -1,0 +1,20 @@
+[Unit]
+Description=FeOS node setup: the local disks as places for diskd and feosd
+Documentation=https://github.com/gardenlinux/FeOS
+# Once per boot, before diskd and feosd, which read /var/lib/feos/places
+# when they start: diskd.service wants it. A restart of diskd or feosd
+# does not run it again.
+Before=diskd.service feosd.service
+After=local-fs.target systemd-udev-trigger.service
+
+[Service]
+# Finds the local NVMe disks, formats the empty ones with mkfs.xfs (label
+# feos-<n>), mounts each at /var/lib/feos/local/feos-<n> and writes
+# /var/lib/feos/places (ADR 0074). It leaves alone what is not empty and
+# exits 0 whatever it could take. LOCAL_DISKS in /etc/default/diskd: auto
+# (the default), off, or devices, comma-separated. Its mounts are the
+# host's: no PrivateMounts= or other namespacing here.
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/diskd
+ExecStart=/usr/sbin/diskd prepare

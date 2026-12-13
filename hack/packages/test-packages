@@ -1,8 +1,9 @@
 #!/bin/bash
 # Install the packages (make packages) on Debian 13 with systemd, in a
-# privileged container, and check feosd and diskd under systemd: feosd's
-# group and socket, a pod from the installed guest and Firecracker on a
-# disk from diskd, its cgroup, a
+# privileged container, and check feosd and diskd under systemd: the
+# local disks' step before them (off here), feosd's group and socket, a
+# pod from the installed guest and Firecracker on a disk from diskd, its
+# cgroup, a
 # restart that keeps the pod, the VMs a feosd from before --vms-cgroup
 # leaves in its own cgroup handed over, the resolver's sockets in feosd.socket
 # across a stop of feosd, the refused self-upgrade, what autoremove
@@ -76,7 +77,7 @@ log "building ${IMAGE}: ${BASE} with systemd"
 docker build -q -t "${IMAGE}" - >/dev/null <<EOF
 FROM ${BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends systemd systemd-sysv \
-      iproute2 nftables conntrack ca-certificates && \
+      iproute2 nftables conntrack ca-certificates xfsprogs && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
@@ -94,6 +95,10 @@ await "systemd did not come up" bash -c \
 
 log "installing ${debs[*]##*/}"
 docker cp "${PACKAGES_DIR}/." "${NAME}:/opt/packages/"
+# The host's /dev is the node's: the local disks stay off, so that no
+# empty disk of the host's is formatted (ADR 0074).
+in_node sh -c 'mkdir -p /etc/systemd/system/diskd-prepare.service.d &&
+  printf "[Service]\nEnvironment=LOCAL_DISKS=off\n" >/etc/systemd/system/diskd-prepare.service.d/off.conf'
 in_node sh -c 'dpkg -i /opt/packages/*.deb' >/dev/null
 # Type=notify: active once diskd serves, and once feosd's listeners are
 # bound.
@@ -101,6 +106,11 @@ await "diskd is not active" in_node systemctl is-active diskd
 await "feosd is not active" in_node systemctl is-active feosd
 in_node feosctl host version-info | contains "FeOS Version" || fail "no version"
 log "feosd is active and answers on its socket"
+
+in_node systemctl is-active diskd-prepare >/dev/null || fail "diskd-prepare did not run"
+in_node test -f /var/lib/feos/places -a ! -s /var/lib/feos/places ||
+  fail "diskd-prepare wrote no empty /var/lib/feos/places with LOCAL_DISKS=off"
+log "diskd-prepare ran before diskd, off: one place"
 
 [ "$(in_node stat -c '%G %a' /run/feos/api.sock)" = "feos 660" ] ||
   fail "the API socket is not the group feos's"
