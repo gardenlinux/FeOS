@@ -249,6 +249,59 @@ fn quiesces(features: Option<u64>) -> bool {
     features.is_some_and(|features| features & libublk::sys::UBLK_F_QUIESCE as u64 != 0)
 }
 
+/// Closes the device thread's control ring, once the device is up.
+///
+/// While a thread has a control ring, libublk keeps a poll of the
+/// control ring's fd in the queue ring, so that a control command's
+/// completion wakes the thread. That poll is a request on an io_uring
+/// fd, which io_uring tracks: when the thread exits, it cancels the
+/// queue ring's requests itself, before it is marked exiting, instead
+/// of leaving them to the ring's release once the process is gone. On
+/// Linux 6.12 (up to 6.14) the ublk driver then aborts the requests the
+/// server holds (ublk_uring_cmd_cancel_fn), after which the thread runs
+/// the task work of requests dispatched to it just before, as for a
+/// server alive: they go to a server that is gone, nothing aborts them,
+/// and the quiesce work waits for them for good, holding the device's
+/// mutex, which the next diskd's START_USER_RECOVERY waits for. The
+/// device, its successor and every task doing I/O on it hang until a
+/// reboot. Without a tracked request the cancel runs in the ring's exit
+/// work after the thread exited, and those requests' task work, run by
+/// a kworker, is requeued. 6.15 moved the abort to the char device's
+/// release (ublk_ch_release_work_fn).
+///
+/// A NOP on the control ring completes the poll (its fd turns readable),
+/// and the ring is dropped before the next park, so the poll is not armed
+/// again. The ring is not needed while the device serves; a planned stop
+/// opens a new one for its delete (`open_ctrl_ring`).
+fn close_ctrl_ring() {
+    use libublk::io_uring::{opcode, squeue};
+    let _ = libublk::ublk_init_ctrl_task_ring(|ring| {
+        if let Some(r) = ring.as_mut() {
+            // user_data in libublk's reserved range: a CQE of no op.
+            let nop: squeue::Entry128 = opcode::Nop::new().build().user_data(u64::MAX).into();
+            // SAFETY: a NOP refers to no memory.
+            if unsafe { r.submission().push(&nop) }.is_ok() {
+                let _ = r.submit();
+            }
+        }
+        *ring = None;
+        Ok(())
+    });
+}
+
+/// A control ring for the device thread again (`close_ctrl_ring`).
+fn open_ctrl_ring() -> Result<(), UblkError> {
+    libublk::ublk_init_ctrl_task_ring(|ring| {
+        if ring.is_none() {
+            *ring = Some(
+                libublk::io_uring::IoUring::<libublk::io_uring::squeue::Entry128>::builder()
+                    .build(16)?,
+            );
+        }
+        Ok(())
+    })
+}
+
 fn dev_thread(ctx: DeviceCtx, recover: bool, ready: mpsc::Sender<Ready>) {
     let ready_for_closure = ready.clone();
     // PR_SET_IO_FLUSHER: a userspace block server must be allowed to dip
@@ -505,6 +558,7 @@ async fn serve(
         }
     };
 
+    close_ctrl_ring();
     info!(pod = %io.ctx.pod_id, dev_id,
           bring_up_ms = t_bring.elapsed().as_millis() as u64, "device up");
     let _ = ready.send(Ready::Up(dev_id));
@@ -521,9 +575,15 @@ async fn serve(
         // rings are still alive and this thread is sane. Relying on
         // ctrl's Drop (running as the block_on future drops AFTER
         // queue-down) wedged ublk_ctrl_del_dev's iou worker on this
-        // 6.12 host; explicit-early delete avoids it.
-        if let Err(e) = ctrl.del_dev_async_await().await {
-            warn!(error = %e, dev_id, "explicit del_dev failed; leaving to drop");
+        // 6.12 host; explicit-early delete avoids it. The control ring
+        // was closed once the device was up: a new one carries the delete.
+        match open_ctrl_ring() {
+            Ok(()) => {
+                if let Err(e) = ctrl.del_dev_async_await().await {
+                    warn!(error = %e, dev_id, "explicit del_dev failed; leaving to drop");
+                }
+            }
+            Err(e) => warn!(error = %e, dev_id, "no control ring for del_dev; device left"),
         }
         ctrl.disown();
     } else {

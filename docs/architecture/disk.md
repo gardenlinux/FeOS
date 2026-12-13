@@ -127,6 +127,17 @@ top      a sparse file: what the pod wrote since
 When diskd ends, its devices stay. The next diskd recovers every device in
 `diskd.state` before it serves: I/O that waited goes on.
 
+A device's thread closes its control ring once the device is up. While
+it has one, libublk keeps a poll of that ring's fd in the queue ring, an
+io_uring request that makes the exiting thread cancel the queue's
+commands itself; on Linux 6.12 to 6.14 the driver then aborts the
+requests the old diskd held while that thread still takes requests
+dispatched to it a moment before, which nothing aborts. The driver's
+quiesce waits for them for good, holding the device's mutex: the device,
+the next diskd and every task doing I/O on it hang until a reboot
+(`close_ctrl_ring` in `dev.rs`). 6.15 aborts on the char device's
+release instead, once the server is gone.
+
 ## The cache
 
 The cache holds raw chunks within its budget (`--budget-bytes`), and drops
