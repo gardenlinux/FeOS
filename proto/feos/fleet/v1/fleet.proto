@@ -153,8 +153,10 @@ message Telemetry {
   double load1 = 6;
   uint64 memory_total_bytes = 7;
   uint64 memory_available_bytes = 8;
-  // Of the file system that holds the pods' disks; on a node with places
-  // of its own (ADR 0074), the sums of its healthy places'.
+  // Of the file system that holds the pods' disks. On a node with places
+  // of its own (ADR 0074), whose pod's disk is on one of them: the total
+  // is the sum of its healthy places', available is what one new pod may
+  // take, the most of a place's available bytes.
   uint64 disk_total_bytes = 9;
   uint64 disk_available_bytes = 10;
   // The pods on the node, by state.
@@ -200,6 +202,11 @@ message Place {
   // Whether it takes new pods: its directory is there, and its IO has not
   // failed since feosd started.
   bool healthy = 5;
+  // What one new pod may take of it: its free bytes above the share of
+  // its filesystem the node keeps free (feosd's --place-free-percent); 0
+  // when it takes no new pods. A pod's disk of its own size goes only on
+  // a place where it fits so.
+  uint64 available_bytes = 6;
 }
 
 // What the node has installed (ADR 0009).

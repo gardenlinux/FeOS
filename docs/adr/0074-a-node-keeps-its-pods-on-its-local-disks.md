@@ -80,8 +80,9 @@ to syscalls first, beside the guest's `mke2fs`.
   `/var/lib/feos`. A node without local disks, or with the step off,
   has one place: `/var/lib/feos` itself.
 - **A pod on one place.** At a create feosd picks the place: among the
-  places with room (a share of the filesystem free, set by the node)
-  and no errors, the one with the fewest pods, then the most free.
+  places with room (a share of the filesystem free, set by the node,
+  and the pod's disk above it if it has a size of its own) and no
+  errors, the one with the fewest pods, then the most free.
   The pod's top, its volumes' disks and its VM directory are on that
   place, and the pod keeps it until it is deleted. The place is in the
   pod's record and in diskd's row of each of its disks, so that a
