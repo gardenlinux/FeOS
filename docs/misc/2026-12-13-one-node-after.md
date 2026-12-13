@@ -90,6 +90,11 @@ minute. Over the whole series the host's IO pressure was 88 to 99 %
 
 ## Why: the node's state is on its EBS root volume
 
+Corrected by `2026-12-13-places.md`: with the pods on the node's local
+disks the limit stays where it was. It is in feosd, before the disk
+is asked for, and the host's IO pressure is not the disks'. What
+follows is what was measured, not why.
+
 The i7i.metal-24xl has six local NVMe instance-store disks of 3.75 TB
 (`nvme1n1` to `nvme6n1`), none of them used. `/var/lib/feos`, with
 diskd's tops, the VMs' directories and the memory files, is on the
@@ -169,7 +174,9 @@ sandboxes came up.
 - Memory per idle sandbox on the host fell by half at 1,800; diskd no
   longer counts.
 - Next: `/var/lib/feos` on the instance store (a RAID 0 of the local
-  NVMe disks), then this series again to find the next limit.
+  NVMe disks), then this series again to find the next limit. Done as
+  ADR 0074 (a place on each disk, no RAID 0): the limit stayed
+  (`2026-12-13-places.md`).
 
 ## How to run it
 

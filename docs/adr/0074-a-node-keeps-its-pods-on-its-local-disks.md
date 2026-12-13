@@ -27,6 +27,11 @@ to syscalls first, beside the guest's `mke2fs`.
   node's state was on its EBS root volume, which also carries the
   container store, the journal and the logs, while its six local NVMe
   disks of 3.75 TB were unused. Nothing in FeOS uses local disks.
+  Run once more with this decision built
+  (`docs/misc/2026-12-13-places.md`), the limit stayed: it is in
+  feosd, before the disk is asked for, and the IO pressure was not the
+  disks'. The pods' writes are off the network volume, which has a
+  fraction of the local disks' room.
 - A pod's IO is its own: its top takes its writes, its VM directory
   the memory of a suspend (ADR 0008), its volumes their writes
   (ADR 0016). What pods share is read: the chunks of their layers,
