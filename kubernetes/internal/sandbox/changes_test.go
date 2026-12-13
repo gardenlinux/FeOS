@@ -127,13 +127,17 @@ func TestTheCacheHoldsTheChangeItWakesFor(t *testing.T) {
 	}
 	inf := toolscache.NewSharedIndexInformer(lw, &sandboxv1.Sandbox{}, 0, toolscache.Indexers{})
 	var c changes
-	if _, err := inf.AddEventHandler(c.handler()); err != nil {
+	reg, err := inf.AddEventHandler(c.handler())
+	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go inf.Run(ctx.Done())
-	if !toolscache.WaitForCacheSync(ctx.Done(), inf.HasSynced) {
+	// The handler's own sync: the informer's says only that the store
+	// holds the list, and the list's add may reach the handler later and
+	// wake the call below before the update.
+	if !toolscache.WaitForCacheSync(ctx.Done(), reg.HasSynced) {
 		t.Fatal("the informer did not sync")
 	}
 
