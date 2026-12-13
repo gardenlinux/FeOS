@@ -206,13 +206,27 @@ chunk stays found when places come or go, and the state directory's own
 directory that takes no new chunks. Each place has a directory
 descriptor of its own, which a read opens a chunk relative to
 (`openat(2)`), as the one directory before. A chunk whose place fails
-to take it goes on the next place, logged. When diskd starts, a chunk
-found twice is kept once, on the place it was found on first in that
-order. A place that leaves takes its share of the cache with it: a
-chunk that is in the object store is fetched again. A chunk that is
-not, of a layer that is not uploaded yet, may be on another place than
-the disk whose layer it is: a place that leaves loses such chunks of
-the other places' disks too, until the node's layers are uploaded.
+to take it goes on the next place, logged. A place that leaves takes
+its share of the cache with it: a chunk that is in the object store is
+fetched again.
+
+**Pinned chunks on their disk's place.** A chunk that only the node
+holds, of a layer not uploaded yet, is on the place of the disk whose
+layer it is, not only where its hash puts it: losing one place's disk
+loses no chunk of another place's disks. A seal writes the chunks of
+its layer onto its disk's place (`Cache::hold_on`), and a memory
+file's onto the place the file is on; a chunk the cache has elsewhere
+is copied there. After every change of the pins, diskd copies each
+pinned chunk onto the place of every disk that pins it where it is not
+there yet (`Cache::keep_on`), the chunks of a base that is not
+uploaded onto the places of all disks on it: a chunk that disks on two
+places pin is on both, so that either place may go. Once no pin or
+seal wants it, uploaded or given up, its copies are trimmed to one, in
+its home if it is there, and it is evicted like any other; an eviction
+takes every copy. When diskd starts, a chunk found twice is counted
+once, its copies kept until the first pins tell which are wanted. An
+import's chunks, in no row yet, are spread by hash until a disk on
+the base pins them.
 
 **Rolling back.** A diskd from before places reads its rows without
 their place and looks for every disk in the state directory: the disks

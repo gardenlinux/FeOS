@@ -91,7 +91,10 @@ to syscalls first, beside the guest's `mke2fs`.
   and one order of use, and stores each chunk on the place its hash
   names: a chunk's hash decides its place as it decides its
   directory. A place that leaves takes its share of the cache with it;
-  its chunks are fetched again.
+  its chunks are fetched again. A chunk that only the node holds, of a
+  layer not uploaded yet, is also on the place of each disk whose layer
+  it is, so that a place that leaves takes no such chunk of another
+  place's disk.
 - **A place that fails.** A place whose IO fails takes no new pods.
   Its pods fail as a node's pods fail when their disk fails; their
   control plane replaces or restores them elsewhere. The other places

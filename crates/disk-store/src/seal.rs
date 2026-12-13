@@ -165,9 +165,11 @@ fn read_parent_chunk(parent: Option<&Entry>, cache: &Cache, raw_len: usize) -> R
             // chain, and "reconstructible" is the cache's whole contract.
             let pf = match fs::File::open(&p) {
                 Ok(f) => f,
+                // Where it is now: in another place's directory, or
+                // fetched into its home (ADR 0074).
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     cache.ensure_local(&h, raw_len as u32)?;
-                    fs::File::open(&p).map_err(Error::Io)?
+                    cache.open_chunk(&h).map_err(Error::Io)?
                 }
                 Err(e) => return Err(Error::Io(e)),
             };
