@@ -392,9 +392,20 @@ chunk whose marker a push still trusts ([the cache](#the-cache)):
     make diskd-lab-up        # a lab diskd with its state in target/diskd/state
     make diskd-lab           # the lab tests against it, as root
     make diskd-lab-drill     # SIGKILL diskd under fio; it must recover
+    hack/diskd/vm-drill      # the same, many times, in a throwaway VM
     make diskd-lab-down      # LAB_FLAGS=--clean also stops its devices
     make diskd-mkscratch     # an XFS volume for the benchmarks
     make diskd-bench-store   # the chunk store's benchmark
+
+A recovery that hangs wedges the device until a reboot, so repeated
+drills run in a VM: `hack/diskd/vm-drill image [kernel.deb ...]` builds
+a Debian cloud image with fio and drgn (and the given kernels), and
+`hack/diskd/vm-drill run <kernel> <diskd> <diskctl> <n>` SIGKILLs diskd
+at a random point of 4 KiB random and 1 MiB sequential loads at queue
+depth 1 and 32 n times, booting a fresh copy after each wedge. A wedge's
+report holds the hung tasks' stacks and the ublk device's state per tag
+(`hack/diskd/ublk-state.py`, drgn), and with `DRILL_TRACE=1` an ftrace
+of who aborted the requests and who ran their task work.
 
 The lab tests are `#[ignore]`d in `cargo test`. Those that need S3 skip
 without `S3_BUCKET` and `AWS_*` in the environment, and use a key prefix

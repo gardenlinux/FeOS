@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# The user-recovery drill, repeated: SIGKILL diskd at a random point
+# while fio runs against its device, start a new diskd, and check that
+# it recovers the device and that fio ends without an error. Each drill
+# picks one of four loads (4 KiB random read/write, 1 MiB sequential
+# read/write, at queue depth 1 or 32, libaio, O_DIRECT).
+#
+# A recovery that does not finish wedges the device and every process
+# that does I/O on it until a reboot. So this runs only in a throwaway
+# VM (hack/diskd/vm-drill boots one and runs this inside), never on a
+# shared host: it refuses to start unless DRILL_THROWAWAY=1.
+#
+# Usage: DRILL_THROWAWAY=1 drill-recovery-loop <diskd> <diskctl> <drills>
+#
+# With DRILL_TRACE=1 the kernel's function tracer records who aborts the
+# ublk requests (with the stack) and who runs their dispatch task work,
+# from each kill on; a wedge's report carries that trace.
+#
+# Prints one line per drill; ends with "drills N pass P fail F wedge W"
+# and exits 0 if every drill passed, 1 on a failure, 2 on a wedge, after
+# which the machine must be rebooted (the wedge's report, with the hung
+# tasks' stacks and, if drgn and the kernel's debug info are installed,
+# the ublk device's state, is in ${DRILL_DIR}/report-*.txt, as is a
+# failure's). Needs root
+# (or sudo), fio, mkfs.ext4 and python3.
+set -uo pipefail
+
+thisDir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+[ "${DRILL_THROWAWAY:-}" = 1 ] || { echo "refusing: runs only in a throwaway VM (DRILL_THROWAWAY=1)" >&2; exit 64; }
+[ $# -eq 3 ] || { echo "usage: drill-recovery-loop <diskd> <diskctl> <drills>" >&2; exit 64; }
+BIN=$(readlink -f "$1")
+CTLBIN=$(readlink -f "$2")
+N=$3
+SUDO=""
+[ "$(id -u)" = 0 ] || SUDO="sudo -n"
+DIR="${DRILL_DIR:-/var/tmp/diskd-drill}"
+STATE="${DIR}/state"
+LOG="${DIR}/diskd.log"
+POD=drill
+# How long a new diskd may take to recover the device and serve.
+UP_TIMEOUT="${DRILL_UP_TIMEOUT:-30}"
+
+${SUDO} mkdir -p "${STATE}"
+${SUDO} chown "$(id -u):$(id -g)" "${DIR}"
+CTL=(${SUDO} "${CTLBIN}" --socket "${STATE}/diskd.sock")
+
+diskd_pid() { pgrep -xf "${BIN} --state-dir ${STATE}" | head -1; }
+
+# Starts diskd; 0 once it serves, 1 if it exited, 2 if it did not serve
+# within UP_TIMEOUT (a recovery that hangs).
+start_diskd() {
+  ${SUDO} rm -f "${STATE}/diskd.sock"
+  ${SUDO} env RUST_LOG="${RUST_LOG:-info}" setsid "${BIN}" --state-dir "${STATE}" >>"${LOG}" 2>&1 </dev/null &
+  local launcher=$!
+  disown
+  local t=$((UP_TIMEOUT * 10))
+  while [ $t -gt 0 ]; do
+    if [ -S "${STATE}/diskd.sock" ]; then
+      ${SUDO} chmod 666 "${STATE}/diskd.sock"
+      return 0
+    fi
+    kill -0 "${launcher}" 2>/dev/null || { [ -S "${STATE}/diskd.sock" ] && return 0; return 1; }
+    sleep 0.1
+    t=$((t - 1))
+  done
+  return 2
+}
+
+# What a wedge looks like from inside: the hung tasks and their stacks,
+# the kernel's log, and the ublk device's state.
+report_wedge() {
+  local out="${DIR}/report-$(date +%s).txt"
+  {
+    echo "=== $(uname -r) diskd=${BIN} drill=$1 load=$2"
+    echo "=== D-state tasks"
+    for p in /proc/[0-9]*; do
+      if grep -q '^State:.*D' "$p/status" 2>/dev/null; then
+        echo "--- $(basename "$p") $(cat "$p/comm")"
+        ${SUDO} cat "$p/stack" 2>/dev/null
+      fi
+    done
+    echo "=== dmesg"
+    ${SUDO} dmesg | tail -80
+    if [ -x "${thisDir}/ublk-state.py" ] && command -v drgn >/dev/null; then
+      echo "=== ublk state (drgn)"
+      ${SUDO} drgn "${thisDir}/ublk-state.py" 2>&1
+    fi
+    if [ "${DRILL_TRACE:-}" = 1 ]; then
+      echo "=== ftrace since the kill"
+      ${SUDO} cat /sys/kernel/tracing/trace
+    fi
+    echo "=== diskd log"
+    tail -40 "${LOG}"
+  } >"${out}" 2>&1
+  echo "${out}"
+}
+
+# A small ext4 base, imported once; a device over it, created once.
+if [ -z "$(diskd_pid)" ]; then
+  start_diskd || { echo "diskd does not start; log:"; tail -20 "${LOG}"; exit 1; }
+fi
+IMG="${DIR}/drill-base.raw"
+if [ ! -f "${IMG}" ]; then
+  truncate -s 1G "${IMG}"
+  /sbin/mkfs.ext4 -q -L drill-base "${IMG}"
+fi
+DEV=$("${CTL[@]}" stats "${POD}" 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)["devices"][0]["dev_path"])' 2>/dev/null)
+if [ -z "${DEV}" ]; then
+  L0=$("${CTL[@]}" import-base "${IMG}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["layer_id"])')
+  DEV=$("${CTL[@]}" create "${POD}" "${L0}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["dev_path"])')
+fi
+[ -b "${DEV}" ] || { echo "no device: ${DEV}"; exit 1; }
+echo "device ${DEV}, diskd ${BIN}, kernel $(uname -r)"
+
+if [ "${DRILL_TRACE:-}" = 1 ]; then
+  ${SUDO} sh -c 'cd /sys/kernel/tracing && echo 0 > tracing_on && echo 16384 > buffer_size_kb &&
+    echo ublk_abort_requests > set_ftrace_filter && echo ublk_rq_task_work_cb >> set_ftrace_filter &&
+    echo ublk_cancel_cmd >> set_ftrace_filter && echo ublk_abort_requests:stacktrace >> set_ftrace_filter &&
+    echo function > current_tracer' || { echo "ftrace setup failed"; exit 1; }
+fi
+
+LOADS=("randrw:4k:1" "randrw:4k:32" "rw:1M:1" "rw:1M:32")
+pass=0 fail=0 wedge=0
+for i in $(seq 1 "${N}"); do
+  load=${LOADS[$((RANDOM % ${#LOADS[@]}))]}
+  IFS=: read -r rw bs qd <<<"${load}"
+  # Kill after 0.3 to 3.0 s of load; the new diskd starts 0 to 1 s later.
+  kill_ms=$((300 + RANDOM % 2700))
+  gap_ms=$((RANDOM % 1000))
+  runtime=$(( (kill_ms + gap_ms) / 1000 + 6 ))
+  fio_out="${DIR}/fio-${i}.out"
+  ${SUDO} fio --name=drill --filename="${DEV}" --rw="${rw}" --rwmixread=70 --bs="${bs}" \
+    --ioengine=libaio --iodepth="${qd}" --direct=1 --size=768M \
+    --runtime="${runtime}" --time_based=1 >"${fio_out}" 2>&1 &
+  fio_pid=$!
+  sleep "$(printf '%d.%03d' $((kill_ms / 1000)) $((kill_ms % 1000)))"
+  d=$(diskd_pid)
+  [ -n "${d}" ] || { echo "drill ${i}: diskd gone before the kill"; exit 1; }
+  if [ "${DRILL_TRACE:-}" = 1 ]; then
+    ${SUDO} sh -c 'echo 0 > /sys/kernel/tracing/tracing_on; echo > /sys/kernel/tracing/trace; echo 1 > /sys/kernel/tracing/tracing_on'
+  fi
+  ${SUDO} kill -9 "${d}"
+  # The old diskd must be gone before the new one recovers: its char
+  # device is released only once it exited.
+  for _ in $(seq 1 600); do kill -0 "${d}" 2>/dev/null || break; sleep 0.05; done
+  if kill -0 "${d}" 2>/dev/null; then
+    wedge=$((wedge + 1))
+    echo "drill ${i} ${load} kill@${kill_ms}ms: WEDGE (the killed diskd does not exit in 30s): $(report_wedge "${i}" "${load}")"
+    break
+  fi
+  sleep "$(printf '%d.%03d' $((gap_ms / 1000)) $((gap_ms % 1000)))"
+  start_diskd
+  up=$?
+  if [ ${up} -eq 2 ]; then
+    wedge=$((wedge + 1))
+    echo "drill ${i} ${load} kill@${kill_ms}ms gap ${gap_ms}ms: WEDGE (no recovery in ${UP_TIMEOUT}s): $(report_wedge "${i}" "${load}")"
+    break
+  elif [ ${up} -ne 0 ]; then
+    fail=$((fail + 1))
+    echo "drill ${i} ${load} kill@${kill_ms}ms gap ${gap_ms}ms: FAIL diskd exited: $(report_wedge "${i}" "${load}")"
+    tail -5 "${LOG}"
+    break
+  fi
+  # fio must end within its runtime and a margin: a request lost in
+  # the recovery would hold it.
+  t=$(( (runtime + 30) * 10 ))
+  while kill -0 "${fio_pid}" 2>/dev/null && [ $t -gt 0 ]; do sleep 0.1; t=$((t - 1)); done
+  if kill -0 "${fio_pid}" 2>/dev/null; then
+    wedge=$((wedge + 1))
+    echo "drill ${i} ${load} kill@${kill_ms}ms gap ${gap_ms}ms: WEDGE (fio hangs after recovery): $(report_wedge "${i}" "${load}")"
+    break
+  fi
+  wait "${fio_pid}"
+  rc=$?
+  errors=$("${CTL[@]}" stats "${POD}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["devices"][0]["errors"])')
+  if [ ${rc} -ne 0 ] || grep -qE "err= ?[1-9]|fio: pid=0, err" "${fio_out}" || [ "${errors}" != 0 ]; then
+    fail=$((fail + 1))
+    echo "drill ${i} ${load} kill@${kill_ms}ms gap ${gap_ms}ms: FAIL fio rc ${rc}, device errors ${errors}"
+    grep -E "err|error" "${fio_out}" | head -4
+    report_wedge "${i}" "${load}" >/dev/null
+    break
+  fi
+  pass=$((pass + 1))
+  rm -f "${fio_out}"
+  echo "drill ${i} ${load} kill@${kill_ms}ms gap ${gap_ms}ms: pass"
+done
+echo "drills $((pass + fail + wedge)) pass ${pass} fail ${fail} wedge ${wedge}"
+[ ${wedge} -gt 0 ] && exit 2
+[ ${fail} -gt 0 ] && exit 1
+exit 0

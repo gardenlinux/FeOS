@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Runs the user-recovery drill (drill-recovery-loop) many times in a
+# throwaway qemu VM, so that a device wedged by a recovery costs a VM
+# reboot and not the host's. Needs qemu-system-x86_64, qemu-img,
+# cloud-localds (cloud-image-utils), /dev/kvm and sudo (for the kvm
+# group).
+#
+#   vm-drill image [kernel.deb ...]
+#       Builds ${VM_DRILL_DIR}/base.qcow2 from Debian 13's cloud image
+#       with fio and drgn, installs the given kernel packages besides
+#       its own (a -dbg package gives drgn the debug info for the wedge
+#       report), and copies every kernel of it to kernels/.
+#   vm-drill run <kernel-version> <diskd> <diskctl> <drills>
+#       Boots a fresh copy of the image on that kernel (kernels/vmlinuz-
+#       <kernel-version>) and runs the drills in it, booting a new copy
+#       after each wedge, until <drills> ran. Prints one line per drill
+#       and a summary "kernel K diskd D: drills N pass P fail F wedge W";
+#       the reports of wedges and failures go to reports/.
+#
+# Environment: VM_DRILL_DIR (default target/diskd/vm-drill), VM_DRILL_PORT
+# (the VM's ssh on 127.0.0.1, default 2259; two runs at once need two of
+# each), VM_DRILL_CPUS (default 4), DRILL_TRACE=1 (an ftrace of the
+# aborts and dispatches in each report, see drill-recovery-loop). Apt
+# drops old backports kernels from its index: download the .deb on a
+# host whose index still has it (apt-get download), and its -dbg package
+# for the wedge report.
+#
+# Example, the 6.12 kernel of the dev VM:
+#   hack/diskd/vm-drill image linux-image-6.12.118+deb13-cloud-amd64_*.deb
+#   hack/diskd/vm-drill run 6.12.118+deb13-cloud-amd64 \
+#     target/x86_64-unknown-linux-musl/release/{diskd,diskctl} 100
+set -uo pipefail
+
+thisDir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+DIR="${VM_DRILL_DIR:-${thisDir}/../../target/diskd/vm-drill}"
+mkdir -p "${DIR}"/{kernels,reports}
+DIR=$(readlink -f "${DIR}")
+PORT="${VM_DRILL_PORT:-2259}"
+IMAGE_URL="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
+
+die() { echo "vm-drill: $*" >&2; exit 1; }
+
+ssh_vm() {
+  ssh -q -i "${DIR}/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=6 -p "${PORT}" drill@127.0.0.1 "$@"
+}
+scp_vm() {
+  scp -q -i "${DIR}/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "${PORT}" "$@"
+}
+
+# boot <disk> [kernel initrd]: starts the VM in the background and waits
+# for its ssh.
+boot() {
+  local disk=$1 extra=()
+  [ $# -eq 3 ] && extra=(-kernel "$2" -initrd "$3"
+    -append "root=/dev/vda1 rw console=ttyS0 panic=10 hung_task_timeout_secs=0")
+  sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" \
+    --groups="$(id -g),$(getent group kvm | cut -d: -f3)" --inh-caps=-all \
+    qemu-system-x86_64 -enable-kvm -cpu host -smp "${VM_DRILL_CPUS:-4}" -m 4096 -display none \
+    -drive file="${disk}",if=virtio,cache=unsafe \
+    -drive file="${DIR}/seed.iso",if=virtio,format=raw,readonly=on \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:"${PORT}"-:22 -device virtio-net-pci,netdev=n0 \
+    -serial file:"${disk}.console" -daemonize -pidfile "${DIR}/qemu.pid" "${extra[@]}" \
+    || die "qemu did not start"
+  for _ in $(seq 1 60); do
+    ssh_vm true 2>/dev/null && return 0
+    sleep 2
+  done
+  die "VM does not answer on ssh; console: ${disk}.console"
+}
+
+halt() {
+  [ -f "${DIR}/qemu.pid" ] || return 0
+  local pid
+  pid=$(cat "${DIR}/qemu.pid")
+  kill "${pid}" 2>/dev/null
+  for _ in $(seq 1 50); do kill -0 "${pid}" 2>/dev/null || break; sleep 0.1; done
+  rm -f "${DIR}/qemu.pid"
+}
+
+cmd_image() {
+  command -v qemu-system-x86_64 >/dev/null || die "qemu-system-x86_64 not found"
+  command -v cloud-localds >/dev/null || die "cloud-localds not found"
+  [ -f "${DIR}/key" ] || ssh-keygen -q -t ed25519 -N '' -C vm-drill -f "${DIR}/key"
+  if [ ! -f "${DIR}/debian.qcow2" ]; then
+    curl -sSfL -o "${DIR}/debian.qcow2.part" "${IMAGE_URL}" || die "download"
+    mv "${DIR}/debian.qcow2.part" "${DIR}/debian.qcow2"
+  fi
+  cat >"${DIR}/user-data" <<EOF
+#cloud-config
+users:
+  - name: drill
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - $(cat "${DIR}/key.pub")
+ssh_pwauth: false
+EOF
+  printf 'instance-id: vm-drill\nlocal-hostname: vm-drill\n' >"${DIR}/meta-data"
+  cloud-localds "${DIR}/seed.iso" "${DIR}/user-data" "${DIR}/meta-data" || die "seed"
+  rm -f "${DIR}/base.qcow2"
+  qemu-img create -q -f qcow2 -b debian.qcow2 -F qcow2 "${DIR}/base.qcow2" 24G
+  boot "${DIR}/base.qcow2"
+  ssh_vm 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends fio python3-drgn e2fsprogs >/dev/null' \
+    || { halt; die "packages"; }
+  if [ $# -gt 0 ]; then
+    scp_vm "$@" drill@127.0.0.1:/tmp/ || { halt; die "copy of the kernels"; }
+    # A backports kernel names a linux-base package of its own that
+    # trixie does not have; it needs nothing of it.
+    ssh_vm 'sudo dpkg -i --force-depends /tmp/*.deb >/dev/null && rm -f /tmp/*.deb' \
+      || { halt; die "kernel packages"; }
+  fi
+  local k
+  for k in $(ssh_vm 'ls /boot | sed -n "s/^vmlinuz-//p"'); do
+    ssh_vm "sudo cat /boot/vmlinuz-${k}" >"${DIR}/kernels/vmlinuz-${k}"
+    ssh_vm "sudo cat /boot/initrd.img-${k}" >"${DIR}/kernels/initrd-${k}"
+    echo "kernel ${k}"
+  done
+  ssh_vm 'sudo apt-get clean; sudo poweroff' || true
+  sleep 3
+  halt
+  echo "image ${DIR}/base.qcow2"
+}
+
+cmd_run() {
+  [ $# -eq 4 ] || die "usage: vm-drill run <kernel-version> <diskd> <diskctl> <drills>"
+  local kver=$1 diskd=$2 diskctl=$3 total=$4
+  local kern="${DIR}/kernels/vmlinuz-${kver}" initrd="${DIR}/kernels/initrd-${kver}"
+  [ -f "${kern}" ] || die "no kernel ${kern}: vm-drill image first"
+  [ -f "${DIR}/base.qcow2" ] || die "no image: vm-drill image first"
+  local done_=0 pass=0 fail=0 wedge=0 out rc
+  while [ ${done_} -lt "${total}" ]; do
+    halt
+    rm -f "${DIR}/run.qcow2"
+    qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 "${DIR}/run.qcow2"
+    boot "${DIR}/run.qcow2" "${kern}" "${initrd}"
+    ssh_vm 'mkdir -p drill && sudo modprobe ublk_drv' || die "ublk_drv"
+    scp_vm "${diskd}" "${diskctl}" "${thisDir}/drill-recovery-loop" "${thisDir}/ublk-state.py" \
+      drill@127.0.0.1:drill/ || die "copy"
+    out=$(ssh_vm "DRILL_THROWAWAY=1 DRILL_TRACE=${DRILL_TRACE:-} drill/drill-recovery-loop drill/diskd drill/diskctl $((total - done_))" \
+      | tee -a /dev/stderr | tail -1)
+    rc=${PIPESTATUS[0]}
+    if [[ "${out}" =~ ^drills\ ([0-9]+)\ pass\ ([0-9]+)\ fail\ ([0-9]+)\ wedge\ ([0-9]+) ]]; then
+      done_=$((done_ + BASH_REMATCH[1])); pass=$((pass + BASH_REMATCH[2]))
+      fail=$((fail + BASH_REMATCH[3])); wedge=$((wedge + BASH_REMATCH[4]))
+    else
+      halt
+      die "the drill ended without its summary (rc ${rc})"
+    fi
+    scp_vm "drill@127.0.0.1:/var/tmp/diskd-drill/report-*.txt" "${DIR}/reports/" 2>/dev/null
+  done
+  halt
+  rm -f "${DIR}/run.qcow2"
+  echo "kernel ${kver} diskd ${diskd}: drills ${done_} pass ${pass} fail ${fail} wedge ${wedge}"
+}
+
+case "${1:-}" in
+image) shift; cmd_image "$@" ;;
+run) shift; cmd_run "$@" ;;
+*) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 64 ;;
+esac
