@@ -15,6 +15,7 @@
 
 mod args;
 mod dev;
+mod prepare;
 mod state;
 mod stats;
 mod svc;
@@ -71,6 +72,14 @@ fn notify_ready() {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), String> {
     init_tracing();
+    // `diskd prepare`: the node's local disks, before diskd and feosd
+    // start (ADR 0074).
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "prepare")
+    {
+        return prepare::run().await;
+    }
     let args = args::Args::parse();
     let socket = args.socket();
     let s3_prefix = args.s3_prefix();
