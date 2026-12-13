@@ -50,6 +50,15 @@ pub struct Args {
     #[arg(long, env = "DISKD_S3_PREFIX", default_value = "")]
     s3_prefix: String,
 
+    /// The node's places (ADR 0074): one per line, `<name> <directory>`,
+    /// each on a local disk of its own, written by the node's setup. A
+    /// disk's top goes on the place its caller names, in
+    /// `<directory>/disk/`; the chunk cache is spread over them by hash.
+    /// Without the file, or with one that names none, the one place is
+    /// `root`: the state directory.
+    #[arg(long, default_value = feos_utils::places::PLACES_FILE)]
+    pub places_file: PathBuf,
+
     /// On SIGTERM, serve on until no process holds the lock of this file,
     /// such as feosd's /var/lib/feos/feosd.lock, then exit: for a diskd
     /// stopped together with a feosd that suspends its pods first, whose
@@ -99,6 +108,7 @@ mod tests {
         assert_eq!(a.s3_concurrency, 16);
         assert_eq!(a.mem_readahead, 8);
         assert_eq!(a.s3_prefix(), "");
+        assert_eq!(a.places_file, PathBuf::from("/var/lib/feos/places"));
     }
 
     #[test]

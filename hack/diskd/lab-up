@@ -2,7 +2,9 @@
 # Starts diskd under sudo for the labs, with its state in target/diskd/state.
 # S3 is used if S3_BUCKET and the AWS_* variables are in the environment
 # (and SSL_CERT_FILE, for a store whose certificate a private CA issued);
-# nothing is read from files. Usage: hack/diskd/lab-up [diskd args]
+# nothing is read from files. Its places (ADR 0074) are those of
+# DISKD_PLACES_FILE, by default <state>/places, never the node's: without
+# that file, root alone. Usage: hack/diskd/lab-up [diskd args]
 set -euo pipefail
 
 thisDir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
@@ -31,7 +33,8 @@ sudo AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}" \
      ${SSL_CERT_FILE:+SSL_CERT_FILE="${SSL_CERT_FILE}"} \
      S3_BUCKET="${S3_BUCKET:-}" \
      RUST_LOG="${RUST_LOG:-info}" \
-     "${BIN}" --state-dir "${STATE}" "$@" >"${LOG}" 2>&1 &
+     "${BIN}" --state-dir "${STATE}" --places-file "${DISKD_PLACES_FILE:-${STATE}/places}" \
+     "$@" >"${LOG}" 2>&1 &
 DPID=$!
 
 for _ in $(seq 1 600); do

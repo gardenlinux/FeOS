@@ -45,6 +45,10 @@ enum Cmd {
         /// Layer ids, L0 first.
         #[arg(required = true)]
         chain: Vec<String>,
+        /// The place the top goes on, by its name in the places file;
+        /// root, diskd's state directory, by default.
+        #[arg(long, default_value = "")]
+        place: String,
     },
     /// Drop a device row (stop it first).
     Delete { pod_id: String },
@@ -55,6 +59,9 @@ enum Cmd {
         /// S3 key of a head.json (snapshots/<id>/<epoch>/head.json).
         #[arg(long)]
         head: Option<String>,
+        /// With --head, the place the top goes on, as for create.
+        #[arg(long, default_value = "")]
+        place: String,
     },
     /// Stop a device, keep its top (short-idle pause).
     Stop { pod_id: String },
@@ -241,12 +248,17 @@ async fn main() -> Result<(), String> {
             }))
             .map_err(|e| e.to_string())?
         }
-        Cmd::Create { pod_id, chain } => {
+        Cmd::Create {
+            pod_id,
+            chain,
+            place,
+        } => {
             let d = c!()
                 .create_disk(pb::CreateDiskRequest {
                     pod_id,
                     chain,
                     logical_size: 0,
+                    place,
                 })
                 .await
                 .map_err(|e| e.message().to_string())?
@@ -254,6 +266,7 @@ async fn main() -> Result<(), String> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "pod_id": d.pod_id, "dev_path": d.dev_path,
                 "link_path": d.link_path, "size_bytes": d.size_bytes,
+                "place": d.place,
             }))
             .map_err(|e| e.to_string())?
         }
@@ -263,17 +276,22 @@ async fn main() -> Result<(), String> {
                 .map_err(|e| e.message().to_string())?;
             "ok".into()
         }
-        Cmd::Open { pod_id, head } => {
+        Cmd::Open {
+            pod_id,
+            head,
+            place,
+        } => {
             let d = c!()
                 .open_disk(pb::OpenDiskRequest {
                     pod_id,
                     head_key: head.unwrap_or_default(),
+                    place,
                 })
                 .await
-                .map_err(|e| e.message().to_string())?
+                .map_err(|e| format!("{}: {}", e.code(), e.message()))?
                 .into_inner();
             serde_json::to_string_pretty(&serde_json::json!({
-                "dev_path": d.dev_path, "link_path": d.link_path,
+                "dev_path": d.dev_path, "link_path": d.link_path, "place": d.place,
             }))
             .map_err(|e| e.to_string())?
         }
@@ -396,6 +414,12 @@ async fn main() -> Result<(), String> {
                     "s3_fetches": m.s3_fetches, "s3_fetch_bytes": m.s3_fetch_bytes,
                     "removes": m.removes, "pages_reclaimed": m.pages_reclaimed,
                     "errors": m.errors,
+                })).collect::<Vec<_>>(),
+                "places": s.places.iter().map(|p| serde_json::json!({
+                    "name": p.name, "dir": p.dir, "cache": p.cache,
+                })).collect::<Vec<_>>(),
+                "lost_disks": s.lost_disks.iter().map(|l| serde_json::json!({
+                    "pod_id": l.pod_id, "place": l.place, "reason": l.reason,
                 })).collect::<Vec<_>>(),
             }))
             .map_err(|e| e.to_string())?

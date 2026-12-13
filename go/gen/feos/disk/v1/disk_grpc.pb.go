@@ -56,12 +56,16 @@ type DiskServiceClient interface {
 	// Chunks a raw image file into a base layer, L0. A file whose name ends
 	// in .zst is a zstd-compressed image.
 	ImportBase(ctx context.Context, in *ImportBaseRequest, opts ...grpc.CallOption) (*Layer, error)
-	// Starts a device for a pod over a chain and a fresh top, and links it
-	// at <state>/live/<pod>/disk.
+	// Starts a device for a pod over a chain and a fresh top on one of the
+	// node's places (ADR 0074), and links it at <place>/live/<pod>/disk.
 	CreateDisk(ctx context.Context, in *CreateDiskRequest, opts ...grpc.CallOption) (*Device, error)
-	// Starts the device of a pod whose disk this node has, or with head_key
-	// one whose head another node uploaded. A device that is already
-	// started is returned as it is.
+	// Starts the device of a pod whose disk this node has, on the place it
+	// is on, or with head_key one whose head another node uploaded, on the
+	// place the request names. A device that is already started is
+	// returned as it is. A disk the node has lost fails with DATA_LOSS and
+	// is never started anew from an empty top: its place is not on the
+	// node any more, or its directory or top is gone from it, as when the
+	// place's disk was replaced (Stats lists it). RemoveDevice forgets it.
 	OpenDisk(ctx context.Context, in *OpenDiskRequest, opts ...grpc.CallOption) (*Device, error)
 	// Stops the device and keeps its top.
 	StopDisk(ctx context.Context, in *StopDiskRequest, opts ...grpc.CallOption) (*Empty, error)
@@ -382,12 +386,16 @@ type DiskServiceServer interface {
 	// Chunks a raw image file into a base layer, L0. A file whose name ends
 	// in .zst is a zstd-compressed image.
 	ImportBase(context.Context, *ImportBaseRequest) (*Layer, error)
-	// Starts a device for a pod over a chain and a fresh top, and links it
-	// at <state>/live/<pod>/disk.
+	// Starts a device for a pod over a chain and a fresh top on one of the
+	// node's places (ADR 0074), and links it at <place>/live/<pod>/disk.
 	CreateDisk(context.Context, *CreateDiskRequest) (*Device, error)
-	// Starts the device of a pod whose disk this node has, or with head_key
-	// one whose head another node uploaded. A device that is already
-	// started is returned as it is.
+	// Starts the device of a pod whose disk this node has, on the place it
+	// is on, or with head_key one whose head another node uploaded, on the
+	// place the request names. A device that is already started is
+	// returned as it is. A disk the node has lost fails with DATA_LOSS and
+	// is never started anew from an empty top: its place is not on the
+	// node any more, or its directory or top is gone from it, as when the
+	// place's disk was replaced (Stats lists it). RemoveDevice forgets it.
 	OpenDisk(context.Context, *OpenDiskRequest) (*Device, error)
 	// Stops the device and keeps its top.
 	StopDisk(context.Context, *StopDiskRequest) (*Empty, error)

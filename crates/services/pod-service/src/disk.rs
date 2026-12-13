@@ -127,6 +127,7 @@ impl Disks {
         let request = OpenDiskRequest {
             pod_id: disk.to_string(),
             head_key: String::new(),
+            place: String::new(),
         };
         // diskd may be starting, and recovering its devices first.
         let deadline = Instant::now() + DISKD_WAIT;
@@ -178,6 +179,7 @@ impl Disks {
                 pod_id: disk.to_string(),
                 chain: vec![chain],
                 logical_size: size,
+                place: String::new(),
             };
             async move { client.create_disk(request).await }
         };
@@ -233,6 +235,7 @@ impl Disks {
         let request = OpenDiskRequest {
             pod_id: pod_id.to_string(),
             head_key: head_key.to_string(),
+            place: String::new(),
         };
         let device = self.client().open_disk(request).await.map_err(diskd)?;
         info!("Disks: {pod_id}'s disk comes from {head_key}");
@@ -311,6 +314,7 @@ impl Disks {
             pod_id: pod_id.to_string(),
             chain: vec![blank.to_string(), layer.to_string()],
             logical_size: size,
+            place: String::new(),
         };
         let device = self.client().create_disk(request).await.map_err(diskd)?;
         Ok(device.into_inner().link_path)
@@ -324,6 +328,7 @@ impl Disks {
                 pod_id: pod_id.to_string(),
                 chain: vec![chain],
                 logical_size: size,
+                place: String::new(),
             };
             async move { client.create_disk(request).await }
         };

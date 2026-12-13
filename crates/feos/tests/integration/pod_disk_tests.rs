@@ -128,6 +128,7 @@ async fn plant(pod_id: &str, names: &[&str], marker: &str) -> Result<()> {
         .open_disk(OpenDiskRequest {
             pod_id: pod_id.to_string(),
             head_key: String::new(),
+            place: String::new(),
         })
         .await?
         .into_inner();
@@ -706,6 +707,7 @@ async fn fill(pod_id: &str) -> Result<()> {
         .open_disk(OpenDiskRequest {
             pod_id: pod_id.to_string(),
             head_key: String::new(),
+            place: String::new(),
         })
         .await?
         .into_inner();

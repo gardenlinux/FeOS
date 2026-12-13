@@ -11,12 +11,16 @@ service DiskService {
   // Chunks a raw image file into a base layer, L0. A file whose name ends
   // in .zst is a zstd-compressed image.
   rpc ImportBase(ImportBaseRequest) returns (Layer);
-  // Starts a device for a pod over a chain and a fresh top, and links it
-  // at <state>/live/<pod>/disk.
+  // Starts a device for a pod over a chain and a fresh top on one of the
+  // node's places (ADR 0074), and links it at <place>/live/<pod>/disk.
   rpc CreateDisk(CreateDiskRequest) returns (Device);
-  // Starts the device of a pod whose disk this node has, or with head_key
-  // one whose head another node uploaded. A device that is already
-  // started is returned as it is.
+  // Starts the device of a pod whose disk this node has, on the place it
+  // is on, or with head_key one whose head another node uploaded, on the
+  // place the request names. A device that is already started is
+  // returned as it is. A disk the node has lost fails with DATA_LOSS and
+  // is never started anew from an empty top: its place is not on the
+  // node any more, or its directory or top is gone from it, as when the
+  // place's disk was replaced (Stats lists it). RemoveDevice forgets it.
   rpc OpenDisk(OpenDiskRequest) returns (Device);
   // Stops the device and keeps its top.
   rpc StopDisk(StopDiskRequest) returns (Empty);
@@ -137,6 +141,10 @@ message CreateDiskRequest {
   // The disk's size in bytes, at least the chain's: 0, or a smaller
   // size, takes the chain's. What lies beyond the chain reads as zeroes.
   uint64 logical_size = 3;
+  // The place the disk's top is on, by its name in the node's places
+  // file (ADR 0074): "root", or empty, for diskd's state directory. A
+  // place diskd does not have fails with FAILED_PRECONDITION.
+  string place = 4;
 }
 
 message OpenDiskRequest {
@@ -145,6 +153,9 @@ message OpenDiskRequest {
   // its manifests, record the pod here and start the device over its
   // chain with a fresh top.
   string head_key = 2;
+  // With head_key, the place the disk's top goes on, as in CreateDisk.
+  // Without, the disk opens on the place it is on.
+  string place = 3;
 }
 
 message BakeRequest {
@@ -205,9 +216,12 @@ message Device {
   string pod_id = 1;
   // /dev/ublkb<N>
   string dev_path = 2;
-  // <state>/live/<pod>/disk, a symlink to dev_path.
+  // <place>/live/<pod>/disk, a symlink to dev_path: <state>/live/<pod>/disk
+  // on root, <place's directory>/disk/live/<pod>/disk on another place.
   string link_path = 3;
   uint64 size_bytes = 4;
+  // The place the disk is on, "root" for diskd's state directory.
+  string place = 5;
 }
 
 message StatsRequest {
@@ -263,6 +277,27 @@ message StatsResponse {
   string object_store_id = 10;
   // diskd's version.
   string version = 11;
+  // The disks diskd has a row of and cannot serve (ADR 0074): their
+  // place is not on the node, or their directory or top is gone from it.
+  repeated LostDisk lost_disks = 12;
+  // The places diskd has, by name: the places file's, or root alone.
+  repeated DiskPlace places = 13;
+}
+
+message LostDisk {
+  string pod_id = 1;
+  // The place its row names.
+  string place = 2;
+  // Why it cannot be served.
+  string reason = 3;
+}
+
+message DiskPlace {
+  string name = 1;
+  // The directory diskd keeps the place's tops and chunks in.
+  string dir = 2;
+  // Whether the place takes chunks of the cache: its directory is there.
+  bool cache = 3;
 }
 
 message FsckRequest {

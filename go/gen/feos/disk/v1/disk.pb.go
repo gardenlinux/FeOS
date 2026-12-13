@@ -380,7 +380,11 @@ type CreateDiskRequest struct {
 	Chain []string `protobuf:"bytes,2,rep,name=chain,proto3" json:"chain,omitempty"`
 	// The disk's size in bytes, at least the chain's: 0, or a smaller
 	// size, takes the chain's. What lies beyond the chain reads as zeroes.
-	LogicalSize   uint64 `protobuf:"varint,3,opt,name=logical_size,json=logicalSize,proto3" json:"logical_size,omitempty"`
+	LogicalSize uint64 `protobuf:"varint,3,opt,name=logical_size,json=logicalSize,proto3" json:"logical_size,omitempty"`
+	// The place the disk's top is on, by its name in the node's places
+	// file (ADR 0074): "root", or empty, for diskd's state directory. A
+	// place diskd does not have fails with FAILED_PRECONDITION.
+	Place         string `protobuf:"bytes,4,opt,name=place,proto3" json:"place,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -436,13 +440,23 @@ func (x *CreateDiskRequest) GetLogicalSize() uint64 {
 	return 0
 }
 
+func (x *CreateDiskRequest) GetPlace() string {
+	if x != nil {
+		return x.Place
+	}
+	return ""
+}
+
 type OpenDiskRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	PodId string                 `protobuf:"bytes,1,opt,name=pod_id,json=podId,proto3" json:"pod_id,omitempty"`
 	// The S3 key of a head (snapshots/<pod>/<epoch>/head.json): pull it and
 	// its manifests, record the pod here and start the device over its
 	// chain with a fresh top.
-	HeadKey       string `protobuf:"bytes,2,opt,name=head_key,json=headKey,proto3" json:"head_key,omitempty"`
+	HeadKey string `protobuf:"bytes,2,opt,name=head_key,json=headKey,proto3" json:"head_key,omitempty"`
+	// With head_key, the place the disk's top goes on, as in CreateDisk.
+	// Without, the disk opens on the place it is on.
+	Place         string `protobuf:"bytes,3,opt,name=place,proto3" json:"place,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -487,6 +501,13 @@ func (x *OpenDiskRequest) GetPodId() string {
 func (x *OpenDiskRequest) GetHeadKey() string {
 	if x != nil {
 		return x.HeadKey
+	}
+	return ""
+}
+
+func (x *OpenDiskRequest) GetPlace() string {
+	if x != nil {
+		return x.Place
 	}
 	return ""
 }
@@ -922,9 +943,12 @@ type Device struct {
 	PodId string                 `protobuf:"bytes,1,opt,name=pod_id,json=podId,proto3" json:"pod_id,omitempty"`
 	// /dev/ublkb<N>
 	DevPath string `protobuf:"bytes,2,opt,name=dev_path,json=devPath,proto3" json:"dev_path,omitempty"`
-	// <state>/live/<pod>/disk, a symlink to dev_path.
-	LinkPath      string `protobuf:"bytes,3,opt,name=link_path,json=linkPath,proto3" json:"link_path,omitempty"`
-	SizeBytes     uint64 `protobuf:"varint,4,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	// <place>/live/<pod>/disk, a symlink to dev_path: <state>/live/<pod>/disk
+	// on root, <place's directory>/disk/live/<pod>/disk on another place.
+	LinkPath  string `protobuf:"bytes,3,opt,name=link_path,json=linkPath,proto3" json:"link_path,omitempty"`
+	SizeBytes uint64 `protobuf:"varint,4,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	// The place the disk is on, "root" for diskd's state directory.
+	Place         string `protobuf:"bytes,5,opt,name=place,proto3" json:"place,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -985,6 +1009,13 @@ func (x *Device) GetSizeBytes() uint64 {
 		return x.SizeBytes
 	}
 	return 0
+}
+
+func (x *Device) GetPlace() string {
+	if x != nil {
+		return x.Place
+	}
+	return ""
 }
 
 type StatsRequest struct {
@@ -1272,7 +1303,12 @@ type StatsResponse struct {
 	// Empty without one.
 	ObjectStoreId string `protobuf:"bytes,10,opt,name=object_store_id,json=objectStoreId,proto3" json:"object_store_id,omitempty"`
 	// diskd's version.
-	Version       string `protobuf:"bytes,11,opt,name=version,proto3" json:"version,omitempty"`
+	Version string `protobuf:"bytes,11,opt,name=version,proto3" json:"version,omitempty"`
+	// The disks diskd has a row of and cannot serve (ADR 0074): their
+	// place is not on the node, or their directory or top is gone from it.
+	LostDisks []*LostDisk `protobuf:"bytes,12,rep,name=lost_disks,json=lostDisks,proto3" json:"lost_disks,omitempty"`
+	// The places diskd has, by name: the places file's, or root alone.
+	Places        []*DiskPlace `protobuf:"bytes,13,rep,name=places,proto3" json:"places,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1384,6 +1420,144 @@ func (x *StatsResponse) GetVersion() string {
 	return ""
 }
 
+func (x *StatsResponse) GetLostDisks() []*LostDisk {
+	if x != nil {
+		return x.LostDisks
+	}
+	return nil
+}
+
+func (x *StatsResponse) GetPlaces() []*DiskPlace {
+	if x != nil {
+		return x.Places
+	}
+	return nil
+}
+
+type LostDisk struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	PodId string                 `protobuf:"bytes,1,opt,name=pod_id,json=podId,proto3" json:"pod_id,omitempty"`
+	// The place its row names.
+	Place string `protobuf:"bytes,2,opt,name=place,proto3" json:"place,omitempty"`
+	// Why it cannot be served.
+	Reason        string `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LostDisk) Reset() {
+	*x = LostDisk{}
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LostDisk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LostDisk) ProtoMessage() {}
+
+func (x *LostDisk) ProtoReflect() protoreflect.Message {
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LostDisk.ProtoReflect.Descriptor instead.
+func (*LostDisk) Descriptor() ([]byte, []int) {
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *LostDisk) GetPodId() string {
+	if x != nil {
+		return x.PodId
+	}
+	return ""
+}
+
+func (x *LostDisk) GetPlace() string {
+	if x != nil {
+		return x.Place
+	}
+	return ""
+}
+
+func (x *LostDisk) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type DiskPlace struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// The directory diskd keeps the place's tops and chunks in.
+	Dir string `protobuf:"bytes,2,opt,name=dir,proto3" json:"dir,omitempty"`
+	// Whether the place takes chunks of the cache: its directory is there.
+	Cache         bool `protobuf:"varint,3,opt,name=cache,proto3" json:"cache,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DiskPlace) Reset() {
+	*x = DiskPlace{}
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DiskPlace) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DiskPlace) ProtoMessage() {}
+
+func (x *DiskPlace) ProtoReflect() protoreflect.Message {
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DiskPlace.ProtoReflect.Descriptor instead.
+func (*DiskPlace) Descriptor() ([]byte, []int) {
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *DiskPlace) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *DiskPlace) GetDir() string {
+	if x != nil {
+		return x.Dir
+	}
+	return ""
+}
+
+func (x *DiskPlace) GetCache() bool {
+	if x != nil {
+		return x.Cache
+	}
+	return false
+}
+
 type FsckRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Also probe S3 for chunks missing locally.
@@ -1394,7 +1568,7 @@ type FsckRequest struct {
 
 func (x *FsckRequest) Reset() {
 	*x = FsckRequest{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[20]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1406,7 +1580,7 @@ func (x *FsckRequest) String() string {
 func (*FsckRequest) ProtoMessage() {}
 
 func (x *FsckRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[20]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1419,7 +1593,7 @@ func (x *FsckRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FsckRequest.ProtoReflect.Descriptor instead.
 func (*FsckRequest) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{20}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *FsckRequest) GetCheckS3() bool {
@@ -1441,7 +1615,7 @@ type FsckReport struct {
 
 func (x *FsckReport) Reset() {
 	*x = FsckReport{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[21]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1453,7 +1627,7 @@ func (x *FsckReport) String() string {
 func (*FsckReport) ProtoMessage() {}
 
 func (x *FsckReport) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[21]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1466,7 +1640,7 @@ func (x *FsckReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FsckReport.ProtoReflect.Descriptor instead.
 func (*FsckReport) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{21}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *FsckReport) GetCompleteLayers() []string {
@@ -1523,7 +1697,7 @@ type SweepRequest struct {
 
 func (x *SweepRequest) Reset() {
 	*x = SweepRequest{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[22]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1535,7 +1709,7 @@ func (x *SweepRequest) String() string {
 func (*SweepRequest) ProtoMessage() {}
 
 func (x *SweepRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[22]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1548,7 +1722,7 @@ func (x *SweepRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SweepRequest.ProtoReflect.Descriptor instead.
 func (*SweepRequest) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{22}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *SweepRequest) GetLiveHeads() []string {
@@ -1608,7 +1782,7 @@ type LiveLayersRequest struct {
 
 func (x *LiveLayersRequest) Reset() {
 	*x = LiveLayersRequest{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[23]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1620,7 +1794,7 @@ func (x *LiveLayersRequest) String() string {
 func (*LiveLayersRequest) ProtoMessage() {}
 
 func (x *LiveLayersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[23]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1633,7 +1807,7 @@ func (x *LiveLayersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LiveLayersRequest.ProtoReflect.Descriptor instead.
 func (*LiveLayersRequest) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{23}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{25}
 }
 
 type LiveLayersResponse struct {
@@ -1645,7 +1819,7 @@ type LiveLayersResponse struct {
 
 func (x *LiveLayersResponse) Reset() {
 	*x = LiveLayersResponse{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[24]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1657,7 +1831,7 @@ func (x *LiveLayersResponse) String() string {
 func (*LiveLayersResponse) ProtoMessage() {}
 
 func (x *LiveLayersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[24]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1670,7 +1844,7 @@ func (x *LiveLayersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LiveLayersResponse.ProtoReflect.Descriptor instead.
 func (*LiveLayersResponse) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{24}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *LiveLayersResponse) GetLayers() []string {
@@ -1702,7 +1876,7 @@ type SweepReport struct {
 
 func (x *SweepReport) Reset() {
 	*x = SweepReport{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[25]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1714,7 +1888,7 @@ func (x *SweepReport) String() string {
 func (*SweepReport) ProtoMessage() {}
 
 func (x *SweepReport) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[25]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1727,7 +1901,7 @@ func (x *SweepReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SweepReport.ProtoReflect.Descriptor instead.
 func (*SweepReport) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{25}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *SweepReport) GetSnapshotObjectsDeleted() uint64 {
@@ -1816,7 +1990,7 @@ type OpenMemoryRequest struct {
 
 func (x *OpenMemoryRequest) Reset() {
 	*x = OpenMemoryRequest{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[26]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1828,7 +2002,7 @@ func (x *OpenMemoryRequest) String() string {
 func (*OpenMemoryRequest) ProtoMessage() {}
 
 func (x *OpenMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[26]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1841,7 +2015,7 @@ func (x *OpenMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenMemoryRequest.ProtoReflect.Descriptor instead.
 func (*OpenMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{26}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *OpenMemoryRequest) GetPodId() string {
@@ -1879,7 +2053,7 @@ type Memory struct {
 
 func (x *Memory) Reset() {
 	*x = Memory{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[27]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1891,7 +2065,7 @@ func (x *Memory) String() string {
 func (*Memory) ProtoMessage() {}
 
 func (x *Memory) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[27]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1904,7 +2078,7 @@ func (x *Memory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Memory.ProtoReflect.Descriptor instead.
 func (*Memory) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{27}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *Memory) GetPodId() string {
@@ -1951,7 +2125,7 @@ type CloseMemoryRequest struct {
 
 func (x *CloseMemoryRequest) Reset() {
 	*x = CloseMemoryRequest{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[28]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1963,7 +2137,7 @@ func (x *CloseMemoryRequest) String() string {
 func (*CloseMemoryRequest) ProtoMessage() {}
 
 func (x *CloseMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[28]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1976,7 +2150,7 @@ func (x *CloseMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseMemoryRequest.ProtoReflect.Descriptor instead.
 func (*CloseMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{28}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *CloseMemoryRequest) GetPodId() string {
@@ -2015,7 +2189,7 @@ type MemoryStats struct {
 
 func (x *MemoryStats) Reset() {
 	*x = MemoryStats{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[29]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2027,7 +2201,7 @@ func (x *MemoryStats) String() string {
 func (*MemoryStats) ProtoMessage() {}
 
 func (x *MemoryStats) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[29]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2040,7 +2214,7 @@ func (x *MemoryStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryStats.ProtoReflect.Descriptor instead.
 func (*MemoryStats) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{29}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *MemoryStats) GetPodId() string {
@@ -2150,7 +2324,7 @@ type RemoveDeviceRequest struct {
 
 func (x *RemoveDeviceRequest) Reset() {
 	*x = RemoveDeviceRequest{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[30]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2162,7 +2336,7 @@ func (x *RemoveDeviceRequest) String() string {
 func (*RemoveDeviceRequest) ProtoMessage() {}
 
 func (x *RemoveDeviceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[30]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2175,7 +2349,7 @@ func (x *RemoveDeviceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveDeviceRequest.ProtoReflect.Descriptor instead.
 func (*RemoveDeviceRequest) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{30}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *RemoveDeviceRequest) GetPodId() string {
@@ -2193,7 +2367,7 @@ type RemoveDeviceResponse struct {
 
 func (x *RemoveDeviceResponse) Reset() {
 	*x = RemoveDeviceResponse{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[31]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2205,7 +2379,7 @@ func (x *RemoveDeviceResponse) String() string {
 func (*RemoveDeviceResponse) ProtoMessage() {}
 
 func (x *RemoveDeviceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[31]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2218,7 +2392,7 @@ func (x *RemoveDeviceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveDeviceResponse.ProtoReflect.Descriptor instead.
 func (*RemoveDeviceResponse) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{31}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{33}
 }
 
 type PutHeadRequest struct {
@@ -2239,7 +2413,7 @@ type PutHeadRequest struct {
 
 func (x *PutHeadRequest) Reset() {
 	*x = PutHeadRequest{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[32]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2251,7 +2425,7 @@ func (x *PutHeadRequest) String() string {
 func (*PutHeadRequest) ProtoMessage() {}
 
 func (x *PutHeadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[32]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2264,7 +2438,7 @@ func (x *PutHeadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PutHeadRequest.ProtoReflect.Descriptor instead.
 func (*PutHeadRequest) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{32}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *PutHeadRequest) GetPodId() string {
@@ -2305,7 +2479,7 @@ type GetHeadRequest struct {
 
 func (x *GetHeadRequest) Reset() {
 	*x = GetHeadRequest{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[33]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2317,7 +2491,7 @@ func (x *GetHeadRequest) String() string {
 func (*GetHeadRequest) ProtoMessage() {}
 
 func (x *GetHeadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[33]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2330,7 +2504,7 @@ func (x *GetHeadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetHeadRequest.ProtoReflect.Descriptor instead.
 func (*GetHeadRequest) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{33}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *GetHeadRequest) GetKey() string {
@@ -2358,7 +2532,7 @@ type MemoryRef struct {
 
 func (x *MemoryRef) Reset() {
 	*x = MemoryRef{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[34]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2370,7 +2544,7 @@ func (x *MemoryRef) String() string {
 func (*MemoryRef) ProtoMessage() {}
 
 func (x *MemoryRef) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[34]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2383,7 +2557,7 @@ func (x *MemoryRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemoryRef.ProtoReflect.Descriptor instead.
 func (*MemoryRef) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{34}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *MemoryRef) GetLayer() string {
@@ -2441,7 +2615,7 @@ type Head struct {
 
 func (x *Head) Reset() {
 	*x = Head{}
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[35]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2453,7 +2627,7 @@ func (x *Head) String() string {
 func (*Head) ProtoMessage() {}
 
 func (x *Head) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_disk_v1_disk_proto_msgTypes[35]
+	mi := &file_feos_disk_v1_disk_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2466,7 +2640,7 @@ func (x *Head) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Head.ProtoReflect.Descriptor instead.
 func (*Head) Descriptor() ([]byte, []int) {
-	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{35}
+	return file_feos_disk_v1_disk_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *Head) GetKey() string {
@@ -2544,14 +2718,16 @@ const file_feos_disk_v1_disk_proto_rawDesc = "" +
 	"\x0fchunks_pool_hit\x18\x06 \x01(\x04R\rchunksPoolHit\x12\x1b\n" +
 	"\tbytes_new\x18\a \x01(\x04R\bbytesNew\x12!\n" +
 	"\fseal_seconds\x18\b \x01(\x01R\vsealSeconds\x12#\n" +
-	"\rlogical_bytes\x18\t \x01(\x04R\flogicalBytes\"c\n" +
+	"\rlogical_bytes\x18\t \x01(\x04R\flogicalBytes\"y\n" +
 	"\x11CreateDiskRequest\x12\x15\n" +
 	"\x06pod_id\x18\x01 \x01(\tR\x05podId\x12\x14\n" +
 	"\x05chain\x18\x02 \x03(\tR\x05chain\x12!\n" +
-	"\flogical_size\x18\x03 \x01(\x04R\vlogicalSize\"C\n" +
+	"\flogical_size\x18\x03 \x01(\x04R\vlogicalSize\x12\x14\n" +
+	"\x05place\x18\x04 \x01(\tR\x05place\"Y\n" +
 	"\x0fOpenDiskRequest\x12\x15\n" +
 	"\x06pod_id\x18\x01 \x01(\tR\x05podId\x12\x19\n" +
-	"\bhead_key\x18\x02 \x01(\tR\aheadKey\"<\n" +
+	"\bhead_key\x18\x02 \x01(\tR\aheadKey\x12\x14\n" +
+	"\x05place\x18\x03 \x01(\tR\x05place\"<\n" +
 	"\vBakeRequest\x12\x15\n" +
 	"\x06pod_id\x18\x01 \x01(\tR\x05podId\x12\x16\n" +
 	"\x06upload\x18\x02 \x01(\bR\x06upload\"\\\n" +
@@ -2582,13 +2758,14 @@ const file_feos_disk_v1_disk_proto_rawDesc = "" +
 	"EvictStats\x12'\n" +
 	"\x0fremoved_entries\x18\x01 \x01(\x04R\x0eremovedEntries\x12\x1f\n" +
 	"\vfreed_bytes\x18\x02 \x01(\x04R\n" +
-	"freedBytes\"v\n" +
+	"freedBytes\"\x8c\x01\n" +
 	"\x06Device\x12\x15\n" +
 	"\x06pod_id\x18\x01 \x01(\tR\x05podId\x12\x19\n" +
 	"\bdev_path\x18\x02 \x01(\tR\adevPath\x12\x1b\n" +
 	"\tlink_path\x18\x03 \x01(\tR\blinkPath\x12\x1d\n" +
 	"\n" +
-	"size_bytes\x18\x04 \x01(\x04R\tsizeBytes\"%\n" +
+	"size_bytes\x18\x04 \x01(\x04R\tsizeBytes\x12\x14\n" +
+	"\x05place\x18\x05 \x01(\tR\x05place\"%\n" +
 	"\fStatsRequest\x12\x15\n" +
 	"\x06pod_id\x18\x01 \x01(\tR\x05podId\"g\n" +
 	"\tHistogram\x12\x12\n" +
@@ -2617,7 +2794,7 @@ const file_feos_disk_v1_disk_proto_rawDesc = "" +
 	"\x06errors\x18\r \x01(\x04R\x06errors\x127\n" +
 	"\n" +
 	"histograms\x18\x0e \x03(\v2\x17.feos.disk.v1.HistogramR\n" +
-	"histograms\"\x9c\x03\n" +
+	"histograms\"\x84\x04\n" +
 	"\rStatsResponse\x123\n" +
 	"\adevices\x18\x01 \x03(\v2\x19.feos.disk.v1.DeviceStatsR\adevices\x12\x1f\n" +
 	"\vcache_bytes\x18\x02 \x01(\x04R\n" +
@@ -2633,7 +2810,18 @@ const file_feos_disk_v1_disk_proto_rawDesc = "" +
 	"\fobject_store\x18\t \x01(\bR\vobjectStore\x12&\n" +
 	"\x0fobject_store_id\x18\n" +
 	" \x01(\tR\robjectStoreId\x12\x18\n" +
-	"\aversion\x18\v \x01(\tR\aversion\"(\n" +
+	"\aversion\x18\v \x01(\tR\aversion\x125\n" +
+	"\n" +
+	"lost_disks\x18\f \x03(\v2\x16.feos.disk.v1.LostDiskR\tlostDisks\x12/\n" +
+	"\x06places\x18\r \x03(\v2\x17.feos.disk.v1.DiskPlaceR\x06places\"O\n" +
+	"\bLostDisk\x12\x15\n" +
+	"\x06pod_id\x18\x01 \x01(\tR\x05podId\x12\x14\n" +
+	"\x05place\x18\x02 \x01(\tR\x05place\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"G\n" +
+	"\tDiskPlace\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n" +
+	"\x03dir\x18\x02 \x01(\tR\x03dir\x12\x14\n" +
+	"\x05cache\x18\x03 \x01(\bR\x05cache\"(\n" +
 	"\vFsckRequest\x12\x19\n" +
 	"\bcheck_s3\x18\x01 \x01(\bR\acheckS3\"\xaa\x01\n" +
 	"\n" +
@@ -2768,7 +2956,7 @@ func file_feos_disk_v1_disk_proto_rawDescGZIP() []byte {
 }
 
 var file_feos_disk_v1_disk_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_feos_disk_v1_disk_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
+var file_feos_disk_v1_disk_proto_msgTypes = make([]protoimpl.MessageInfo, 38)
 var file_feos_disk_v1_disk_proto_goTypes = []any{
 	(EvictRequest_Target)(0),     // 0: feos.disk.v1.EvictRequest.Target
 	(*Empty)(nil),                // 1: feos.disk.v1.Empty
@@ -2791,79 +2979,83 @@ var file_feos_disk_v1_disk_proto_goTypes = []any{
 	(*Histogram)(nil),            // 18: feos.disk.v1.Histogram
 	(*DeviceStats)(nil),          // 19: feos.disk.v1.DeviceStats
 	(*StatsResponse)(nil),        // 20: feos.disk.v1.StatsResponse
-	(*FsckRequest)(nil),          // 21: feos.disk.v1.FsckRequest
-	(*FsckReport)(nil),           // 22: feos.disk.v1.FsckReport
-	(*SweepRequest)(nil),         // 23: feos.disk.v1.SweepRequest
-	(*LiveLayersRequest)(nil),    // 24: feos.disk.v1.LiveLayersRequest
-	(*LiveLayersResponse)(nil),   // 25: feos.disk.v1.LiveLayersResponse
-	(*SweepReport)(nil),          // 26: feos.disk.v1.SweepReport
-	(*OpenMemoryRequest)(nil),    // 27: feos.disk.v1.OpenMemoryRequest
-	(*Memory)(nil),               // 28: feos.disk.v1.Memory
-	(*CloseMemoryRequest)(nil),   // 29: feos.disk.v1.CloseMemoryRequest
-	(*MemoryStats)(nil),          // 30: feos.disk.v1.MemoryStats
-	(*RemoveDeviceRequest)(nil),  // 31: feos.disk.v1.RemoveDeviceRequest
-	(*RemoveDeviceResponse)(nil), // 32: feos.disk.v1.RemoveDeviceResponse
-	(*PutHeadRequest)(nil),       // 33: feos.disk.v1.PutHeadRequest
-	(*GetHeadRequest)(nil),       // 34: feos.disk.v1.GetHeadRequest
-	(*MemoryRef)(nil),            // 35: feos.disk.v1.MemoryRef
-	(*Head)(nil),                 // 36: feos.disk.v1.Head
+	(*LostDisk)(nil),             // 21: feos.disk.v1.LostDisk
+	(*DiskPlace)(nil),            // 22: feos.disk.v1.DiskPlace
+	(*FsckRequest)(nil),          // 23: feos.disk.v1.FsckRequest
+	(*FsckReport)(nil),           // 24: feos.disk.v1.FsckReport
+	(*SweepRequest)(nil),         // 25: feos.disk.v1.SweepRequest
+	(*LiveLayersRequest)(nil),    // 26: feos.disk.v1.LiveLayersRequest
+	(*LiveLayersResponse)(nil),   // 27: feos.disk.v1.LiveLayersResponse
+	(*SweepReport)(nil),          // 28: feos.disk.v1.SweepReport
+	(*OpenMemoryRequest)(nil),    // 29: feos.disk.v1.OpenMemoryRequest
+	(*Memory)(nil),               // 30: feos.disk.v1.Memory
+	(*CloseMemoryRequest)(nil),   // 31: feos.disk.v1.CloseMemoryRequest
+	(*MemoryStats)(nil),          // 32: feos.disk.v1.MemoryStats
+	(*RemoveDeviceRequest)(nil),  // 33: feos.disk.v1.RemoveDeviceRequest
+	(*RemoveDeviceResponse)(nil), // 34: feos.disk.v1.RemoveDeviceResponse
+	(*PutHeadRequest)(nil),       // 35: feos.disk.v1.PutHeadRequest
+	(*GetHeadRequest)(nil),       // 36: feos.disk.v1.GetHeadRequest
+	(*MemoryRef)(nil),            // 37: feos.disk.v1.MemoryRef
+	(*Head)(nil),                 // 38: feos.disk.v1.Head
 }
 var file_feos_disk_v1_disk_proto_depIdxs = []int32{
 	0,  // 0: feos.disk.v1.EvictRequest.target:type_name -> feos.disk.v1.EvictRequest.Target
 	18, // 1: feos.disk.v1.DeviceStats.histograms:type_name -> feos.disk.v1.Histogram
 	19, // 2: feos.disk.v1.StatsResponse.devices:type_name -> feos.disk.v1.DeviceStats
-	30, // 3: feos.disk.v1.StatsResponse.memories:type_name -> feos.disk.v1.MemoryStats
-	35, // 4: feos.disk.v1.PutHeadRequest.memory:type_name -> feos.disk.v1.MemoryRef
-	35, // 5: feos.disk.v1.Head.memory:type_name -> feos.disk.v1.MemoryRef
-	4,  // 6: feos.disk.v1.DiskService.ImportBase:input_type -> feos.disk.v1.ImportBaseRequest
-	6,  // 7: feos.disk.v1.DiskService.CreateDisk:input_type -> feos.disk.v1.CreateDiskRequest
-	7,  // 8: feos.disk.v1.DiskService.OpenDisk:input_type -> feos.disk.v1.OpenDiskRequest
-	10, // 9: feos.disk.v1.DiskService.StopDisk:input_type -> feos.disk.v1.StopDiskRequest
-	11, // 10: feos.disk.v1.DiskService.Seal:input_type -> feos.disk.v1.SealRequest
-	8,  // 11: feos.disk.v1.DiskService.Bake:input_type -> feos.disk.v1.BakeRequest
-	9,  // 12: feos.disk.v1.DiskService.SealFile:input_type -> feos.disk.v1.SealFileRequest
-	31, // 13: feos.disk.v1.DiskService.RemoveDevice:input_type -> feos.disk.v1.RemoveDeviceRequest
-	12, // 14: feos.disk.v1.DiskService.Materialize:input_type -> feos.disk.v1.MaterializeRequest
-	13, // 15: feos.disk.v1.DiskService.Push:input_type -> feos.disk.v1.LayerRef
-	13, // 16: feos.disk.v1.DiskService.Pull:input_type -> feos.disk.v1.LayerRef
-	14, // 17: feos.disk.v1.DiskService.Evict:input_type -> feos.disk.v1.EvictRequest
-	17, // 18: feos.disk.v1.DiskService.Stats:input_type -> feos.disk.v1.StatsRequest
-	21, // 19: feos.disk.v1.DiskService.Fsck:input_type -> feos.disk.v1.FsckRequest
-	23, // 20: feos.disk.v1.DiskService.Sweep:input_type -> feos.disk.v1.SweepRequest
-	24, // 21: feos.disk.v1.DiskService.LiveLayers:input_type -> feos.disk.v1.LiveLayersRequest
-	2,  // 22: feos.disk.v1.DiskService.PutObject:input_type -> feos.disk.v1.PutObjectRequest
-	3,  // 23: feos.disk.v1.DiskService.GetObject:input_type -> feos.disk.v1.GetObjectRequest
-	33, // 24: feos.disk.v1.DiskService.PutHead:input_type -> feos.disk.v1.PutHeadRequest
-	34, // 25: feos.disk.v1.DiskService.GetHead:input_type -> feos.disk.v1.GetHeadRequest
-	27, // 26: feos.disk.v1.DiskService.OpenMemory:input_type -> feos.disk.v1.OpenMemoryRequest
-	29, // 27: feos.disk.v1.DiskService.CloseMemory:input_type -> feos.disk.v1.CloseMemoryRequest
-	5,  // 28: feos.disk.v1.DiskService.ImportBase:output_type -> feos.disk.v1.Layer
-	16, // 29: feos.disk.v1.DiskService.CreateDisk:output_type -> feos.disk.v1.Device
-	16, // 30: feos.disk.v1.DiskService.OpenDisk:output_type -> feos.disk.v1.Device
-	1,  // 31: feos.disk.v1.DiskService.StopDisk:output_type -> feos.disk.v1.Empty
-	5,  // 32: feos.disk.v1.DiskService.Seal:output_type -> feos.disk.v1.Layer
-	5,  // 33: feos.disk.v1.DiskService.Bake:output_type -> feos.disk.v1.Layer
-	5,  // 34: feos.disk.v1.DiskService.SealFile:output_type -> feos.disk.v1.Layer
-	32, // 35: feos.disk.v1.DiskService.RemoveDevice:output_type -> feos.disk.v1.RemoveDeviceResponse
-	1,  // 36: feos.disk.v1.DiskService.Materialize:output_type -> feos.disk.v1.Empty
-	1,  // 37: feos.disk.v1.DiskService.Push:output_type -> feos.disk.v1.Empty
-	1,  // 38: feos.disk.v1.DiskService.Pull:output_type -> feos.disk.v1.Empty
-	15, // 39: feos.disk.v1.DiskService.Evict:output_type -> feos.disk.v1.EvictStats
-	20, // 40: feos.disk.v1.DiskService.Stats:output_type -> feos.disk.v1.StatsResponse
-	22, // 41: feos.disk.v1.DiskService.Fsck:output_type -> feos.disk.v1.FsckReport
-	26, // 42: feos.disk.v1.DiskService.Sweep:output_type -> feos.disk.v1.SweepReport
-	25, // 43: feos.disk.v1.DiskService.LiveLayers:output_type -> feos.disk.v1.LiveLayersResponse
-	1,  // 44: feos.disk.v1.DiskService.PutObject:output_type -> feos.disk.v1.Empty
-	1,  // 45: feos.disk.v1.DiskService.GetObject:output_type -> feos.disk.v1.Empty
-	36, // 46: feos.disk.v1.DiskService.PutHead:output_type -> feos.disk.v1.Head
-	36, // 47: feos.disk.v1.DiskService.GetHead:output_type -> feos.disk.v1.Head
-	28, // 48: feos.disk.v1.DiskService.OpenMemory:output_type -> feos.disk.v1.Memory
-	1,  // 49: feos.disk.v1.DiskService.CloseMemory:output_type -> feos.disk.v1.Empty
-	28, // [28:50] is the sub-list for method output_type
-	6,  // [6:28] is the sub-list for method input_type
-	6,  // [6:6] is the sub-list for extension type_name
-	6,  // [6:6] is the sub-list for extension extendee
-	0,  // [0:6] is the sub-list for field type_name
+	32, // 3: feos.disk.v1.StatsResponse.memories:type_name -> feos.disk.v1.MemoryStats
+	21, // 4: feos.disk.v1.StatsResponse.lost_disks:type_name -> feos.disk.v1.LostDisk
+	22, // 5: feos.disk.v1.StatsResponse.places:type_name -> feos.disk.v1.DiskPlace
+	37, // 6: feos.disk.v1.PutHeadRequest.memory:type_name -> feos.disk.v1.MemoryRef
+	37, // 7: feos.disk.v1.Head.memory:type_name -> feos.disk.v1.MemoryRef
+	4,  // 8: feos.disk.v1.DiskService.ImportBase:input_type -> feos.disk.v1.ImportBaseRequest
+	6,  // 9: feos.disk.v1.DiskService.CreateDisk:input_type -> feos.disk.v1.CreateDiskRequest
+	7,  // 10: feos.disk.v1.DiskService.OpenDisk:input_type -> feos.disk.v1.OpenDiskRequest
+	10, // 11: feos.disk.v1.DiskService.StopDisk:input_type -> feos.disk.v1.StopDiskRequest
+	11, // 12: feos.disk.v1.DiskService.Seal:input_type -> feos.disk.v1.SealRequest
+	8,  // 13: feos.disk.v1.DiskService.Bake:input_type -> feos.disk.v1.BakeRequest
+	9,  // 14: feos.disk.v1.DiskService.SealFile:input_type -> feos.disk.v1.SealFileRequest
+	33, // 15: feos.disk.v1.DiskService.RemoveDevice:input_type -> feos.disk.v1.RemoveDeviceRequest
+	12, // 16: feos.disk.v1.DiskService.Materialize:input_type -> feos.disk.v1.MaterializeRequest
+	13, // 17: feos.disk.v1.DiskService.Push:input_type -> feos.disk.v1.LayerRef
+	13, // 18: feos.disk.v1.DiskService.Pull:input_type -> feos.disk.v1.LayerRef
+	14, // 19: feos.disk.v1.DiskService.Evict:input_type -> feos.disk.v1.EvictRequest
+	17, // 20: feos.disk.v1.DiskService.Stats:input_type -> feos.disk.v1.StatsRequest
+	23, // 21: feos.disk.v1.DiskService.Fsck:input_type -> feos.disk.v1.FsckRequest
+	25, // 22: feos.disk.v1.DiskService.Sweep:input_type -> feos.disk.v1.SweepRequest
+	26, // 23: feos.disk.v1.DiskService.LiveLayers:input_type -> feos.disk.v1.LiveLayersRequest
+	2,  // 24: feos.disk.v1.DiskService.PutObject:input_type -> feos.disk.v1.PutObjectRequest
+	3,  // 25: feos.disk.v1.DiskService.GetObject:input_type -> feos.disk.v1.GetObjectRequest
+	35, // 26: feos.disk.v1.DiskService.PutHead:input_type -> feos.disk.v1.PutHeadRequest
+	36, // 27: feos.disk.v1.DiskService.GetHead:input_type -> feos.disk.v1.GetHeadRequest
+	29, // 28: feos.disk.v1.DiskService.OpenMemory:input_type -> feos.disk.v1.OpenMemoryRequest
+	31, // 29: feos.disk.v1.DiskService.CloseMemory:input_type -> feos.disk.v1.CloseMemoryRequest
+	5,  // 30: feos.disk.v1.DiskService.ImportBase:output_type -> feos.disk.v1.Layer
+	16, // 31: feos.disk.v1.DiskService.CreateDisk:output_type -> feos.disk.v1.Device
+	16, // 32: feos.disk.v1.DiskService.OpenDisk:output_type -> feos.disk.v1.Device
+	1,  // 33: feos.disk.v1.DiskService.StopDisk:output_type -> feos.disk.v1.Empty
+	5,  // 34: feos.disk.v1.DiskService.Seal:output_type -> feos.disk.v1.Layer
+	5,  // 35: feos.disk.v1.DiskService.Bake:output_type -> feos.disk.v1.Layer
+	5,  // 36: feos.disk.v1.DiskService.SealFile:output_type -> feos.disk.v1.Layer
+	34, // 37: feos.disk.v1.DiskService.RemoveDevice:output_type -> feos.disk.v1.RemoveDeviceResponse
+	1,  // 38: feos.disk.v1.DiskService.Materialize:output_type -> feos.disk.v1.Empty
+	1,  // 39: feos.disk.v1.DiskService.Push:output_type -> feos.disk.v1.Empty
+	1,  // 40: feos.disk.v1.DiskService.Pull:output_type -> feos.disk.v1.Empty
+	15, // 41: feos.disk.v1.DiskService.Evict:output_type -> feos.disk.v1.EvictStats
+	20, // 42: feos.disk.v1.DiskService.Stats:output_type -> feos.disk.v1.StatsResponse
+	24, // 43: feos.disk.v1.DiskService.Fsck:output_type -> feos.disk.v1.FsckReport
+	28, // 44: feos.disk.v1.DiskService.Sweep:output_type -> feos.disk.v1.SweepReport
+	27, // 45: feos.disk.v1.DiskService.LiveLayers:output_type -> feos.disk.v1.LiveLayersResponse
+	1,  // 46: feos.disk.v1.DiskService.PutObject:output_type -> feos.disk.v1.Empty
+	1,  // 47: feos.disk.v1.DiskService.GetObject:output_type -> feos.disk.v1.Empty
+	38, // 48: feos.disk.v1.DiskService.PutHead:output_type -> feos.disk.v1.Head
+	38, // 49: feos.disk.v1.DiskService.GetHead:output_type -> feos.disk.v1.Head
+	30, // 50: feos.disk.v1.DiskService.OpenMemory:output_type -> feos.disk.v1.Memory
+	1,  // 51: feos.disk.v1.DiskService.CloseMemory:output_type -> feos.disk.v1.Empty
+	30, // [30:52] is the sub-list for method output_type
+	8,  // [8:30] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_feos_disk_v1_disk_proto_init() }
@@ -2877,7 +3069,7 @@ func file_feos_disk_v1_disk_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_feos_disk_v1_disk_proto_rawDesc), len(file_feos_disk_v1_disk_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   36,
+			NumMessages:   38,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
