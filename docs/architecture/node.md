@@ -1321,7 +1321,7 @@ that was sent before it, and a worker sends its event before it answers.
   are kept durably. A pod recorded `RUNNING` whose microVM's `Running`,
   `Created` or record was lost would then stay running after a reboot:
   the service, when it starts, marks a microVM stopped only if it was
-  recorded running. A pod suspended whose microVM's `Suspended` was
+  recorded running or paused. A pod suspended whose microVM's `Suspended` was
   lost would not resume: its microVM is marked stopped instead.
 - When the service starts, every microVM recorded running or paused
   whose VMM is gone is recorded stopped, as after a reboot, and a

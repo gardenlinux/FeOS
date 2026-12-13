@@ -395,6 +395,13 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "wal");
         assert!(dir.path().join("vms.db-wal").exists());
+        // Every commit syncs the log (FULL, 2), not only the checkpoints
+        // (NORMAL): a reboot keeps every change that was kept.
+        let (synchronous,): (i64,) = sqlx::query_as("PRAGMA synchronous")
+            .fetch_one(&repository.pool)
+            .await
+            .unwrap();
+        assert_eq!(synchronous, 2);
         // Closed, as when feosd ends: a dropped pool closes its
         // connections later, the closed one has, and the last of them
         // checkpointed the log into the database and removed it.
