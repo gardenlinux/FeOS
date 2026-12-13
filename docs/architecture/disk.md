@@ -527,14 +527,18 @@ of who aborted the requests and who ran their task work.
 `hack/diskd/vm-local-disks image` builds a Debian cloud image with
 xfsprogs, and `hack/diskd/vm-local-disks run <diskd>` boots it with NVMe
 disks told apart by their serials, two empty, one with a partition
-table, one with ext4, one with bytes in its last MiB, and checks that
-the empty ones become `feos-0` and `feos-1` and the others stay as they
-were; that a second run changes nothing; that a reboot with the disks
-in another order and a new empty disk finds the same labels at the same
-places and adds `feos-2`; that named disks that are not empty, and the
-root disk, are refused; that it takes nothing in a mount namespace whose
-mounts do not propagate or without device nodes, and mounts for the
-VM from one whose mounts do; and that a symlinked `/var/lib/feos` works.
+table, one with ext4, one with bytes in its last MiB, one with noise at
+both ends (QEMU's model, not an instance store's: qemu cannot set it),
+and checks that the empty ones become `feos-0` and `feos-1` and the
+others stay as they were; that a second run changes nothing; that a
+reboot with the disks in another order and a new empty disk finds the
+same labels at the same places and adds `feos-2`; that named disks that
+are not empty, and the root disk, are refused; that it takes nothing in
+a mount namespace whose mounts do not propagate or without device nodes,
+and mounts for the VM from one whose mounts do; that a symlinked
+`/var/lib/feos` works; and that `mkfs.xfs` without `-f` formats noise. That a disk of noise is
+formatted on an instance store, by its model, the unit tests show over
+a fake sysfs.
 
 The lab tests are `#[ignore]`d in `cargo test`. Those that need S3 skip
 without `S3_BUCKET` and `AWS_*` in the environment, and use a key prefix

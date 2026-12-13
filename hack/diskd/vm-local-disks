@@ -11,28 +11,33 @@
 #   vm-local-disks run <diskd>
 #       Boots a copy of the image, its root on virtio, with NVMe disks of
 #       2 GiB told apart by their serials: empty1 and empty2, gpt (a
-#       partition table), ext4 (a filesystem) and junk (a few bytes that
-#       are not zero in its last MiB), and checks diskd prepare in it:
+#       partition table), ext4 (a filesystem), junk (a few bytes that
+#       are not zero in its last MiB) and noise (random bytes in its first
+#       and last MiB, as an instance store reads, but of QEMU's model,
+#       which qemu cannot set), and checks diskd prepare in it:
 #       - in a mount namespace whose mounts do not propagate, and one
 #         without device nodes, it takes no disk and writes an empty
 #         /var/lib/feos/places;
 #       - it formats and mounts the two empty disks as feos-0 and feos-1
-#         and leaves gpt, ext4, junk and the root disk as they were;
+#         and leaves gpt, ext4, junk, noise and the root disk as they
+#         were, noise as not an instance store;
 #       - a second run keeps both and formats nothing;
 #       - after a reboot with the disks in another order, and a new empty
 #         disk empty3, the same labels are at the same places, with what
 #         was written to them, and empty3 becomes feos-2; a disk eks,
 #         formatted and mounted at /mnt/nvme/1 as the user data of some
 #         nodes does (XFS labelled feos-nvme1), is left alone;
-#       - devices named explicitly: ext4, junk, eks and the root disk
-#         refused, a FeOS disk kept;
+#       - devices named explicitly: ext4, junk, noise, eks and the root
+#         disk refused, a FeOS disk kept;
 #       - with the places unmounted, run in a mount namespace of its own
 #         whose mounts propagate (as the feos-node pod's init container
 #         with Bidirectional), it mounts them where the VM's own
 #         namespace sees them;
 #       - with /var/lib/feos a symlink to a directory elsewhere, as on
 #         nodes whose user data set it up so, it mounts the places
-#         through it.
+#         through it;
+#       - mkfs.xfs without -f, as the step runs it, formats noise, as
+#         it does an instance store's.
 #       Prints "ok"/"FAIL" per check and a summary; the transcript goes to
 #       ${VM_LOCAL_DISKS_DIR}/run.log.
 #
@@ -164,21 +169,23 @@ cmd_run() {
   file "${diskd}" | grep -qE 'static(-pie)? linked' || die "${diskd} is not static"
   exec > >(tee "${DIR}/run.log") 2>&1
   halt
-  rm -f "${DIR}"/{empty1,empty2,empty3,gpt,ext4,junk,eks}.raw "${DIR}/run.qcow2"
+  rm -f "${DIR}"/{empty1,empty2,empty3,gpt,ext4,junk,noise,eks}.raw "${DIR}/run.qcow2"
   qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 "${DIR}/run.qcow2"
   local serial
-  for serial in empty1 empty2 empty3 gpt ext4 junk eks; do
+  for serial in empty1 empty2 empty3 gpt ext4 junk noise eks; do
     truncate -s "${DISK_SIZE}" "${DIR}/${serial}.raw"
   done
 
-  echo "# boot 1: empty1 empty2 gpt ext4 junk"
-  boot "${DIR}/run.qcow2" empty1 empty2 gpt ext4 junk
+  echo "# boot 1: empty1 empty2 gpt ext4 junk noise"
+  boot "${DIR}/run.qcow2" empty1 empty2 gpt ext4 junk noise
   scp_vm "${diskd}" test@127.0.0.1:diskd || die "copy of diskd"
   # The disks that are not empty, made in the VM.
   vm 'echo "label: gpt" | sfdisk -q $(dev gpt) && mkfs.ext4 -q $(dev ext4) &&
       printf "junk" | dd of=$(dev junk) bs=1 seek=$((2 * 1024 * 1024 * 1024 - 100)) conv=notrunc status=none &&
+      dd if=/dev/urandom of=$(dev noise) bs=1M count=1 conv=notrunc status=none &&
+      dd if=/dev/urandom of=$(dev noise) bs=1M seek=2047 count=1 conv=notrunc status=none &&
       lsblk -o NAME,SERIAL,SIZE,FSTYPE,LABEL,MOUNTPOINTS' || die "the disks' setup"
-  before=$(vm 'for s in gpt ext4 junk; do echo $s $(ends $(dev $s)); done')
+  before=$(vm 'for s in gpt ext4 junk noise; do echo $s $(ends $(dev $s)); done')
 
   echo "# no propagation: a mount namespace of its own, private"
   out=$(vm 'cd /home/test && unshare -m --propagation private ./diskd prepare' 2>&1)
@@ -210,11 +217,14 @@ feos-1 /var/lib/feos/local/feos-1"
   out=$(vm 'for n in 0 1; do findmnt -n -o SOURCE,FSTYPE,OPTIONS /var/lib/feos/local/feos-$n; done')
   echo "${out}"
   check "both are mounted, XFS, noatime" test "$(grep -c ' xfs .*noatime' <<<"${out}")" -eq 2
-  after=$(vm 'for s in gpt ext4 junk; do echo $s $(ends $(dev $s)); done')
-  check "gpt, ext4 and junk are as they were" test "${before}" = "${after}"
+  after=$(vm 'for s in gpt ext4 junk noise; do echo $s $(ends $(dev $s)); done')
+  check "gpt, ext4, junk and noise are as they were" test "${before}" = "${after}"
   check "gpt, ext4 and junk are left alone, and say why" test "$(grep -cE \
     "left alone: it holds (a GPT partition table|an ext2, ext3 or ext4 filesystem|bytes that are not zero in its last MiB)" \
     <<<"${auto}")" -eq 3
+  check "a disk of noise but another model is left alone, and says why" \
+    grep -q "$(vm 'basename $(dev noise)') left alone: its first and last MiB are noise, but it is not an instance store" \
+    <<<"${auto}"
   check "the root disk is untouched" vm 'findmnt -n -o SOURCE / | grep -q "^/dev/vda1$"'
   # What a pod would have written, to find after the reboot.
   local s l
@@ -234,8 +244,8 @@ feos-1 /var/lib/feos/local/feos-1"
     test "$(vm 'findmnt -n -l -o TARGET | grep -c /var/lib/feos/local/')" -eq 2
 
   halt
-  echo "# boot 2: junk ext4 empty3 gpt empty2 empty1 eks, another order and new disks"
-  boot "${DIR}/run.qcow2" junk ext4 empty3 gpt empty2 empty1 eks
+  echo "# boot 2: junk ext4 empty3 gpt noise empty2 empty1 eks, another order and new disks"
+  boot "${DIR}/run.qcow2" junk ext4 empty3 gpt noise empty2 empty1 eks
   vm 'lsblk -dn -o NAME,SERIAL | grep nvme'
   # As the user data of some nodes formats and mounts their disks.
   vm 'mkfs.xfs -q -L feos-nvme1 $(dev eks) && mkdir -p /mnt/nvme/1 && mount $(dev eks) /mnt/nvme/1' ||
@@ -252,14 +262,15 @@ feos-1 /var/lib/feos/local/feos-1
 feos-2 /var/lib/feos/local/feos-2"
   check "each label is at its place with what was written there" \
     test "$(vm 'for l in feos-0 feos-1; do echo $(cat /var/lib/feos/local/$l/marker) $l; done' | sort)" = "$(sort <<<"${mapping}")"
-  check "gpt, ext4 and junk are still as they were" \
-    test "$(vm 'for s in gpt ext4 junk; do echo $s $(ends $(dev $s)); done')" = "${before}"
+  check "gpt, ext4, junk and noise are still as they were" \
+    test "$(vm 'for s in gpt ext4 junk noise; do echo $s $(ends $(dev $s)); done')" = "${before}"
 
   echo "# devices named"
-  out=$(vm 'cd /home/test && ./diskd prepare --local-disks $(dev ext4),$(dev junk),/dev/vda' 2>&1)
+  out=$(vm 'cd /home/test && ./diskd prepare --local-disks $(dev ext4),$(dev junk),$(dev noise),/dev/vda' 2>&1)
   echo "${out}"
   check "a named ext4 disk is refused" grep -q "left alone: it holds an ext2, ext3 or ext4 filesystem" <<<"${out}"
   check "a named disk with bytes that are not zero is refused" grep -q "left alone: it holds bytes that are not zero" <<<"${out}"
+  check "a named disk of noise but another model is refused" grep -q "left alone: its first and last MiB are noise, but it is not an instance store" <<<"${out}"
   check "the named root disk is refused" grep -q "vda left alone: it holds / or the data root" <<<"${out}"
   out=$(vm 'umount /mnt/nvme/1 && cd /home/test && ./diskd prepare --local-disks $(dev eks)' 2>&1)
   echo "${out}"
@@ -272,8 +283,8 @@ feos-2 /var/lib/feos/local/feos-2"
   label1=$(awk '$1 == "empty1" { print $2 }' <<<"${mapping}")
   check "a named FeOS disk is kept, a named gpt disk refused" test "$(places)" = \
     "${label1} /var/lib/feos/local/${label1}"
-  check "gpt, ext4 and junk are still as they were, after being named" \
-    test "$(vm 'for s in gpt ext4 junk; do echo $s $(ends $(dev $s)); done')" = "${before}"
+  check "gpt, ext4, junk and noise are still as they were, after being named" \
+    test "$(vm 'for s in gpt ext4 junk noise; do echo $s $(ends $(dev $s)); done')" = "${before}"
 
   echo "# propagation: unmounted, then mounted from a namespace of its own"
   vm 'umount /var/lib/feos/local/feos-*' || not_ok "unmount"
@@ -304,8 +315,15 @@ feos-2 /var/lib/feos/local/feos-2"
   check "through the symlink a second run keeps all three" \
     test "$(grep -c "is mounted at its place already" <<<"${out}")" -eq 3
 
+  echo "# mkfs.xfs on noise, as on an instance store"
+  # The step's own command: without -f, mkfs.xfs refuses what blkid
+  # recognises, and on an instance store it sees noise.
+  out=$(vm 'blkid -p $(dev noise); mkfs.xfs -q -K -L feos-9 $(dev noise) && blkid -p -o value -s LABEL $(dev noise)' 2>&1)
+  echo "${out}"
+  check "mkfs.xfs without -f formats a disk of noise" test "${out}" = feos-9
+
   halt
-  rm -f "${DIR}"/{empty1,empty2,empty3,gpt,ext4,junk,eks}.raw "${DIR}/run.qcow2" "${DIR}/run.qcow2.console"
+  rm -f "${DIR}"/{empty1,empty2,empty3,gpt,ext4,junk,noise,eks}.raw "${DIR}/run.qcow2" "${DIR}/run.qcow2.console"
   echo "vm-local-disks: ${PASS} ok, ${FAILED} failed"
   [ "${FAILED}" -eq 0 ]
 }
@@ -313,5 +331,5 @@ feos-2 /var/lib/feos/local/feos-2"
 case "${1:-}" in
 image) shift; cmd_image "$@" ;;
 run) shift; cmd_run "$@" ;;
-*) sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 64 ;;
+*) sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'; exit 64 ;;
 esac

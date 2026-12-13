@@ -16,7 +16,10 @@
 //! A disk is known by its label, not its name: device names change
 //! between boots, the label stays with the disk. A disk is FeOS's when
 //! its XFS superblock says `feos-<n>`; it is empty when its first and
-//! last MiB read as zeros. Only an empty disk is formatted, with
+//! last MiB read as zeros, or when it is a cloud's instance store, by
+//! its model, and both read as noise: what a disk whose key was thrown
+//! away reads as, as AWS's instance store does on a new instance. Only
+//! an empty disk is formatted, with
 //! [`MKFS_XFS`]: the node's one userspace tool, as `mke2fs` is the
 //! guest's (ADR 0016). No syscall makes a filesystem, and an XFS writer
 //! of our own would be a second implementation of the format. Everything
@@ -69,6 +72,33 @@ const XFS_INPROGRESS: usize = 126;
 /// persistent disks. Their blank volumes, such as one a CSI driver is
 /// about to format, are never taken.
 const NETWORK_MODELS: &[&str] = &["Amazon Elastic Block Store", "nvme_card-pd"];
+/// The models of NVMe namespaces that are a cloud's ephemeral instance
+/// store, as sysfs says them, trimmed. Their storage is encrypted with a
+/// key of the instance's, and a new instance's disk reads as noise, not
+/// zeros: on these, and only these, both ends being noise counts as
+/// empty too.
+const INSTANCE_STORE_MODELS: &[&str] = &["Amazon EC2 NVMe Instance Storage"];
+/// Noise, as [`noise`] tests it, sector by sector: each sector of 512
+/// bytes is all zeros, or it has no aligned run of 64 zeros and at least
+/// 160 of the 256 byte values. Zeros are allowed for whole sectors as an
+/// instance store has them: AWS's reads as zeros in its first 16 KiB and
+/// its last 15 KiB, and as noise everywhere else.
+///
+/// A sector of random bytes fails practically never. A run of 64 bytes
+/// is all zeros with a probability of 2^-512, and both MiB have 2^15
+/// runs: 10^-150. 512 random bytes have 221.5 distinct values on
+/// average, with a standard deviation of 4.5; 159 or fewer, counted
+/// exactly (the number of ways 512 bytes take k values is
+/// C(256,k) k! S(512,k), S a Stirling number of the second kind), has a
+/// probability of 10^-36.4 a sector, 10^-32.8 for the 4096 sectors of
+/// both MiB. Structured data fail it: zeros pad every header and table,
+/// text uses far fewer values, and so do most sectors of machine code
+/// (of x86-64's, 1 to 3 in 100 pass alone), while every sector of a MiB
+/// must pass. Compressed data pass, as ciphertext does: noise is what neither
+/// can be told from.
+const NOISE_SECTOR: usize = 512;
+const NOISE_ZERO_RUN: usize = 64;
+const NOISE_MIN_DISTINCT: usize = 160;
 
 /// Which disks the step takes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -207,6 +237,8 @@ struct Disk {
     read_only: bool,
     holders: Vec<String>,
     partitions: bool,
+    /// Its model, as sysfs says it, trimmed, if it says one.
+    model: Option<String>,
 }
 
 /// What is on a disk, by its first and last MiB.
@@ -216,6 +248,9 @@ enum Content {
     Feos { number: u32, finished: bool },
     /// Zeros only, at both ends.
     Empty,
+    /// Noise at both ends, and no signature in it: empty, if the disk is
+    /// an instance store.
+    Noise,
     /// Anything else, as the log says it.
     Other(String),
 }
@@ -227,8 +262,9 @@ enum Action {
     Keep(u32),
     /// It is FeOS's: mount it at its place.
     Mount(u32),
-    /// It is empty: format it, then mount it.
-    Format,
+    /// It is empty: format it, then mount it. `noise`: it is an instance
+    /// store whose ends are noise.
+    Format { noise: bool },
     /// Not ours: why.
     Leave(String),
 }
@@ -240,6 +276,8 @@ struct Facts {
     read_only: bool,
     holders: Vec<String>,
     partitions: bool,
+    /// Its model, if sysfs says one.
+    model: Option<String>,
     /// It holds the root or the data root.
     system: bool,
     /// The place mounted from it, if one is.
@@ -286,10 +324,25 @@ fn decide(facts: &Facts) -> Action {
             "it holds XFS labelled {LABEL_PREFIX}{number} whose mkfs.xfs did not finish; \
              wipe it (wipefs -a) to have it formatted again"
         )),
-        Some(Content::Empty) => Action::Format,
+        Some(Content::Empty) => Action::Format { noise: false },
+        Some(Content::Noise) if instance_store(facts.model.as_deref()) => {
+            Action::Format { noise: true }
+        }
+        Some(Content::Noise) => Action::Leave(format!(
+            "its first and last MiB are noise, but it is not an instance store ({})",
+            match &facts.model {
+                Some(model) => format!("its model is {model:?}"),
+                None => "it has no model".to_string(),
+            }
+        )),
         Some(Content::Other(what)) => Action::Leave(format!("it holds {what}")),
         None => leave("its content was not read"),
     }
+}
+
+/// Whether a disk of `model` is a cloud's instance store.
+fn instance_store(model: Option<&str>) -> bool {
+    model.is_some_and(|model| INSTANCE_STORE_MODELS.contains(&model.trim()))
 }
 
 /// The disks to look at, the places to keep, and what to take: the body
@@ -378,6 +431,7 @@ fn take_disks(paths: &Paths, config: &Config) -> Vec<Place> {
             read_only: disk.read_only,
             holders: disk.holders.clone(),
             partitions: disk.partitions,
+            model: disk.model.clone(),
             system: system.contains(&disk.name),
             mounted_as: devs_mounted.get(&disk.dev).copied(),
             busy,
@@ -407,12 +461,17 @@ fn take_disks(paths: &Paths, config: &Config) -> Vec<Place> {
                 continue;
             }
             Action::Mount(number) => number,
-            Action::Format => {
+            Action::Format { noise } => {
                 let number = next_label(&labels);
                 labels.insert(number);
                 let label = place_name(number);
+                let empty = if noise {
+                    "is an instance store whose first and last MiB are noise"
+                } else {
+                    "is empty"
+                };
                 info!(
-                    "Local disks: {} is empty: formatting it as {label}",
+                    "Local disks: {} {empty}: formatting it as {label}",
                     disk.name
                 );
                 if let Err(e) = make_filesystem(node, &label) {
@@ -543,9 +602,15 @@ fn next_label(used: &BTreeSet<u32>) -> u32 {
     (0..).find(|n| !used.contains(n)).unwrap_or(u32::MAX)
 }
 
-/// The label of an XFS superblock at the start of `head`, if it is one.
+/// The label of an XFS superblock at the start of `head`, if it is one:
+/// its magic, and a block size XFS has, a power of two from 512 bytes to
+/// 64 KiB.
 fn xfs_label(head: &[u8]) -> Option<String> {
     if head.get(..4)? != XFS_MAGIC {
+        return None;
+    }
+    let block_size = u32::from_be_bytes(head.get(4..8)?.try_into().ok()?);
+    if !block_size.is_power_of_two() || !(512..=65536).contains(&block_size) {
         return None;
     }
     let raw = head.get(XFS_LABEL)?;
@@ -568,38 +633,155 @@ fn classify(head: &[u8], tail: &[u8], size: u64) -> Content {
     if head.iter().chain(tail).all(|b| *b == 0) {
         return Content::Empty;
     }
+    if let Some(what) = signature(head, tail, size) {
+        return Content::Other(what);
+    }
+    if noise(head) && noise(tail) {
+        return Content::Noise;
+    }
     Content::Other(describe(head, tail, size))
 }
 
-/// What a disk that is neither empty nor FeOS's holds, for the log: the
-/// signatures of what is common on a disk, else where its first byte
-/// that is not zero is.
-fn describe(head: &[u8], tail: &[u8], size: u64) -> String {
-    let at = |offset: usize, magic: &[u8]| head.get(offset..offset + magic.len()) == Some(magic);
+/// Whether `bytes` are noise, sector by sector, with sectors of zeros
+/// among them: see [`NOISE_SECTOR`].
+fn noise(bytes: &[u8]) -> bool {
+    bytes.chunks(NOISE_SECTOR).all(|sector| {
+        if sector.len() != NOISE_SECTOR {
+            return false;
+        }
+        if sector.iter().all(|b| *b == 0) {
+            return true;
+        }
+        let mut seen = [false; 256];
+        for byte in sector {
+            seen[usize::from(*byte)] = true;
+        }
+        !sector
+            .as_chunks::<NOISE_ZERO_RUN>()
+            .0
+            .iter()
+            .any(|run| run.iter().all(|b| *b == 0))
+            && seen.iter().filter(|seen| **seen).count() >= NOISE_MIN_DISTINCT
+    })
+}
+
+/// md's superblock magic, little-endian in 1.x and on the hosts FeOS
+/// runs on in 0.90.
+const MD_MAGIC: u32 = 0xa92b_4efc;
+/// bcache's superblock magic, 24 bytes into its superblock at 4 KiB.
+const BCACHE_MAGIC: [u8; 16] = [
+    0xc6, 0x85, 0x73, 0xf6, 0x4e, 0x1a, 0x45, 0xca, 0x82, 0x65, 0xf5, 0x7f, 0x48, 0xba, 0x6d, 0x81,
+];
+/// A ZFS uberblock's magic, in the byte order of the host that wrote it.
+const ZFS_UBERBLOCK_MAGIC: u64 = 0x00ba_b10c;
+const ZFS_LABEL: u64 = 256 << 10;
+
+/// The signature of what is common on a disk, for the log, if one is in
+/// its first or last MiB; `tail` begins at `size - tail.len()`. Each is
+/// of 6 bytes at least, or checked further, so that random bytes match
+/// one practically never: the noise of an instance store is not taken
+/// for one.
+fn signature(head: &[u8], tail: &[u8], size: u64) -> Option<String> {
+    let tail_start = size.saturating_sub(tail.len() as u64);
+    // At an offset of the disk: in the head or the tail.
+    let bytes = |offset: u64, len: usize| -> Option<&[u8]> {
+        let in_head = usize::try_from(offset)
+            .ok()
+            .and_then(|at| head.get(at..at + len));
+        in_head.or_else(|| {
+            let at = usize::try_from(offset.checked_sub(tail_start)?).ok()?;
+            tail.get(at..at + len)
+        })
+    };
+    let at = |offset: u64, magic: &[u8]| bytes(offset, magic.len()) == Some(magic);
+    let le32 =
+        |offset: u64| bytes(offset, 4).and_then(|b| b.try_into().ok().map(u32::from_le_bytes));
+
     if let Some(label) = xfs_label(head) {
-        return format!("an XFS filesystem labelled {label:?}");
+        return Some(format!("an XFS filesystem labelled {label:?}"));
     }
     if at(0, b"LUKS\xba\xbe") {
-        return "a LUKS header".to_string();
+        return Some("a LUKS header".to_string());
     }
     if at(512, b"EFI PART") || at(4096, b"EFI PART") {
-        return "a GPT partition table".to_string();
+        return Some("a GPT partition table".to_string());
     }
     // LVM's label is in one of the first four sectors.
     if (0..4).any(|sector| at(sector * 512, b"LABELONE")) {
-        return "an LVM physical volume".to_string();
+        return Some("an LVM physical volume".to_string());
     }
-    if at(1080, &[0x53, 0xef]) {
-        return "an ext2, ext3 or ext4 filesystem".to_string();
+    // ext's magic with a revision it has, 0 or 1.
+    if at(1080, &[0x53, 0xef]) && le32(1100).is_some_and(|rev| rev <= 1) {
+        return Some("an ext2, ext3 or ext4 filesystem".to_string());
     }
     if at(65600, b"_BHRfS_M") {
-        return "a btrfs filesystem".to_string();
+        return Some("a btrfs filesystem".to_string());
     }
     if at(4086, b"SWAPSPACE2") || at(4086, b"SWAP-SPACE") {
-        return "swap".to_string();
+        return Some("swap".to_string());
     }
-    if at(510, &[0x55, 0xaa]) {
-        return "an MBR partition table or a boot sector".to_string();
+    if at(0, b"bluestore block device") {
+        return Some("a Ceph BlueStore label".to_string());
+    }
+    if at(4096 + 24, &BCACHE_MAGIC) {
+        return Some("a bcache superblock".to_string());
+    }
+    // md's superblock, its magic and its major version: 1.1 at the
+    // start, 1.2 at 4 KiB, 1.0 at 8 to 12 KiB before the end, 0.90 at
+    // 64 KiB before the end, the size rounded down to 64 KiB.
+    let sectors = size / 512;
+    let md = [
+        (Some(0), 1, "1.1"),
+        (Some(4096), 1, "1.2"),
+        (sectors.checked_sub(16).map(|s| (s & !7) * 512), 1, "1.0"),
+        ((size & !0xffff).checked_sub(0x10000), 0, "0.90"),
+    ];
+    for (offset, major, version) in md {
+        if let Some(offset) = offset
+            && le32(offset) == Some(MD_MAGIC)
+            && le32(offset + 4) == Some(major)
+        {
+            return Some(format!("an md RAID superblock, version {version}"));
+        }
+    }
+    // ZFS's four labels of 256 KiB, two at the start and two at the end
+    // of the size rounded down to 256 KiB, each with its ring of
+    // uberblocks in its second half, one per KiB or more.
+    let aligned = size & !(ZFS_LABEL - 1);
+    let labels = [
+        Some(0),
+        Some(ZFS_LABEL),
+        aligned.checked_sub(2 * ZFS_LABEL),
+        aligned.checked_sub(ZFS_LABEL),
+    ];
+    let uberblock = |offset: u64| {
+        bytes(offset, 8).is_some_and(|b| {
+            b == ZFS_UBERBLOCK_MAGIC.to_le_bytes() || b == ZFS_UBERBLOCK_MAGIC.to_be_bytes()
+        })
+    };
+    if labels.into_iter().flatten().any(|label| {
+        (ZFS_LABEL / 2..ZFS_LABEL)
+            .step_by(1024)
+            .any(|slot| uberblock(label + slot))
+    }) {
+        return Some("a ZFS label".to_string());
+    }
+    // The boot signature, with a partition table's four entries each
+    // active or not, 0x80 or 0.
+    if at(510, &[0x55, 0xaa])
+        && (0..4).all(|entry| matches!(head.get(446 + entry * 16), Some(0x00 | 0x80)))
+    {
+        return Some("an MBR partition table or a boot sector".to_string());
+    }
+    None
+}
+
+/// What a disk that is neither empty nor FeOS's holds, for the log: the
+/// signature of what is common on a disk, else where its first byte
+/// that is not zero is.
+fn describe(head: &[u8], tail: &[u8], size: u64) -> String {
+    if let Some(what) = signature(head, tail, size) {
+        return what;
     }
     if let Some(offset) = head.iter().position(|b| *b != 0) {
         return format!("bytes that are not zero, the first at {offset}");
@@ -659,8 +841,8 @@ fn read_ends(file: &File, size: u64) -> io::Result<(Vec<u8>, Vec<u8>)> {
 /// mkfs.xfs refuses a disk where it finds a filesystem or a partition
 /// table, a second guard after the step's own. `-K`: no discard of the
 /// whole disk first, which on a disk of terabytes can take minutes, and
-/// gains nothing on one that reads as zeros, as a new instance store
-/// does.
+/// gains nothing on a disk that is empty: XFS reads no block it did not
+/// write.
 fn make_filesystem(node: &Path, label: &str) -> Result<(), String> {
     let mkfs = MKFS_XFS
         .iter()
@@ -912,6 +1094,8 @@ fn read_disk(dir: &Path) -> Result<Disk, String> {
             .flatten()
             .any(|entry| entry.path().join("partition").is_file())
     });
+    // The controller's, or with native multipath the subsystem's.
+    let model = read("device/model").ok().filter(|model| !model.is_empty());
     Ok(Disk {
         name,
         dev,
@@ -919,6 +1103,7 @@ fn read_disk(dir: &Path) -> Result<Disk, String> {
         read_only,
         holders,
         partitions,
+        model,
     })
 }
 
@@ -1275,6 +1460,310 @@ mod tests {
         );
     }
 
+    /// `len` bytes of splitmix64 from `seed`: random, and the same at
+    /// every run.
+    fn random(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut bytes = Vec::with_capacity(len + 8);
+        while bytes.len() < len {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            bytes.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+        }
+        bytes.truncate(len);
+        bytes
+    }
+
+    #[test]
+    fn random_bytes_are_noise() {
+        for seed in 0..8 {
+            assert!(noise(&random(MIB, seed)), "seed {seed}");
+        }
+        let mut urandom = vec![0u8; MIB];
+        File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut urandom)
+            .unwrap();
+        assert!(noise(&urandom));
+        let size = 4u64 << 30;
+        assert_eq!(
+            classify(&random(MIB, 1), &random(MIB, 2), size),
+            Content::Noise
+        );
+    }
+
+    #[test]
+    fn noise_has_no_run_of_zeros_and_most_byte_values() {
+        let sector = 1000 * NOISE_SECTOR;
+        // A run of 64 zeros, aligned, in one sector.
+        let mut bytes = random(MIB, 3);
+        bytes[sector + 128..sector + 192].fill(0);
+        assert!(!noise(&bytes));
+        // 64 zeros across two aligned runs are none.
+        let mut bytes = random(MIB, 3);
+        bytes[sector + 96..sector + 160].fill(0);
+        assert!(noise(&bytes));
+        // A sector of zeros is allowed among noise.
+        let mut bytes = random(MIB, 3);
+        bytes[sector..sector + NOISE_SECTOR].fill(0);
+        assert!(noise(&bytes));
+        // A sector of the values 1 to 159 only: no zeros, but too few
+        // values; 1 to 160 are enough.
+        let few = |values: usize| {
+            let mut bytes = random(MIB, 4);
+            for (i, byte) in bytes[sector..sector + NOISE_SECTOR].iter_mut().enumerate() {
+                *byte = (i % values + 1) as u8;
+            }
+            noise(&bytes)
+        };
+        assert!(!few(159));
+        assert!(few(160));
+        // Text is not noise.
+        let text = b"The quick brown fox jumps over the lazy dog. ".repeat(MIB / 45 + 1);
+        assert!(!noise(&text[..MIB]));
+        // Nor is a MiB that is not whole sectors.
+        assert!(!noise(&random(MIB - 1, 5)));
+        // Noise at one end and zeros at the other is noise: every
+        // sector is one or the other. Text at the other is not.
+        let size = 4u64 << 30;
+        assert_eq!(
+            classify(&random(MIB, 1), &vec![0u8; MIB], size),
+            Content::Noise
+        );
+        assert_eq!(
+            classify(&random(MIB, 1), &text[..MIB], size),
+            Content::Other("bytes that are not zero, the first at 0".to_string())
+        );
+    }
+
+    /// AWS's instance store as measured on an i7i.metal-24xl: 3.75 TB, not
+    /// a multiple of 4 KiB, sectors of 512 bytes, zeros in the first
+    /// 16 KiB and in the last 15 KiB (three blocks of 4 KiB and the 3072
+    /// bytes after the last whole one), noise everywhere else.
+    #[test]
+    fn an_instance_store_as_measured_is_noise() {
+        let size: u64 = 3_750_000_000_000;
+        assert_eq!(size % 4096, 3072);
+        let mut head = random(MIB, 12);
+        head[..16 << 10].fill(0);
+        let mut tail = random(MIB, 13);
+        tail[MIB - (15 << 10)..].fill(0);
+        assert_eq!(classify(&head, &tail, size), Content::Noise);
+
+        // A structured sector among it is not noise: a GPT header in the
+        // zeros, a superblock without a signature the step knows, an
+        // MBR's partition table, text.
+        let with = |at: usize, bytes: &[u8]| {
+            let mut head = head.clone();
+            head[at..at + bytes.len()].copy_from_slice(bytes);
+            classify(&head, &tail, size)
+        };
+        let mut gpt = b"EFI PART\0\0\x01\0\x5c\0\0\0".to_vec();
+        gpt.extend_from_slice(&random(80, 14));
+        assert_eq!(
+            with(512, &gpt),
+            Content::Other("a GPT partition table".to_string())
+        );
+        // A superblock's fields, then zeros, where noise was.
+        let mut superblock = random(120, 15);
+        superblock.extend_from_slice(&[0; 392]);
+        assert!(matches!(with(64 << 10, &superblock), Content::Other(_)));
+        // The fields alone, in a sector of zeros.
+        assert!(matches!(with(4 << 10, &random(120, 16)), Content::Other(_)));
+        let text = b"#!/bin/sh\nexec /usr/sbin/diskd prepare --local-disks auto\n".repeat(9);
+        assert!(matches!(with(128 << 10, &text[..512]), Content::Other(_)));
+        // The same in the tail.
+        let mut structured = tail.clone();
+        let at = MIB - (16 << 10);
+        structured[at..at + 512].copy_from_slice(&superblock);
+        assert!(matches!(
+            classify(&head, &structured, size),
+            Content::Other(_)
+        ));
+    }
+
+    #[test]
+    fn noise_with_a_signature_in_it_is_what_the_signature_says() {
+        // Not a multiple of 64 KiB, as md and ZFS round down.
+        let size = (4u64 << 30) + 12_345 * 512;
+        let tail_start = size - MIB as u64;
+        let md = |major: u32| {
+            let mut sb = 0xa92b_4efcu32.to_le_bytes().to_vec();
+            sb.extend_from_slice(&major.to_le_bytes());
+            sb
+        };
+        let zfs = 0x00ba_b10cu64;
+        let aligned = size & !((256 << 10) - 1);
+        let cases: Vec<(u64, Vec<u8>, &str)> = vec![
+            (
+                0,
+                b"bluestore block device\n".to_vec(),
+                "a Ceph BlueStore label",
+            ),
+            (4096 + 24, BCACHE_MAGIC.to_vec(), "a bcache superblock"),
+            (0, md(1), "an md RAID superblock, version 1.1"),
+            (4096, md(1), "an md RAID superblock, version 1.2"),
+            (
+                ((size / 512 - 16) & !7) * 512,
+                md(1),
+                "an md RAID superblock, version 1.0",
+            ),
+            (
+                (size & !0xffff) - 0x10000,
+                md(0),
+                "an md RAID superblock, version 0.90",
+            ),
+            (128 << 10, zfs.to_le_bytes().to_vec(), "a ZFS label"),
+            ((256 + 129) << 10, zfs.to_be_bytes().to_vec(), "a ZFS label"),
+            (
+                aligned - (512 << 10) + (200 << 10),
+                zfs.to_le_bytes().to_vec(),
+                "a ZFS label",
+            ),
+            (
+                aligned - (256 << 10) + (255 << 10),
+                zfs.to_le_bytes().to_vec(),
+                "a ZFS label",
+            ),
+            (512, b"EFI PART".to_vec(), "a GPT partition table"),
+            (0, b"LUKS\xba\xbe".to_vec(), "a LUKS header"),
+        ];
+        for (offset, magic, what) in cases {
+            let mut head = random(MIB, 6);
+            let mut tail = random(MIB, 7);
+            let (bytes, at) = match offset.checked_sub(tail_start) {
+                Some(at) => (&mut tail, at as usize),
+                None => (&mut head, offset as usize),
+            };
+            bytes[at..at + magic.len()].copy_from_slice(&magic);
+            assert_eq!(
+                classify(&head, &tail, size),
+                Content::Other(what.to_string()),
+                "at {offset}"
+            );
+            // In zeros, the same.
+            let mut head = vec![0u8; MIB];
+            let mut tail = vec![0u8; MIB];
+            let (bytes, at) = match offset.checked_sub(tail_start) {
+                Some(at) => (&mut tail, at as usize),
+                None => (&mut head, offset as usize),
+            };
+            bytes[at..at + magic.len()].copy_from_slice(&magic);
+            assert_eq!(describe(&head, &tail, size), what, "at {offset}");
+        }
+
+        // Short signatures count only with what makes them one: md's
+        // magic with another major version, ext's with another
+        // revision, a boot signature with an entry neither active nor
+        // not, are noise.
+        let noisy = |writes: &[(usize, &[u8])]| {
+            let mut head = random(MIB, 8);
+            for (at, bytes) in writes {
+                head[*at..*at + bytes.len()].copy_from_slice(bytes);
+            }
+            classify(&head, &random(MIB, 9), size)
+        };
+        assert_eq!(noisy(&[(4096, &md(7)[..])]), Content::Noise);
+        assert_eq!(
+            noisy(&[(1080, &[0x53, 0xef]), (1100, &[0xef, 0xbe, 0xad, 0xde])]),
+            Content::Noise
+        );
+        assert_eq!(
+            noisy(&[(510, &[0x55, 0xaa]), (446, &[0x17])]),
+            Content::Noise
+        );
+        assert_eq!(
+            noisy(&[(0, XFS_MAGIC), (4, &[0x12, 0x34, 0x56, 0x78])]),
+            Content::Noise
+        );
+    }
+
+    #[test]
+    fn noise_is_empty_on_an_instance_store_only() {
+        let noise = Facts {
+            content: Some(Content::Noise),
+            model: Some(INSTANCE_STORE.to_string()),
+            ..facts()
+        };
+        assert_eq!(decide(&noise), Action::Format { noise: true });
+        assert_eq!(
+            decide(&Facts {
+                model: Some(format!("{INSTANCE_STORE}   ")),
+                ..noise.clone()
+            }),
+            Action::Format { noise: true },
+            "the model trimmed"
+        );
+        assert_eq!(
+            decide(&Facts {
+                model: Some("QEMU NVMe Ctrl".to_string()),
+                ..noise.clone()
+            }),
+            Action::Leave(
+                "its first and last MiB are noise, but it is not an instance store \
+                 (its model is \"QEMU NVMe Ctrl\")"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            decide(&Facts {
+                model: Some("Amazon Elastic Block Store".to_string()),
+                ..noise.clone()
+            }),
+            Action::Leave(
+                "its first and last MiB are noise, but it is not an instance store \
+                 (its model is \"Amazon Elastic Block Store\")"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            decide(&Facts {
+                model: None,
+                ..noise.clone()
+            }),
+            Action::Leave(
+                "its first and last MiB are noise, but it is not an instance store \
+                 (it has no model)"
+                    .to_string()
+            )
+        );
+        // Zeros are empty on any disk.
+        for model in [None, Some(INSTANCE_STORE), Some("QEMU NVMe Ctrl")] {
+            let zeros = Facts {
+                model: model.map(str::to_string),
+                ..facts()
+            };
+            assert_eq!(decide(&zeros), Action::Format { noise: false });
+        }
+        // Everything else is checked first, on an instance store too.
+        let left = |facts: Facts| matches!(decide(&facts), Action::Leave(_));
+        assert!(left(Facts {
+            busy: true,
+            content: None,
+            ..noise.clone()
+        }));
+        assert!(left(Facts {
+            partitions: true,
+            ..noise.clone()
+        }));
+        assert!(left(Facts {
+            holders: vec!["md0".to_string()],
+            ..noise.clone()
+        }));
+        assert!(left(Facts {
+            system: true,
+            ..noise.clone()
+        }));
+        assert!(left(Facts {
+            content: Some(Content::Other(
+                "an md RAID superblock, version 1.2".to_string()
+            )),
+            ..noise
+        }));
+    }
+
     /// The disk images of `hack/diskd/vm-local-disks` and others, through
     /// the same reads as a disk's.
     #[test]
@@ -1293,6 +1782,11 @@ mod tests {
             classify(&head, &tail, size)
         };
         assert_eq!(image("empty", &[]), Content::Empty);
+        let (head, tail) = (random(MIB, 10), random(MIB, 11));
+        assert_eq!(
+            image("noise", &[(0, &head), (size - MIB as u64, &tail)]),
+            Content::Noise
+        );
         assert_eq!(
             image("feos", &[(0, &xfs("feos-2", true)[..128])]),
             Content::Feos {
@@ -1331,7 +1825,7 @@ mod tests {
 
     #[test]
     fn only_an_empty_disk_is_formatted() {
-        assert_eq!(decide(&facts()), Action::Format);
+        assert_eq!(decide(&facts()), Action::Format { noise: false });
         let feos = Facts {
             content: Some(Content::Feos {
                 number: 4,
@@ -1405,7 +1899,7 @@ mod tests {
             Action::Mount(1),
             Action::Mount(1),
             Action::Mount(0),
-            Action::Format,
+            Action::Format { noise: false },
             Action::Mount(2),
         ];
         // feos-0 is mounted from the disk that is kept.
@@ -1414,7 +1908,7 @@ mod tests {
         assert_eq!(actions[1], Action::Mount(1));
         assert!(matches!(&actions[2], Action::Leave(why) if why.contains("feos-1")));
         assert!(matches!(&actions[3], Action::Leave(why) if why.contains("feos-0")));
-        assert_eq!(actions[4], Action::Format);
+        assert_eq!(actions[4], Action::Format { noise: false });
         assert_eq!(actions[5], Action::Mount(2));
     }
 
@@ -1533,6 +2027,57 @@ mod tests {
         assert!(disk.partitions);
         assert!(disk.holders.is_empty());
         assert!(!disk.read_only);
+    }
+
+    #[test]
+    fn an_instance_store_is_known_by_its_model_in_sysfs() {
+        let sys = FakeSys::new();
+        sys.disk("nvme0n1", "259:0", 50, "pcie", "Amazon Elastic Block Store");
+        sys.disk(
+            "nvme1n1",
+            "259:1",
+            3492,
+            "pcie",
+            &format!("{INSTANCE_STORE}  "),
+        );
+        sys.disk("nvme2n1", "259:2", 100, "pcie", "QEMU NVMe Ctrl");
+        sys.disk("nvme3n1", "259:3", 100, "pcie", "");
+        let dev = tempfile::tempdir().unwrap();
+        let disks: Vec<Disk> = local_nvme_disks(sys.sys(), dev.path())
+            .into_iter()
+            .map(|(disk, _)| disk)
+            .collect();
+        let models: Vec<_> = disks
+            .iter()
+            .map(|disk| (disk.name.as_str(), disk.model.as_deref()))
+            .collect();
+        assert_eq!(
+            models,
+            [
+                ("nvme1n1", Some(INSTANCE_STORE)),
+                ("nvme2n1", Some("QEMU NVMe Ctrl")),
+                ("nvme3n1", None),
+            ]
+        );
+        // Noise at both ends, as take_disks gives decide a disk.
+        let noise = |disk: &Disk| {
+            decide(&Facts {
+                size: disk.size,
+                read_only: disk.read_only,
+                holders: disk.holders.clone(),
+                partitions: disk.partitions,
+                model: disk.model.clone(),
+                content: Some(Content::Noise),
+                ..Facts::default()
+            })
+        };
+        assert_eq!(noise(&disks[0]), Action::Format { noise: true });
+        assert!(
+            matches!(noise(&disks[1]), Action::Leave(why) if why.contains("not an instance store"))
+        );
+        assert!(
+            matches!(noise(&disks[2]), Action::Leave(why) if why.contains("not an instance store"))
+        );
     }
 
     #[test]
