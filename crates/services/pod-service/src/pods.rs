@@ -747,7 +747,7 @@ impl Pods {
             .pods()
             .values()
             .filter(|pod| pod.info.pod_id != info.pod_id)
-            .map(|pod| pod.info.clone())
+            .map(|pod| crate::network::view(&pod.info))
             .collect();
         let pods = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -2649,26 +2649,57 @@ impl Pods {
 
     /// The running pods whose logs are shipped, those with log labels, as
     /// they are kept: with the values their lines are redacted of (ADR
-    /// 0026). For feosd's log shipper alone.
+    /// 0026). For feosd's log shipper alone, with what it reads of them:
+    /// their IDs, states, labels, containers' names and HTTP bindings. It
+    /// asks at every event of a pod, and the copy is made under the pods'
+    /// lock: one of the whole records would hold it the longer the more
+    /// pods there are.
     pub fn shipping_logs(&self) -> Vec<PodInfo> {
         let mut pods: Vec<PodInfo> = self
             .pods()
             .values()
             .filter(|pod| pod.info.state() == PodState::Running && !pod.info.log_labels.is_empty())
-            .map(|pod| pod.info.clone())
+            .map(|pod| PodInfo {
+                pod_id: pod.info.pod_id.clone(),
+                spec: pod.info.spec.as_ref().map(|spec| PodSpec {
+                    containers: spec
+                        .containers
+                        .iter()
+                        .map(|container| ContainerSpec {
+                            name: container.name.clone(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    http_bindings: spec.http_bindings.clone(),
+                    ..Default::default()
+                }),
+                state: pod.info.state,
+                log_labels: pod.info.log_labels.clone(),
+                log_redact: pod.info.log_redact.clone(),
+                ..Default::default()
+            })
             .collect();
         pods.sort_by(|a, b| a.pod_id.cmp(&b.pod_id));
         pods
     }
 
     /// The pods that have log labels, in whatever state: those that may
-    /// send spans to the node (docs/architecture/traces.md).
+    /// send spans to the node (docs/architecture/traces.md). With what the
+    /// spans' listener reads of them, at every event of a pod, as
+    /// `shipping_logs`: their IDs, states, addresses and labels.
     pub fn labelled(&self) -> Vec<PodInfo> {
         let mut pods: Vec<PodInfo> = self
             .pods()
             .values()
             .filter(|pod| !pod.info.log_labels.is_empty())
-            .map(|pod| pod.info.clone())
+            .map(|pod| PodInfo {
+                pod_id: pod.info.pod_id.clone(),
+                state: pod.info.state,
+                ipv4_address: pod.info.ipv4_address.clone(),
+                ipv6_address: pod.info.ipv6_address.clone(),
+                log_labels: pod.info.log_labels.clone(),
+                ..Default::default()
+            })
             .collect();
         pods.sort_by(|a, b| a.pod_id.cmp(&b.pod_id));
         pods
@@ -2678,6 +2709,18 @@ impl Pods {
     /// is in flight while they are there.
     pub fn list(&self) -> Vec<PodInfo> {
         let mut pods: Vec<PodInfo> = self.pods().values().map(Pod::shown).collect();
+        pods.sort_by(|a, b| a.pod_id.cmp(&b.pod_id));
+        pods
+    }
+
+    /// The pods there are, as the network reads them
+    /// (`network::view`), in the order of `list`.
+    fn network_views(&self) -> Vec<PodInfo> {
+        let mut pods: Vec<PodInfo> = self
+            .pods()
+            .values()
+            .map(|pod| crate::network::view(&pod.info))
+            .collect();
         pods.sort_by(|a, b| a.pod_id.cmp(&b.pod_id));
         pods
     }
@@ -3497,7 +3540,7 @@ impl Pods {
     /// may not dial, as the rules found the node's addresses and the
     /// mesh's peers.
     async fn apply_network(&self) -> io::Result<()> {
-        let applied = self.inner.network.apply(|| self.list()).await;
+        let applied = self.inner.network.apply(|| self.network_views()).await;
         if let Some(deny) = self.inner.network.authn_deny_prefixes() {
             self.inner.authn.set_deny_prefixes(deny);
         }
@@ -5016,6 +5059,140 @@ mod tests {
         let kept = pods.inner.store.load().unwrap();
         let kept = kept.iter().find(|info| info.pod_id == **on_b).unwrap();
         assert_eq!(kept.place, "a");
+    }
+
+    /// A pod as a sandbox is, the `n`th: a container with its
+    /// environment, labels, its image's layer and its addresses.
+    fn sandbox(n: usize, place: &str) -> PodInfo {
+        let pairs = |what: &str, count: usize| {
+            (0..count)
+                .map(|i| (format!("{what}_{i}"), format!("value {i} of pod {n}")))
+                .collect::<HashMap<_, _>>()
+        };
+        let layer = BakedLayer {
+            image_ref: "registry.example/sandbox:1.0".to_string(),
+            guest_version: "0.0.0".to_string(),
+            l0: format!("l0-{n:064x}"),
+            layer_id: format!("layer-{n:064x}"),
+        };
+        PodInfo {
+            pod_id: format!("{n:08x}-0000-4000-8000-000000000000"),
+            spec: Some(PodSpec {
+                containers: vec![ContainerSpec {
+                    name: "main".to_string(),
+                    image_ref: layer.image_ref.clone(),
+                    command: vec!["/bin/sandbox".to_string(), "--serve".to_string()],
+                    env: pairs("ENV", 10),
+                    ..Default::default()
+                }],
+                labels: pairs("label", 5),
+                ..Default::default()
+            }),
+            state: PodState::Running as i32,
+            ipv6_address: format!("fd00:fe05:1::{:x}", n + 2),
+            ipv4_address: format!("169.254.{}.{}", 16 + (n + 1) / 256, (n + 1) % 256),
+            disk: Some(layer.clone()),
+            log_labels: pairs("ferun.label", 5),
+            place: place.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn median(mut times: Vec<std::time::Duration>) -> f64 {
+        times.sort();
+        times[times.len() / 2].as_secs_f64() * 1000.0
+    }
+
+    /// Times what a create does under `records` (`add`: its place picked
+    /// of six, its record kept) and a bring-up's `place`, alone and with
+    /// creates at once, and copies of all the pods' records made under
+    /// the pods' lock: whole, as `list` makes one, as the network reads
+    /// them (`allocate`, `apply`), and as the log shipper and the spans'
+    /// listener do at every event, with so many pods on the node.
+    /// The records are kept below `TMPDIR`: on a disk, for its fsyncs:
+    /// `TMPDIR=<a directory on a disk> <the test binary> --ignored
+    /// --nocapture adds_are_timed`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn adds_are_timed() {
+        const TIMES: usize = 21;
+        for n in [0, 300, 900, 1800] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut listed = String::new();
+            for i in 0..6 {
+                let place = dir.path().join(format!("feos-{i}"));
+                std::fs::create_dir_all(&place).unwrap();
+                listed.push_str(&format!("feos-{i} {}\n", place.display()));
+            }
+            let (places, refused) = feos_utils::places::Places::parse(&listed);
+            assert!(refused.is_empty());
+            let pods = bare_pods_on(dir.path(), PodPlaces::new(places, 0));
+            for k in 0..n {
+                let info = sandbox(k, &format!("feos-{}", k % 6));
+                pods.pods().insert(info.pod_id.clone(), Pod::new(info));
+            }
+            let mut times: [Vec<std::time::Duration>; 6] = Default::default();
+            for k in 0..TIMES {
+                let mut info = sandbox(n + k, "");
+                info.state = PodState::Pending as i32;
+                let start = std::time::Instant::now();
+                pods.add(info, false, true).await.unwrap().unwrap();
+                times[0].push(start.elapsed());
+                let start = std::time::Instant::now();
+                pods.place(&sandbox(k % n.max(1), "").pod_id)
+                    .await
+                    .or_else(|e| (n == 0).then_some(()).ok_or(e))
+                    .unwrap();
+                times[1].push(start.elapsed());
+                let start = std::time::Instant::now();
+                let all: Vec<PodInfo> = pods.pods().values().map(|pod| pod.info.clone()).collect();
+                times[2].push(start.elapsed());
+                assert_eq!(all.len(), n + k + 1);
+                let start = std::time::Instant::now();
+                let views = pods.network_views();
+                times[4].push(start.elapsed());
+                assert_eq!(views.len(), n + k + 1);
+                let start = std::time::Instant::now();
+                let (shipped, labelled) = (pods.shipping_logs(), pods.labelled());
+                times[5].push(start.elapsed());
+                assert_eq!((shipped.len(), labelled.len()), (n, n + k + 1));
+            }
+            // Creates at once, and the bring-ups of pods that are there.
+            let adds: Vec<_> = (0..TIMES)
+                .map(|k| {
+                    let (pods, info) = (pods.clone(), sandbox(n + TIMES + k, ""));
+                    tokio::spawn(async move { pods.add(info, false, true).await })
+                })
+                .collect();
+            let places: Vec<_> = (0..TIMES)
+                .map(|k| {
+                    let (pods, pod_id) = (pods.clone(), sandbox(n + k, "").pod_id);
+                    tokio::spawn(async move {
+                        let start = std::time::Instant::now();
+                        pods.place(&pod_id).await.unwrap();
+                        start.elapsed()
+                    })
+                })
+                .collect();
+            for place in places {
+                times[3].push(place.await.unwrap());
+            }
+            for add in adds {
+                add.await.unwrap().unwrap().unwrap();
+            }
+            println!(
+                "{n} pods: add {:.2} ms, place {:.2} ms, a copy of all {:.2} ms, as the network \
+                 reads them {:.2} ms, as the logs and the spans do {:.2} ms; place with {TIMES} \
+                 creates at once {:.2} ms, at most {:.2} ms (medians of {TIMES})",
+                median(times[0].clone()),
+                median(times[1].clone()),
+                median(times[2].clone()),
+                median(times[4].clone()),
+                median(times[5].clone()),
+                median(times[3].clone()),
+                times[3].iter().max().unwrap().as_secs_f64() * 1000.0,
+            );
+        }
     }
 
     /// Holds the pods' writer on the record of another pod, which hangs

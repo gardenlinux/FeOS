@@ -278,6 +278,23 @@ fn has_network(info: &PodInfo) -> bool {
     info.spec.as_ref().is_some_and(crate::spec::has_network)
 }
 
+/// What [`Network::allocate`] and [`Network::apply`] read of a pod's
+/// record: its ID, its addresses and its spec's network. A copy of it,
+/// rather than of the whole record, is what they are given of every pod,
+/// which is made under the pods' lock.
+pub fn view(info: &PodInfo) -> PodInfo {
+    PodInfo {
+        pod_id: info.pod_id.clone(),
+        spec: info.spec.as_ref().map(|spec| PodSpec {
+            network: spec.network.clone(),
+            ..Default::default()
+        }),
+        ipv4_address: info.ipv4_address.clone(),
+        ipv6_address: info.ipv6_address.clone(),
+        ..Default::default()
+    }
+}
+
 /// The names of the pod's HTTP bindings, as its resolver answers them
 /// (ADR 0028).
 fn http_names(info: &PodInfo) -> HttpNames {
