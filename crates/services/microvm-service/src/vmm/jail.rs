@@ -22,7 +22,7 @@
 //! come from and which TAP devices the VM service created, so that a start
 //! can link them again and a deletion can undo it all.
 
-use crate::{jail_dir, vm_dir, VM_DIR};
+use crate::{jail_dir, vm_dir};
 use log::warn;
 use nix::mount::{mount, umount2, MntFlags, MsFlags};
 use nix::sys::stat::{mknod, Mode, SFlag};
@@ -499,20 +499,22 @@ impl Manifest {
     }
 }
 
-/// The lowest user ID no other jail has. The caller serializes allocations.
+/// The lowest user ID no other jail has, on any of the node's places. The
+/// caller serializes allocations.
 pub fn allocate_uid() -> io::Result<u32> {
-    let jails = Path::new(VM_DIR).join(crate::FIRECRACKER_BIN);
     let mut taken = Vec::new();
-    match fs::read_dir(&jails) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                if let Ok(manifest) = Manifest::read(&entry.path().join(MANIFEST)) {
-                    taken.push(manifest.uid);
+    for base in crate::all_vms_dirs() {
+        match fs::read_dir(base.join(crate::FIRECRACKER_BIN)) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    if let Ok(manifest) = Manifest::read(&entry.path().join(MANIFEST)) {
+                        taken.push(manifest.uid);
+                    }
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
     }
     (UID_BASE..u32::MAX)
         .find(|uid| !taken.contains(uid))

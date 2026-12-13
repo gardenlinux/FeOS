@@ -11,6 +11,15 @@
 //! mpsc channel. Eviction is `unlink`; readers holding an fd are
 //! unaffected.
 //!
+//! The cache may be spread over several directories, one per place of the
+//! node (ADR 0074), each on a local disk of its own: a chunk goes into the
+//! one its hash selects, by its first byte, as that selects its `<hh>/`
+//! directory. One budget and one order of use cover them all. A chunk is
+//! looked for where its hash puts it first, then in the others, so that
+//! the chunks of a node whose places changed are still found where they
+//! are; the state directory's own `cache/`, from before places, is always
+//! looked in.
+//!
 //! The budget is one of reconstructible bytes. A chunk the node holds the
 //! only durable copy of is pinned instead: never evicted, and outside the
 //! budget. The caller names those ([`Cache::pin`], which replaces the set);
@@ -28,7 +37,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use linked_hash_map::LinkedHashMap;
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, warn};
 
 use crate::chunk::{self, Hash};
 use crate::error::{Error, Result};
@@ -116,15 +125,81 @@ enum Msg {
 pub type Refill = std::sync::Arc<dyn Fn(&Hash, u32) -> Result<Vec<u8>> + Send + Sync>;
 
 pub struct Cache {
-    root: PathBuf, // state dir; chunks under root/cache, staging under root/staging
-    /// `root/cache`, open, for [`Cache::open_chunk`]: a chunk's path from
-    /// it is two names long, whatever the state directory's.
-    dir_fd: OwnedFd,
+    root: PathBuf, // state dir; staging under root/staging
+    /// Where chunks are: the homes first, in the order their hashes select
+    /// them by, then the directories that are only read and emptied.
+    dirs: Vec<ChunkDir>,
+    /// How many of `dirs` take new chunks.
+    homes: usize,
     budget: u64,
     tx: mpsc::Sender<Msg>,
     actor: Option<JoinHandle<CacheStats>>,
     refill: Option<Refill>,
     next_hold: AtomicU64,
+}
+
+/// A directory of chunks: `<dir>/cache/<hh>/<hash>`, staged in
+/// `<dir>/staging/` on the same filesystem.
+struct ChunkDir {
+    cache: PathBuf,
+    staging: PathBuf,
+    /// `cache`, open, for [`Cache::open_chunk`]: a chunk's path from it is
+    /// two names long, whatever the directory's.
+    fd: OwnedFd,
+}
+
+impl ChunkDir {
+    /// `<dir>/cache` and `<dir>/staging`, made if need be; what an
+    /// interrupted admission left in staging goes.
+    fn open(dir: &Path) -> Result<Self> {
+        let cache = dir.join("cache");
+        let staging = dir.join("staging");
+        fs::create_dir_all(&cache)?;
+        fs::create_dir_all(&staging)?;
+        for e in fs::read_dir(&staging)? {
+            let e = e?;
+            if e.file_type()?.is_file() {
+                debug!(path = %e.path().display(), "removing stale staging file");
+                fs::remove_file(e.path())?;
+            }
+        }
+        let fd = fs::File::open(&cache)?.into();
+        Ok(Self { cache, staging, fd })
+    }
+
+    fn path(&self, hash: &Hash) -> PathBuf {
+        self.cache.join(chunk::cache_rel_path(hash))
+    }
+
+    /// Opens the chunk's file relative to `fd` (`openat`).
+    fn open_chunk(&self, hash: &Hash) -> io::Result<fs::File> {
+        // "<hh>/<hex>\0", without an allocation.
+        let hex = hash.to_hex();
+        let mut path = [0u8; 2 + 1 + 64 + 1];
+        path[..2].copy_from_slice(&hex.as_bytes()[..2]);
+        path[2] = b'/';
+        path[3..67].copy_from_slice(hex.as_bytes());
+        // SAFETY: `path` is NUL-terminated and outlives the call; `fd` is
+        // open as long as `self`.
+        let fd = unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                path.as_ptr() as *const libc::c_char,
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a fresh fd that nothing else owns.
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+}
+
+/// Which of `homes` directories the chunk goes into: its first byte's,
+/// as it names its `<hh>/` directory.
+pub fn home_of(hash: &Hash, homes: usize) -> usize {
+    usize::from(hash.as_bytes()[0]) % homes.max(1)
 }
 
 /// Chunks admitted under a hold ([`Cache::admit_batch`]) stay in the cache,
@@ -157,41 +232,80 @@ impl Cache {
     /// removed (an interrupted admission leaves a temp file, never a
     /// partial chunk).
     pub fn open(root: &Path, budget_bytes: u64) -> Result<Cache> {
-        let cache_dir = root.join("cache");
-        let staging = root.join("staging");
-        fs::create_dir_all(&cache_dir)?;
-        fs::create_dir_all(&staging)?;
+        Self::open_spread(root, &[root.to_path_buf()], budget_bytes)
+    }
 
-        // Clean interrupted admissions.
-        for e in fs::read_dir(&staging)? {
-            let e = e?;
-            if e.file_type()?.is_file() {
-                debug!(path = %e.path().display(), "removing stale staging file");
-                fs::remove_file(e.path())?;
+    /// Open (or create) the cache spread over `homes`, each a directory of
+    /// a place that holds `cache/` and `staging/`, in the order their
+    /// chunks' hashes select them by ([`home_of`]). `root`, the state
+    /// directory, keeps the staging of what is not a chunk; its own
+    /// `cache/` is looked in and emptied even when it is not a home, for
+    /// the chunks of before places. Without homes, `root` is the one.
+    pub fn open_spread(root: &Path, homes: &[PathBuf], budget_bytes: u64) -> Result<Cache> {
+        let mut paths: Vec<PathBuf> = homes.to_vec();
+        if paths.is_empty() {
+            paths.push(root.to_path_buf());
+        }
+        let homes = paths.len();
+        if !paths.iter().any(|p| p == root) {
+            paths.push(root.to_path_buf());
+        }
+        let dirs = paths
+            .iter()
+            .map(|p| ChunkDir::open(p))
+            .collect::<Result<Vec<_>>>()?;
+
+        // Every directory's chunks, in ascending mtime so the LRU order
+        // approximates the pre-restart access history. A chunk found twice
+        // (in a directory of before and where its hash puts it now) is
+        // kept once, where it is looked for first.
+        let mut found: HashMap<Hash, (usize, u64, i64)> = HashMap::new();
+        for (i, dir) in dirs.iter().enumerate() {
+            for (hash, len, mtime) in scan_chunks(&dir.cache)? {
+                let rank = |at: usize| {
+                    if at == home_of(&hash, homes) {
+                        0
+                    } else {
+                        at + 1
+                    }
+                };
+                match found.get(&hash) {
+                    Some(&(at, _, _)) if rank(at) <= rank(i) => {
+                        let _ = fs::remove_file(dir.path(&hash));
+                    }
+                    Some(&(at, _, _)) => {
+                        let _ = fs::remove_file(dirs[at].path(&hash));
+                        found.insert(hash, (i, len, mtime));
+                    }
+                    None => {
+                        found.insert(hash, (i, len, mtime));
+                    }
+                }
             }
         }
-
+        let mut adopted: Vec<(Hash, u64, i64)> = found
+            .into_iter()
+            .map(|(hash, (_, len, mtime))| (hash, len, mtime))
+            .collect();
+        adopted.sort_by_key(|&(_, _, mtime)| mtime);
         let mut lru: LinkedHashMap<Hash, u64> = LinkedHashMap::new();
         let mut total = 0u64;
-        for (hash, len, mtime_rank) in scan_chunks(&cache_dir)? {
-            // Insert in ascending mtime so the LRU order approximates the
-            // pre-restart access history.
-            let _ = mtime_rank;
+        for (hash, len, _) in adopted {
             total += len;
             lru.insert(hash, len);
         }
 
-        let dir_fd = fs::File::open(&cache_dir)?.into();
         let (tx, rx) = mpsc::channel::<Msg>();
-        let actor_root = cache_dir.clone();
+        let actor_dirs: Vec<PathBuf> = dirs.iter().map(|d| d.cache.clone()).collect();
         let actor = std::thread::Builder::new()
             .name("cache-budget".into())
-            .spawn(move || actor_loop(actor_root, budget_bytes, rx, lru, total))
+            .spawn(move || actor_loop(actor_dirs, homes, budget_bytes, rx, lru, total))
             .map_err(Error::Io)?;
 
         Ok(Cache {
             root: root.to_path_buf(),
-            dir_fd,
+            dirs,
+            homes,
             budget: budget_bytes,
             tx,
             actor: Some(actor),
@@ -225,67 +339,117 @@ impl Cache {
         self.budget
     }
 
-    pub fn dir(&self) -> PathBuf {
-        self.root.join("cache")
+    /// The directories chunks are in, `<dir>/cache`: the homes first.
+    pub fn dirs(&self) -> impl Iterator<Item = &Path> {
+        self.dirs.iter().map(|d| d.cache.as_path())
     }
 
+    /// The staging directory of what is not a chunk, in the state
+    /// directory: a layer's manifest, a journal.
     pub fn staging_dir(&self) -> PathBuf {
         self.root.join("staging")
     }
 
-    pub fn chunk_path(&self, hash: &Hash) -> PathBuf {
-        self.dir().join(chunk::cache_rel_path(hash))
+    /// The chunk's home: where its hash puts it.
+    fn home(&self, hash: &Hash) -> &ChunkDir {
+        &self.dirs[home_of(hash, self.homes)]
     }
 
-    /// Opens the chunk's file for reading, relative to the cache's
-    /// directory (`openat`): the request path's open, which walks two
-    /// names instead of the state directory's whole path. `NotFound` when
-    /// the chunk is not in the cache.
-    pub fn open_chunk(&self, hash: &Hash) -> io::Result<fs::File> {
-        // "<hh>/<hex>\0", without an allocation.
-        let hex = hash.to_hex();
-        let mut path = [0u8; 2 + 1 + 64 + 1];
-        path[..2].copy_from_slice(&hex.as_bytes()[..2]);
-        path[2] = b'/';
-        path[3..67].copy_from_slice(hex.as_bytes());
-        // SAFETY: `path` is NUL-terminated and outlives the call; `dir_fd`
-        // is open as long as `self`.
-        let fd = unsafe {
-            libc::openat(
-                self.dir_fd.as_raw_fd(),
-                path.as_ptr() as *const libc::c_char,
-                libc::O_RDONLY | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+    /// The directories but the chunk's home, where it may be still.
+    fn elsewhere(&self, hash: &Hash) -> impl Iterator<Item = &ChunkDir> {
+        let home = home_of(hash, self.homes);
+        self.dirs
+            .iter()
+            .enumerate()
+            .filter(move |(i, _)| *i != home)
+            .map(|(_, d)| d)
+    }
+
+    /// The chunk's file: where it is, or, when it is not in the cache,
+    /// where its hash puts it.
+    pub fn chunk_path(&self, hash: &Hash) -> PathBuf {
+        let home = self.home(hash).path(hash);
+        if self.dirs.len() == 1 || home.is_file() {
+            return home;
         }
-        // SAFETY: a fresh fd that nothing else owns.
-        Ok(unsafe { fs::File::from_raw_fd(fd) })
+        self.elsewhere(hash)
+            .map(|d| d.path(hash))
+            .find(|p| p.is_file())
+            .unwrap_or(home)
+    }
+
+    /// Opens the chunk's file for reading, relative to the open directory
+    /// its hash puts it in (`openat`): the request path's open, which walks
+    /// two names instead of the state directory's whole path. Where it is
+    /// not, the other directories are looked in. `NotFound` when the chunk
+    /// is not in the cache.
+    pub fn open_chunk(&self, hash: &Hash) -> io::Result<fs::File> {
+        let first = match self.home(hash).open_chunk(hash) {
+            Ok(f) => return Ok(f),
+            Err(e) => e,
+        };
+        for dir in self.elsewhere(hash) {
+            if let Ok(f) = dir.open_chunk(hash) {
+                return Ok(f);
+            }
+        }
+        // A home that fails to read is as good as one without the chunk:
+        // it is fetched again, into another one if need be (`admit`).
+        if self.dirs.len() > 1 && first.kind() != io::ErrorKind::NotFound {
+            return Err(io::Error::new(io::ErrorKind::NotFound, first));
+        }
+        Err(first)
     }
 
     /// Filesystem truth — does the chunk file exist right now?
     pub fn contains(&self, hash: &Hash) -> bool {
-        self.chunk_path(hash).is_file()
+        self.home(hash).path(hash).is_file()
+            || (self.dirs.len() > 1 && self.elsewhere(hash).any(|d| d.path(hash).is_file()))
+    }
+
+    /// Writes the chunk into its home, or, if that fails, into the next
+    /// home that takes it: a place whose disk fails leaves its share of
+    /// the cache to the others. Returns the directory it went into.
+    fn write_chunk(&self, hash: &Hash, bytes: &[u8], sync: bool) -> Result<&ChunkDir> {
+        let home = home_of(hash, self.homes);
+        let mut failed: Option<(usize, io::Error)> = None;
+        for i in (0..self.homes).map(|k| (home + k) % self.homes) {
+            let dir = &self.dirs[i];
+            match write_into(dir, hash, bytes, sync) {
+                Ok(()) => {
+                    if let Some((at, e)) = &failed {
+                        warn!(
+                            hash = %hash.to_hex(),
+                            failed = %self.dirs[*at].cache.display(),
+                            into = %dir.cache.display(),
+                            error = %e,
+                            "a chunk did not go into its home: into another one"
+                        );
+                    }
+                    return Ok(dir);
+                }
+                Err(e) => {
+                    if failed.is_none() {
+                        failed = Some((i, e));
+                    }
+                }
+            }
+        }
+        match failed {
+            Some((_, e)) => Err(Error::Io(e)),
+            None => Err(Error::Io(io::Error::other("the cache has no home"))),
+        }
     }
 
     /// Admit a raw chunk: stage, fsync, rename. Idempotent.
     #[instrument(skip(self, bytes), fields(len = bytes.len()))]
     pub fn admit(&self, hash: &Hash, bytes: &[u8]) -> Result<()> {
-        let dst = self.chunk_path(hash);
-        if dst.is_file() {
+        if self.contains(hash) {
             // Already admitted (possibly by a racing thread); LRU touch only.
             let _ = self.tx.send(Msg::Touch { hash: *hash });
             return Ok(());
         }
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = staging_tmp(&self.staging_dir(), &hash.to_hex());
-        fs::write(&tmp, bytes)?;
-        fs::File::open(&tmp)?.sync_all()?;
-        fs::rename(&tmp, &dst)?;
-        fsync_dir(dst.parent().unwrap_or_else(|| Path::new("/")))?;
+        self.write_chunk(hash, bytes, true)?;
         let _ = self.tx.send(Msg::Admit {
             hash: *hash,
             len: bytes.len() as u64,
@@ -322,10 +486,10 @@ impl Cache {
             rrx.recv()
                 .map_err(|_| Error::Head("budget actor gone".into()))?;
         }
-        let mut wrote = false;
+        // The directories written into, each synced once at the end.
+        let mut wrote = vec![false; self.dirs.len()];
         for (hash, bytes) in chunks {
-            let dst = self.chunk_path(hash);
-            if dst.is_file() {
+            if self.contains(hash) {
                 let _ = self.tx.send(match hold {
                     // Accounted as held, also if its own admit is still
                     // on the way (a racing admitter's).
@@ -337,20 +501,26 @@ impl Cache {
                 });
                 continue;
             }
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
+            let dir = self.write_chunk(hash, bytes, false)?;
+            if let Some(i) = self.dirs.iter().position(|d| std::ptr::eq(d, dir)) {
+                wrote[i] = true;
             }
-            let tmp = staging_tmp(&self.staging_dir(), &hash.to_hex());
-            fs::write(&tmp, bytes)?;
-            fs::rename(&tmp, &dst)?;
-            wrote = true;
             let _ = self.tx.send(Msg::Admit {
                 hash: *hash,
                 len: bytes.len() as u64,
             });
         }
-        if wrote {
-            syncfs(&self.dir())?;
+        for (dir, _) in self.dirs.iter().zip(wrote).filter(|(_, w)| *w) {
+            syncfs(&dir.cache)?;
+        }
+        Ok(())
+    }
+
+    /// fsync(2)s every directory of chunks: after a batch's renames, which
+    /// `admit_batch`'s syncfs covers already where it wrote.
+    pub fn fsync_dirs(&self) -> io::Result<()> {
+        for dir in &self.dirs {
+            fsync_dir(&dir.cache)?;
         }
         Ok(())
     }
@@ -455,7 +625,9 @@ impl Drop for Cache {
 /// which the budget is about; `pinned` are the chunks in the cache that
 /// are pinned or held, outside both.
 struct Budget {
-    cache_dir: PathBuf,
+    /// The directories of chunks, the homes first.
+    dirs: Vec<PathBuf>,
+    homes: usize,
     budget: u64,
     lru: LinkedHashMap<Hash, u64>,
     bytes: u64,
@@ -552,14 +724,25 @@ impl Budget {
         }
         self.lru.extend(skipped);
         let (h, len) = next?;
-        let p = self.cache_dir.join(chunk::cache_rel_path(&h));
-        if let Err(e) = fs::remove_file(&p)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            debug!(hash = %h.to_hex(), error = %e, "evict unlink failed");
-        }
+        self.unlink(&h);
         self.bytes = self.bytes.saturating_sub(len);
         Some(len)
+    }
+
+    /// Unlinks the chunk's file where it is: in its home, else in another
+    /// directory.
+    fn unlink(&self, h: &Hash) {
+        let rel = chunk::cache_rel_path(h);
+        let home = home_of(h, self.homes);
+        let order = std::iter::once(home).chain((0..self.dirs.len()).filter(|&i| i != home));
+        for i in order {
+            match fs::remove_file(self.dirs[i].join(&rel)) {
+                Ok(()) => return,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                // A directory that fails holds nothing it serves: on.
+                Err(e) => debug!(hash = %h.to_hex(), error = %e, "evict unlink failed"),
+            }
+        }
     }
 
     /// Evicts until the evictable bytes are within `goal`, never a chunk
@@ -595,14 +778,16 @@ impl Budget {
 }
 
 fn actor_loop(
-    cache_dir: PathBuf,
+    dirs: Vec<PathBuf>,
+    homes: usize,
     budget: u64,
     rx: mpsc::Receiver<Msg>,
     lru: LinkedHashMap<Hash, u64>,
     bytes: u64,
 ) -> CacheStats {
     let mut b = Budget {
-        cache_dir,
+        dirs,
+        homes,
         budget,
         lru,
         bytes,
@@ -736,6 +921,28 @@ pub fn staging_tmp(staging: &Path, name: &str) -> PathBuf {
         std::process::id(),
         WRITES.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+/// Writes a chunk into `dir`: staged, fsynced if `sync`, renamed into its
+/// `<hh>/` directory, which is fsynced too if `sync`.
+fn write_into(dir: &ChunkDir, hash: &Hash, bytes: &[u8], sync: bool) -> io::Result<()> {
+    let dst = dir.path(hash);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = staging_tmp(&dir.staging, &hash.to_hex());
+    let written = fs::write(&tmp, bytes).and_then(|()| match sync {
+        true => fs::File::open(&tmp)?.sync_all(),
+        false => Ok(()),
+    });
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, &dst)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if sync {
+        fsync_dir(dst.parent().unwrap_or_else(|| Path::new("/")))?;
+    }
+    Ok(())
 }
 
 /// syncfs(2) on the filesystem containing `p`. Production mounts a
@@ -985,6 +1192,132 @@ mod tests {
         // Still pinned: it is held again when it comes back.
         admit(&cache, 0);
         assert_eq!(settled(&cache).pinned_entries, 1);
+    }
+
+    /// A chunk of its own for each `i` whose hash's first byte is `byte`.
+    fn data_at(byte: u8, from: u32) -> (u32, Hash) {
+        (from..)
+            .map(|i| (i, chunk::hash(&data(i))))
+            .find(|(_, h)| h.as_bytes()[0] == byte)
+            .unwrap()
+    }
+
+    fn chunk_file(dir: &Path, h: &Hash) -> PathBuf {
+        dir.join("cache").join(chunk::cache_rel_path(h))
+    }
+
+    #[test]
+    fn one_place_keeps_the_layout_of_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open_spread(dir.path(), &[dir.path().to_path_buf()], 1 << 30).unwrap();
+        let h = admit(&cache, 1);
+        assert!(chunk_file(dir.path(), &h).is_file());
+        assert_eq!(cache.dirs().count(), 1);
+        assert_eq!(home_of(&h, 1), 0);
+    }
+
+    #[test]
+    fn chunks_go_where_their_hash_puts_them() {
+        let state = tempfile::tempdir().unwrap();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let homes = [a.path().to_path_buf(), b.path().to_path_buf()];
+        let cache = Cache::open_spread(state.path(), &homes, 1 << 30).unwrap();
+        let (even, _) = data_at(0x10, 0);
+        let (odd, _) = data_at(0x11, 0);
+        let even = admit(&cache, even);
+        let odd = admit(&cache, odd);
+        assert!(chunk_file(a.path(), &even).is_file());
+        assert!(chunk_file(b.path(), &odd).is_file());
+        assert!(!chunk_file(state.path(), &even).exists());
+        for h in [even, odd] {
+            assert!(cache.contains(&h));
+            assert!(cache.open_chunk(&h).is_ok());
+        }
+        // One budget over both: three chunks' worth keeps the newest three.
+        drop(cache);
+        let cache = Cache::open_spread(state.path(), &homes, 3 * LEN as u64).unwrap();
+        assert_eq!(settled(&cache).entries, 2, "both places' chunks adopted");
+        let more: Vec<Hash> = (100..102).map(|i| admit(&cache, i)).collect();
+        let st = settled(&cache);
+        assert_eq!(st.entries, 3);
+        assert!(!cache.contains(&even) || !cache.contains(&odd));
+        assert!(more.iter().all(|h| cache.contains(h)));
+    }
+
+    #[test]
+    fn chunks_are_found_where_they_are_after_the_places_changed() {
+        let state = tempfile::tempdir().unwrap();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // Before places: the state directory's own cache.
+        let before = Cache::open(state.path(), 1 << 30).unwrap();
+        let old: Vec<Hash> = (0..8).map(|i| admit(&before, i)).collect();
+        drop(before);
+        let homes = [a.path().to_path_buf(), b.path().to_path_buf()];
+        let cache = Cache::open_spread(state.path(), &homes, 1 << 30).unwrap();
+        assert_eq!(settled(&cache).entries, 8);
+        for h in &old {
+            assert!(cache.contains(h));
+            assert!(cache.open_chunk(h).is_ok());
+            assert!(cache.chunk_path(h).starts_with(state.path().join("cache")));
+            // Admitted again: found, not written twice.
+            cache.admit(h, &[]).unwrap();
+            assert!(!chunk_file(a.path(), h).exists() && !chunk_file(b.path(), h).exists());
+        }
+        // New chunks never go into the state directory's cache.
+        let new = admit(&cache, 50);
+        assert!(!chunk_file(state.path(), &new).exists());
+        // An eviction takes them where they are.
+        assert_eq!(cache.evict(EvictTarget::All).unwrap().removed_entries, 9);
+        for h in old.iter().chain([&new]) {
+            assert!(!cache.contains(h));
+        }
+        drop(cache);
+
+        // A third place: what the first two hold is found still.
+        let c = tempfile::tempdir().unwrap();
+        let cache = Cache::open_spread(state.path(), &homes, 1 << 30).unwrap();
+        let kept: Vec<Hash> = (200..216).map(|i| admit(&cache, i)).collect();
+        drop(cache);
+        let homes3 = [homes[0].clone(), homes[1].clone(), c.path().to_path_buf()];
+        let cache = Cache::open_spread(state.path(), &homes3, 1 << 30).unwrap();
+        // c is not scanned for what a and b hold, but a and b are homes.
+        assert_eq!(settled(&cache).entries, 16);
+        assert!(kept.iter().all(|h| cache.open_chunk(h).is_ok()));
+    }
+
+    #[test]
+    fn a_chunk_found_twice_is_kept_once() {
+        let state = tempfile::tempdir().unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let before = Cache::open(state.path(), 1 << 30).unwrap();
+        let h = admit(&before, 3);
+        drop(before);
+        let home = chunk_file(a.path(), &h);
+        fs::create_dir_all(home.parent().unwrap()).unwrap();
+        fs::write(&home, data(3)).unwrap();
+        let cache = Cache::open_spread(state.path(), &[a.path().to_path_buf()], 1 << 30).unwrap();
+        assert_eq!(settled(&cache).entries, 1);
+        assert!(home.is_file(), "kept where it is looked for first");
+        assert!(!chunk_file(state.path(), &h).exists());
+    }
+
+    #[test]
+    fn a_home_that_fails_leaves_its_chunks_to_another() {
+        let state = tempfile::tempdir().unwrap();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let homes = [a.path().to_path_buf(), b.path().to_path_buf()];
+        let cache = Cache::open_spread(state.path(), &homes, 1 << 30).unwrap();
+        // a's <10>/ cannot be made: a file is in its way, also for root.
+        fs::write(a.path().join("cache").join("10"), b"in the way").unwrap();
+        let (i, h) = data_at(0x10, 0);
+        cache.admit(&h, &data(i)).unwrap();
+        assert!(chunk_file(b.path(), &h).is_file());
+        assert!(cache.open_chunk(&h).is_ok());
+        let (j, g) = data_at(0x10, i + 1);
+        cache.admit_batch(&[(g, data(j))], None).unwrap();
+        assert!(chunk_file(b.path(), &g).is_file());
+        assert_eq!(cache.evict(EvictTarget::All).unwrap().removed_entries, 2);
+        assert!(!cache.contains(&h) && !cache.contains(&g));
     }
 
     /// Two seals of like disks at once admit the same new chunks: each

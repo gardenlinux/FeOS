@@ -304,6 +304,7 @@ async fn superblock(volume_id: &str) -> Result<(Found, u16)> {
         .open_disk(OpenDiskRequest {
             pod_id: disk.clone(),
             head_key: String::new(),
+            place: String::new(),
         })
         .await?
         .into_inner();
@@ -322,6 +323,7 @@ async fn wipe(volume_id: &str) -> Result<()> {
         .open_disk(OpenDiskRequest {
             pod_id: disk.clone(),
             head_key: String::new(),
+            place: String::new(),
         })
         .await?
         .into_inner();

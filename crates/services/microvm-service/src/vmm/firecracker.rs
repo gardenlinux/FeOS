@@ -50,7 +50,7 @@
 //! the one that drove its timers and its I/O.
 
 use super::{fc_api, installed, jail, snapshot, Hypervisor, VmmError};
-use crate::{jail_dir, vm_dir, vsock_path, VmEventWrapper, VM_DIR};
+use crate::{jail_dir, vm_dir, vsock_path, VmEventWrapper};
 use feos_proto::microvm::{
     CreateVmRequest, DeleteVmRequest, DeleteVmResponse, PingVmRequest, PingVmResponse,
     ShutdownVmRequest, ShutdownVmResponse, StartVmRequest, VmConfig, VmState, VmStateChangedEvent,
@@ -337,13 +337,16 @@ impl Drop for LateMark {
 /// How often a VM's jail that waits for its Firecracker to end says so.
 const OUTLIVED_REPORT: Duration = Duration::from_secs(60);
 
-/// Removes what is the VM's outside the jail, and its jail's directory:
-/// its Firecracker has ended.
-async fn release(vm_id: &str) {
+/// Removes what is the VM's outside the jail, and its jail's directory,
+/// `jail`, where it was when the VM was deleted: its Firecracker has
+/// ended.
+async fn release(vm_id: &str, jail: PathBuf) {
     let id = vm_id.to_string();
     let removed = blocking(move || {
         jail::release(&id);
-        std::fs::remove_dir_all(jail_dir(&id))
+        let removed = std::fs::remove_dir_all(&jail);
+        crate::forget_vm_place(&id, &jail);
+        removed
     })
     .await;
     match removed {
@@ -965,9 +968,9 @@ impl FirecrackerAdapter {
         // standard streams. It passes the ID on.
         let mut jailer: Vec<OsString> = ["--id", vm_id, "--exec-file"].map(OsString::from).into();
         jailer.push(vmm.firecracker.clone().into());
-        jailer.extend(
-            ["--uid", &uid, "--gid", &uid, "--chroot-base-dir", VM_DIR].map(OsString::from),
-        );
+        // The chroot base of the VM's place (ADR 0074).
+        jailer.extend(["--uid", &uid, "--gid", &uid, "--chroot-base-dir"].map(OsString::from));
+        jailer.push(crate::vms_dir(vm_id).into());
         let mut firecracker: Vec<OsString> =
             vec!["--api-sock".into(), format!("/{API_SOCKET}").into()];
         if let Some(config) = config {
@@ -1540,11 +1543,12 @@ impl Hypervisor for FirecrackerAdapter {
                  its jail goes once it ends"
             );
             let id = vm_id.to_string();
+            let jail = jail_dir(vm_id);
             tokio::spawn(async move {
-                once_ended(&id, pid, exit, OUTLIVED_REPORT, release(&id)).await;
+                once_ended(&id, pid, exit, OUTLIVED_REPORT, release(&id, jail)).await;
             });
         } else {
-            release(vm_id).await;
+            release(vm_id, jail_dir(vm_id)).await;
         }
         Ok(DeleteVmResponse {})
     }

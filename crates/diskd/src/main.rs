@@ -15,6 +15,7 @@
 
 mod args;
 mod dev;
+mod places;
 mod prepare;
 mod state;
 mod stats;
@@ -130,8 +131,23 @@ async fn main() -> Result<(), String> {
         }
         None => warn!("S3 env incomplete: tiering disabled, cache misses will EIO"),
     }
-    let cache = disk_store::cache::Cache::open(&args.state_dir, args.budget_bytes)
-        .map_err(|e| e.to_string())?;
+    // The node's places (ADR 0074): where the tops go, and the cache.
+    let (node_places, refused) = feos_utils::places::Places::load(&args.places_file)
+        .map_err(|e| format!("the places: {e}"))?;
+    for why in &refused {
+        warn!(file = %args.places_file.display(), "places: {why}: passed over");
+    }
+    let places = places::DiskPlaces::new(&args.state_dir, &node_places);
+    info!(
+        places = ?node_places.list().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        "places"
+    );
+    let cache = disk_store::cache::Cache::open_spread(
+        &args.state_dir,
+        &places.cache_homes(),
+        args.budget_bytes,
+    )
+    .map_err(|e| e.to_string())?;
     // Teach the cache where its own contents come from. Everything it
     // holds that has been pushed is also in the bucket, so an eviction
     // must not be able to make a later seal fail (see cache::Refill).
@@ -150,6 +166,7 @@ async fn main() -> Result<(), String> {
 
     let svc = svc::DiskSvc::new(
         args.state_dir.clone(),
+        places,
         cache,
         s3,
         args.s3_concurrency,
@@ -180,6 +197,12 @@ async fn main() -> Result<(), String> {
         }
     };
     for (pod_id, row) in rows {
+        // Its files are not where its row says: kept, reported in Stats,
+        // and never started anew over an empty top (ADR 0074).
+        if let Some(why) = svc.lost(&pod_id, &row) {
+            error!(pod = %pod_id, place = %row.place(), reason = %why, "the disk is lost; not recovered");
+            continue;
+        }
         let this = svc.clone();
         let id = pod_id.clone();
         let id2 = id.clone();

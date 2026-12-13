@@ -73,7 +73,7 @@ fn abort_at_every_step_boundary() {
         // fsck: no dangling manifest, ever. Garbage chunks are fine.
         let layers = load_layers(&state);
         let all: Vec<&disk_store::Manifest> = layers.iter().map(|(_, m)| m).collect();
-        let report = gc::fsck(&state, &layers, None).unwrap();
+        let report = gc::fsck(&cache, &layers, None).unwrap();
         assert!(
             report.dangling_layers.is_empty(),
             "step {step:?}: dangling {:?}",
@@ -101,7 +101,7 @@ fn abort_at_every_step_boundary() {
         // Restart: the same seal succeeds and converges to a clean state.
         let out = seal_top(&top, &[&l0], None, &cache, &state, L, CHUNK, None).unwrap();
         let layers = load_layers(&state);
-        let report = gc::fsck(&state, &layers, None).unwrap();
+        let report = gc::fsck(&cache, &layers, None).unwrap();
         assert!(report.dangling_layers.is_empty());
         // After successful re-seal the chain materializes correctly
         // (content addressing makes the retry land on the same hashes).

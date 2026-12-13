@@ -12,6 +12,7 @@ pub mod hosts;
 pub mod listen_fds;
 pub mod local_disks;
 pub mod nft;
+pub mod places;
 #[cfg(feature = "pod-id")]
 pub mod pod_id;
 pub mod reaper;

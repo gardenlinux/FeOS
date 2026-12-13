@@ -154,6 +154,12 @@ impl Lab {
             self.diskd.join("target/debug/diskd")
         };
         let mut args: Vec<String> = vec!["--state-dir".into(), state.display().to_string()];
+        // Never the node's places (ADR 0074): a file of its own, none
+        // unless the test writes it.
+        if !extra_args.contains(&"--places-file") {
+            args.push("--places-file".into());
+            args.push(state.join("places").display().to_string());
+        }
         for a in extra_args {
             args.push(a.to_string());
         }

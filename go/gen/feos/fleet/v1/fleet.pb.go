@@ -452,7 +452,8 @@ type Telemetry struct {
 	Load1                float64 `protobuf:"fixed64,6,opt,name=load1,proto3" json:"load1,omitempty"`
 	MemoryTotalBytes     uint64  `protobuf:"varint,7,opt,name=memory_total_bytes,json=memoryTotalBytes,proto3" json:"memory_total_bytes,omitempty"`
 	MemoryAvailableBytes uint64  `protobuf:"varint,8,opt,name=memory_available_bytes,json=memoryAvailableBytes,proto3" json:"memory_available_bytes,omitempty"`
-	// Of the file system that holds the pods' disks.
+	// Of the file system that holds the pods' disks; on a node with places
+	// of its own (ADR 0074), the sums of its healthy places'.
 	DiskTotalBytes     uint64 `protobuf:"varint,9,opt,name=disk_total_bytes,json=diskTotalBytes,proto3" json:"disk_total_bytes,omitempty"`
 	DiskAvailableBytes uint64 `protobuf:"varint,10,opt,name=disk_available_bytes,json=diskAvailableBytes,proto3" json:"disk_available_bytes,omitempty"`
 	// The pods on the node, by state.
@@ -479,6 +480,10 @@ type Telemetry struct {
 	// node restores on another only if both name the same store. Empty
 	// without one.
 	ObjectStoreId string `protobuf:"bytes,19,opt,name=object_store_id,json=objectStoreId,proto3" json:"object_store_id,omitempty"`
+	// The node's places (ADR 0074): the local disks its pods live on, a
+	// filesystem each, or /var/lib/feos alone ("root") on a node without.
+	// Root is listed beside a node's own places while pods are on it still.
+	Places        []*Place `protobuf:"bytes,20,rep,name=places,proto3" json:"places,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -646,6 +651,96 @@ func (x *Telemetry) GetObjectStoreId() string {
 	return ""
 }
 
+func (x *Telemetry) GetPlaces() []*Place {
+	if x != nil {
+		return x.Places
+	}
+	return nil
+}
+
+// A place of a node (ADR 0074): a directory on a local disk of its own.
+type Place struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Its name in the node's places file, stable across the node's boots;
+	// "root" for /var/lib/feos.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// Of its filesystem; free is what unprivileged users may take.
+	TotalBytes uint64 `protobuf:"varint,2,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`
+	FreeBytes  uint64 `protobuf:"varint,3,opt,name=free_bytes,json=freeBytes,proto3" json:"free_bytes,omitempty"`
+	// The pods on it that are not hibernated.
+	Pods uint32 `protobuf:"varint,4,opt,name=pods,proto3" json:"pods,omitempty"`
+	// Whether it takes new pods: its directory is there, and its IO has not
+	// failed since feosd started.
+	Healthy       bool `protobuf:"varint,5,opt,name=healthy,proto3" json:"healthy,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Place) Reset() {
+	*x = Place{}
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Place) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Place) ProtoMessage() {}
+
+func (x *Place) ProtoReflect() protoreflect.Message {
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Place.ProtoReflect.Descriptor instead.
+func (*Place) Descriptor() ([]byte, []int) {
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *Place) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Place) GetTotalBytes() uint64 {
+	if x != nil {
+		return x.TotalBytes
+	}
+	return 0
+}
+
+func (x *Place) GetFreeBytes() uint64 {
+	if x != nil {
+		return x.FreeBytes
+	}
+	return 0
+}
+
+func (x *Place) GetPods() uint32 {
+	if x != nil {
+		return x.Pods
+	}
+	return 0
+}
+
+func (x *Place) GetHealthy() bool {
+	if x != nil {
+		return x.Healthy
+	}
+	return false
+}
+
 // What the node has installed (ADR 0009).
 type Versions struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -663,7 +758,7 @@ type Versions struct {
 
 func (x *Versions) Reset() {
 	*x = Versions{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[7]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -675,7 +770,7 @@ func (x *Versions) String() string {
 func (*Versions) ProtoMessage() {}
 
 func (x *Versions) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[7]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -688,7 +783,7 @@ func (x *Versions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Versions.ProtoReflect.Descriptor instead.
 func (*Versions) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{7}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *Versions) GetFeosd() string {
@@ -746,7 +841,7 @@ type TelemetryResponse struct {
 
 func (x *TelemetryResponse) Reset() {
 	*x = TelemetryResponse{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[8]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -758,7 +853,7 @@ func (x *TelemetryResponse) String() string {
 func (*TelemetryResponse) ProtoMessage() {}
 
 func (x *TelemetryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[8]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -771,7 +866,7 @@ func (x *TelemetryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TelemetryResponse.ProtoReflect.Descriptor instead.
 func (*TelemetryResponse) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{8}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *TelemetryResponse) GetIntervalSeconds() uint32 {
@@ -813,7 +908,7 @@ type EventBatch struct {
 
 func (x *EventBatch) Reset() {
 	*x = EventBatch{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[9]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -825,7 +920,7 @@ func (x *EventBatch) String() string {
 func (*EventBatch) ProtoMessage() {}
 
 func (x *EventBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[9]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -838,7 +933,7 @@ func (x *EventBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventBatch.ProtoReflect.Descriptor instead.
 func (*EventBatch) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{9}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *EventBatch) GetStartId() string {
@@ -880,7 +975,7 @@ type Event struct {
 
 func (x *Event) Reset() {
 	*x = Event{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[10]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -892,7 +987,7 @@ func (x *Event) String() string {
 func (*Event) ProtoMessage() {}
 
 func (x *Event) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[10]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -905,7 +1000,7 @@ func (x *Event) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Event.ProtoReflect.Descriptor instead.
 func (*Event) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{10}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *Event) GetSeq() uint64 {
@@ -1012,7 +1107,7 @@ type AuditRecord struct {
 
 func (x *AuditRecord) Reset() {
 	*x = AuditRecord{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[11]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1024,7 +1119,7 @@ func (x *AuditRecord) String() string {
 func (*AuditRecord) ProtoMessage() {}
 
 func (x *AuditRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[11]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1037,7 +1132,7 @@ func (x *AuditRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuditRecord.ProtoReflect.Descriptor instead.
 func (*AuditRecord) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{11}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *AuditRecord) GetPodId() string {
@@ -1074,7 +1169,7 @@ type NodeEvent struct {
 
 func (x *NodeEvent) Reset() {
 	*x = NodeEvent{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[12]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1086,7 +1181,7 @@ func (x *NodeEvent) String() string {
 func (*NodeEvent) ProtoMessage() {}
 
 func (x *NodeEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[12]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1099,7 +1194,7 @@ func (x *NodeEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeEvent.ProtoReflect.Descriptor instead.
 func (*NodeEvent) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{12}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *NodeEvent) GetKind() string {
@@ -1127,7 +1222,7 @@ type EventAck struct {
 
 func (x *EventAck) Reset() {
 	*x = EventAck{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[13]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1139,7 +1234,7 @@ func (x *EventAck) String() string {
 func (*EventAck) ProtoMessage() {}
 
 func (x *EventAck) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[13]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1152,7 +1247,7 @@ func (x *EventAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventAck.ProtoReflect.Descriptor instead.
 func (*EventAck) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{13}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *EventAck) GetStartId() string {
@@ -1185,7 +1280,7 @@ type IssuePodCredentialsRequest struct {
 
 func (x *IssuePodCredentialsRequest) Reset() {
 	*x = IssuePodCredentialsRequest{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[14]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1197,7 +1292,7 @@ func (x *IssuePodCredentialsRequest) String() string {
 func (*IssuePodCredentialsRequest) ProtoMessage() {}
 
 func (x *IssuePodCredentialsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[14]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1210,7 +1305,7 @@ func (x *IssuePodCredentialsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IssuePodCredentialsRequest.ProtoReflect.Descriptor instead.
 func (*IssuePodCredentialsRequest) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{14}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *IssuePodCredentialsRequest) GetPodId() string {
@@ -1245,7 +1340,7 @@ type IssuePodCredentialsResponse struct {
 
 func (x *IssuePodCredentialsResponse) Reset() {
 	*x = IssuePodCredentialsResponse{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[15]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1257,7 +1352,7 @@ func (x *IssuePodCredentialsResponse) String() string {
 func (*IssuePodCredentialsResponse) ProtoMessage() {}
 
 func (x *IssuePodCredentialsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[15]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1270,7 +1365,7 @@ func (x *IssuePodCredentialsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IssuePodCredentialsResponse.ProtoReflect.Descriptor instead.
 func (*IssuePodCredentialsResponse) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{15}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *IssuePodCredentialsResponse) GetCertificate() *Certificate {
@@ -1305,7 +1400,7 @@ type SealedBindings struct {
 
 func (x *SealedBindings) Reset() {
 	*x = SealedBindings{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[16]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1317,7 +1412,7 @@ func (x *SealedBindings) String() string {
 func (*SealedBindings) ProtoMessage() {}
 
 func (x *SealedBindings) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[16]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1330,7 +1425,7 @@ func (x *SealedBindings) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SealedBindings.ProtoReflect.Descriptor instead.
 func (*SealedBindings) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{16}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *SealedBindings) GetEnc() []byte {
@@ -1371,7 +1466,7 @@ type PodBindings struct {
 
 func (x *PodBindings) Reset() {
 	*x = PodBindings{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[17]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1383,7 +1478,7 @@ func (x *PodBindings) String() string {
 func (*PodBindings) ProtoMessage() {}
 
 func (x *PodBindings) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[17]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1396,7 +1491,7 @@ func (x *PodBindings) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PodBindings.ProtoReflect.Descriptor instead.
 func (*PodBindings) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{17}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *PodBindings) GetKube() []*KubeBinding {
@@ -1460,7 +1555,7 @@ type HttpBinding struct {
 
 func (x *HttpBinding) Reset() {
 	*x = HttpBinding{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[18]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1472,7 +1567,7 @@ func (x *HttpBinding) String() string {
 func (*HttpBinding) ProtoMessage() {}
 
 func (x *HttpBinding) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[18]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1485,7 +1580,7 @@ func (x *HttpBinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HttpBinding.ProtoReflect.Descriptor instead.
 func (*HttpBinding) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{18}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *HttpBinding) GetName() string {
@@ -1656,7 +1751,7 @@ type PodIdentityCredential struct {
 
 func (x *PodIdentityCredential) Reset() {
 	*x = PodIdentityCredential{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[19]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1668,7 +1763,7 @@ func (x *PodIdentityCredential) String() string {
 func (*PodIdentityCredential) ProtoMessage() {}
 
 func (x *PodIdentityCredential) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[19]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1681,7 +1776,7 @@ func (x *PodIdentityCredential) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PodIdentityCredential.ProtoReflect.Descriptor instead.
 func (*PodIdentityCredential) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{19}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *PodIdentityCredential) GetRootsPem() string {
@@ -1729,7 +1824,7 @@ type HeaderCredential struct {
 
 func (x *HeaderCredential) Reset() {
 	*x = HeaderCredential{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[20]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1741,7 +1836,7 @@ func (x *HeaderCredential) String() string {
 func (*HeaderCredential) ProtoMessage() {}
 
 func (x *HeaderCredential) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[20]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1754,7 +1849,7 @@ func (x *HeaderCredential) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeaderCredential.ProtoReflect.Descriptor instead.
 func (*HeaderCredential) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{20}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *HeaderCredential) GetHeaders() map[string]string {
@@ -1774,7 +1869,7 @@ type BasicCredential struct {
 
 func (x *BasicCredential) Reset() {
 	*x = BasicCredential{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[21]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1786,7 +1881,7 @@ func (x *BasicCredential) String() string {
 func (*BasicCredential) ProtoMessage() {}
 
 func (x *BasicCredential) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[21]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1799,7 +1894,7 @@ func (x *BasicCredential) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BasicCredential.ProtoReflect.Descriptor instead.
 func (*BasicCredential) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{21}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *BasicCredential) GetUser() string {
@@ -1835,7 +1930,7 @@ type OAuthClientCredentials struct {
 
 func (x *OAuthClientCredentials) Reset() {
 	*x = OAuthClientCredentials{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[22]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1847,7 +1942,7 @@ func (x *OAuthClientCredentials) String() string {
 func (*OAuthClientCredentials) ProtoMessage() {}
 
 func (x *OAuthClientCredentials) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[22]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1860,7 +1955,7 @@ func (x *OAuthClientCredentials) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OAuthClientCredentials.ProtoReflect.Descriptor instead.
 func (*OAuthClientCredentials) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{22}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *OAuthClientCredentials) GetTokenUrl() string {
@@ -1915,7 +2010,7 @@ type RateLimit struct {
 
 func (x *RateLimit) Reset() {
 	*x = RateLimit{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[23]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1927,7 +2022,7 @@ func (x *RateLimit) String() string {
 func (*RateLimit) ProtoMessage() {}
 
 func (x *RateLimit) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[23]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1940,7 +2035,7 @@ func (x *RateLimit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RateLimit.ProtoReflect.Descriptor instead.
 func (*RateLimit) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{23}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *RateLimit) GetPerSecond() uint32 {
@@ -1970,7 +2065,7 @@ type InterceptCa struct {
 
 func (x *InterceptCa) Reset() {
 	*x = InterceptCa{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[24]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1982,7 +2077,7 @@ func (x *InterceptCa) String() string {
 func (*InterceptCa) ProtoMessage() {}
 
 func (x *InterceptCa) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[24]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1995,7 +2090,7 @@ func (x *InterceptCa) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InterceptCa.ProtoReflect.Descriptor instead.
 func (*InterceptCa) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{24}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *InterceptCa) GetCertPem() string {
@@ -2037,7 +2132,7 @@ type KubeBinding struct {
 
 func (x *KubeBinding) Reset() {
 	*x = KubeBinding{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[25]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2049,7 +2144,7 @@ func (x *KubeBinding) String() string {
 func (*KubeBinding) ProtoMessage() {}
 
 func (x *KubeBinding) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[25]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2062,7 +2157,7 @@ func (x *KubeBinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KubeBinding.ProtoReflect.Descriptor instead.
 func (*KubeBinding) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{25}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *KubeBinding) GetName() string {
@@ -2151,7 +2246,7 @@ type ClientCertificate struct {
 
 func (x *ClientCertificate) Reset() {
 	*x = ClientCertificate{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[26]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2163,7 +2258,7 @@ func (x *ClientCertificate) String() string {
 func (*ClientCertificate) ProtoMessage() {}
 
 func (x *ClientCertificate) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[26]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2176,7 +2271,7 @@ func (x *ClientCertificate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClientCertificate.ProtoReflect.Descriptor instead.
 func (*ClientCertificate) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{26}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ClientCertificate) GetCertPem() string {
@@ -2210,7 +2305,7 @@ type SshBinding struct {
 
 func (x *SshBinding) Reset() {
 	*x = SshBinding{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[27]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2222,7 +2317,7 @@ func (x *SshBinding) String() string {
 func (*SshBinding) ProtoMessage() {}
 
 func (x *SshBinding) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[27]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2235,7 +2330,7 @@ func (x *SshBinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SshBinding.ProtoReflect.Descriptor instead.
 func (*SshBinding) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{27}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *SshBinding) GetName() string {
@@ -2287,7 +2382,7 @@ type JoinMeshRequest struct {
 
 func (x *JoinMeshRequest) Reset() {
 	*x = JoinMeshRequest{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[28]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2299,7 +2394,7 @@ func (x *JoinMeshRequest) String() string {
 func (*JoinMeshRequest) ProtoMessage() {}
 
 func (x *JoinMeshRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[28]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2312,7 +2407,7 @@ func (x *JoinMeshRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JoinMeshRequest.ProtoReflect.Descriptor instead.
 func (*JoinMeshRequest) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{28}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *JoinMeshRequest) GetPublicKey() []byte {
@@ -2343,7 +2438,7 @@ type JoinMeshResponse struct {
 
 func (x *JoinMeshResponse) Reset() {
 	*x = JoinMeshResponse{}
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[29]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2355,7 +2450,7 @@ func (x *JoinMeshResponse) String() string {
 func (*JoinMeshResponse) ProtoMessage() {}
 
 func (x *JoinMeshResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[29]
+	mi := &file_feos_fleet_v1_fleet_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2368,7 +2463,7 @@ func (x *JoinMeshResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JoinMeshResponse.ProtoReflect.Descriptor instead.
 func (*JoinMeshResponse) Descriptor() ([]byte, []int) {
-	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{29}
+	return file_feos_fleet_v1_fleet_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *JoinMeshResponse) GetPodNetwork() string {
@@ -2413,7 +2508,7 @@ const file_feos_fleet_v1_fleet_proto_rawDesc = "" +
 	"not_before\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tnotBefore\x127\n" +
 	"\tnot_after\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\bnotAfter\x12;\n" +
 	"\vrenew_after\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"renewAfter\"\xb8\x05\n" +
+	"renewAfter\"\xe6\x05\n" +
 	"\tTelemetry\x12\x19\n" +
 	"\bstart_id\x18\x01 \x01(\tR\astartId\x12\x1a\n" +
 	"\bhostname\x18\x02 \x01(\tR\bhostname\x12\x12\n" +
@@ -2436,7 +2531,16 @@ const file_feos_fleet_v1_fleet_proto_rawDesc = "" +
 	"\fobject_store\x18\x11 \x01(\bR\vobjectStore\x12\x1d\n" +
 	"\n" +
 	"pod_prefix\x18\x12 \x01(\tR\tpodPrefix\x12&\n" +
-	"\x0fobject_store_id\x18\x13 \x01(\tR\robjectStoreId\"\x86\x01\n" +
+	"\x0fobject_store_id\x18\x13 \x01(\tR\robjectStoreId\x12,\n" +
+	"\x06places\x18\x14 \x03(\v2\x14.feos.fleet.v1.PlaceR\x06places\"\x89\x01\n" +
+	"\x05Place\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
+	"\vtotal_bytes\x18\x02 \x01(\x04R\n" +
+	"totalBytes\x12\x1d\n" +
+	"\n" +
+	"free_bytes\x18\x03 \x01(\x04R\tfreeBytes\x12\x12\n" +
+	"\x04pods\x18\x04 \x01(\rR\x04pods\x12\x18\n" +
+	"\ahealthy\x18\x05 \x01(\bR\ahealthy\"\x86\x01\n" +
 	"\bVersions\x12\x14\n" +
 	"\x05feosd\x18\x01 \x01(\tR\x05feosd\x12\x16\n" +
 	"\x06kernel\x18\x02 \x01(\tR\x06kernel\x12 \n" +
@@ -2592,7 +2696,7 @@ func file_feos_fleet_v1_fleet_proto_rawDescGZIP() []byte {
 }
 
 var file_feos_fleet_v1_fleet_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_feos_fleet_v1_fleet_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_feos_fleet_v1_fleet_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
 var file_feos_fleet_v1_fleet_proto_goTypes = []any{
 	(HttpBindingMode)(0),                // 0: feos.fleet.v1.HttpBindingMode
 	(*JoinRequest)(nil),                 // 1: feos.fleet.v1.JoinRequest
@@ -2602,81 +2706,83 @@ var file_feos_fleet_v1_fleet_proto_goTypes = []any{
 	(*RenewCertificateResponse)(nil),    // 5: feos.fleet.v1.RenewCertificateResponse
 	(*Certificate)(nil),                 // 6: feos.fleet.v1.Certificate
 	(*Telemetry)(nil),                   // 7: feos.fleet.v1.Telemetry
-	(*Versions)(nil),                    // 8: feos.fleet.v1.Versions
-	(*TelemetryResponse)(nil),           // 9: feos.fleet.v1.TelemetryResponse
-	(*EventBatch)(nil),                  // 10: feos.fleet.v1.EventBatch
-	(*Event)(nil),                       // 11: feos.fleet.v1.Event
-	(*AuditRecord)(nil),                 // 12: feos.fleet.v1.AuditRecord
-	(*NodeEvent)(nil),                   // 13: feos.fleet.v1.NodeEvent
-	(*EventAck)(nil),                    // 14: feos.fleet.v1.EventAck
-	(*IssuePodCredentialsRequest)(nil),  // 15: feos.fleet.v1.IssuePodCredentialsRequest
-	(*IssuePodCredentialsResponse)(nil), // 16: feos.fleet.v1.IssuePodCredentialsResponse
-	(*SealedBindings)(nil),              // 17: feos.fleet.v1.SealedBindings
-	(*PodBindings)(nil),                 // 18: feos.fleet.v1.PodBindings
-	(*HttpBinding)(nil),                 // 19: feos.fleet.v1.HttpBinding
-	(*PodIdentityCredential)(nil),       // 20: feos.fleet.v1.PodIdentityCredential
-	(*HeaderCredential)(nil),            // 21: feos.fleet.v1.HeaderCredential
-	(*BasicCredential)(nil),             // 22: feos.fleet.v1.BasicCredential
-	(*OAuthClientCredentials)(nil),      // 23: feos.fleet.v1.OAuthClientCredentials
-	(*RateLimit)(nil),                   // 24: feos.fleet.v1.RateLimit
-	(*InterceptCa)(nil),                 // 25: feos.fleet.v1.InterceptCa
-	(*KubeBinding)(nil),                 // 26: feos.fleet.v1.KubeBinding
-	(*ClientCertificate)(nil),           // 27: feos.fleet.v1.ClientCertificate
-	(*SshBinding)(nil),                  // 28: feos.fleet.v1.SshBinding
-	(*JoinMeshRequest)(nil),             // 29: feos.fleet.v1.JoinMeshRequest
-	(*JoinMeshResponse)(nil),            // 30: feos.fleet.v1.JoinMeshResponse
-	nil,                                 // 31: feos.fleet.v1.HeaderCredential.HeadersEntry
-	(*timestamppb.Timestamp)(nil),       // 32: google.protobuf.Timestamp
-	(*v1.PodEvent)(nil),                 // 33: feos.pod.v1.PodEvent
-	(*v11.TrafficRecord)(nil),           // 34: feos.network.v1.TrafficRecord
+	(*Place)(nil),                       // 8: feos.fleet.v1.Place
+	(*Versions)(nil),                    // 9: feos.fleet.v1.Versions
+	(*TelemetryResponse)(nil),           // 10: feos.fleet.v1.TelemetryResponse
+	(*EventBatch)(nil),                  // 11: feos.fleet.v1.EventBatch
+	(*Event)(nil),                       // 12: feos.fleet.v1.Event
+	(*AuditRecord)(nil),                 // 13: feos.fleet.v1.AuditRecord
+	(*NodeEvent)(nil),                   // 14: feos.fleet.v1.NodeEvent
+	(*EventAck)(nil),                    // 15: feos.fleet.v1.EventAck
+	(*IssuePodCredentialsRequest)(nil),  // 16: feos.fleet.v1.IssuePodCredentialsRequest
+	(*IssuePodCredentialsResponse)(nil), // 17: feos.fleet.v1.IssuePodCredentialsResponse
+	(*SealedBindings)(nil),              // 18: feos.fleet.v1.SealedBindings
+	(*PodBindings)(nil),                 // 19: feos.fleet.v1.PodBindings
+	(*HttpBinding)(nil),                 // 20: feos.fleet.v1.HttpBinding
+	(*PodIdentityCredential)(nil),       // 21: feos.fleet.v1.PodIdentityCredential
+	(*HeaderCredential)(nil),            // 22: feos.fleet.v1.HeaderCredential
+	(*BasicCredential)(nil),             // 23: feos.fleet.v1.BasicCredential
+	(*OAuthClientCredentials)(nil),      // 24: feos.fleet.v1.OAuthClientCredentials
+	(*RateLimit)(nil),                   // 25: feos.fleet.v1.RateLimit
+	(*InterceptCa)(nil),                 // 26: feos.fleet.v1.InterceptCa
+	(*KubeBinding)(nil),                 // 27: feos.fleet.v1.KubeBinding
+	(*ClientCertificate)(nil),           // 28: feos.fleet.v1.ClientCertificate
+	(*SshBinding)(nil),                  // 29: feos.fleet.v1.SshBinding
+	(*JoinMeshRequest)(nil),             // 30: feos.fleet.v1.JoinMeshRequest
+	(*JoinMeshResponse)(nil),            // 31: feos.fleet.v1.JoinMeshResponse
+	nil,                                 // 32: feos.fleet.v1.HeaderCredential.HeadersEntry
+	(*timestamppb.Timestamp)(nil),       // 33: google.protobuf.Timestamp
+	(*v1.PodEvent)(nil),                 // 34: feos.pod.v1.PodEvent
+	(*v11.TrafficRecord)(nil),           // 35: feos.network.v1.TrafficRecord
 }
 var file_feos_fleet_v1_fleet_proto_depIdxs = []int32{
 	6,  // 0: feos.fleet.v1.JoinResponse.certificate:type_name -> feos.fleet.v1.Certificate
 	3,  // 1: feos.fleet.v1.JoinResponse.instances:type_name -> feos.fleet.v1.ControlPlaneInstance
 	6,  // 2: feos.fleet.v1.RenewCertificateResponse.certificate:type_name -> feos.fleet.v1.Certificate
-	32, // 3: feos.fleet.v1.Certificate.not_before:type_name -> google.protobuf.Timestamp
-	32, // 4: feos.fleet.v1.Certificate.not_after:type_name -> google.protobuf.Timestamp
-	32, // 5: feos.fleet.v1.Certificate.renew_after:type_name -> google.protobuf.Timestamp
-	8,  // 6: feos.fleet.v1.Telemetry.versions:type_name -> feos.fleet.v1.Versions
-	3,  // 7: feos.fleet.v1.TelemetryResponse.instances:type_name -> feos.fleet.v1.ControlPlaneInstance
-	11, // 8: feos.fleet.v1.EventBatch.events:type_name -> feos.fleet.v1.Event
-	32, // 9: feos.fleet.v1.Event.time:type_name -> google.protobuf.Timestamp
-	33, // 10: feos.fleet.v1.Event.pod:type_name -> feos.pod.v1.PodEvent
-	12, // 11: feos.fleet.v1.Event.audit:type_name -> feos.fleet.v1.AuditRecord
-	34, // 12: feos.fleet.v1.Event.traffic:type_name -> feos.network.v1.TrafficRecord
-	13, // 13: feos.fleet.v1.Event.node:type_name -> feos.fleet.v1.NodeEvent
-	6,  // 14: feos.fleet.v1.IssuePodCredentialsResponse.certificate:type_name -> feos.fleet.v1.Certificate
-	17, // 15: feos.fleet.v1.IssuePodCredentialsResponse.bindings:type_name -> feos.fleet.v1.SealedBindings
-	26, // 16: feos.fleet.v1.PodBindings.kube:type_name -> feos.fleet.v1.KubeBinding
-	28, // 17: feos.fleet.v1.PodBindings.ssh:type_name -> feos.fleet.v1.SshBinding
-	19, // 18: feos.fleet.v1.PodBindings.http:type_name -> feos.fleet.v1.HttpBinding
-	25, // 19: feos.fleet.v1.PodBindings.intercept_cas:type_name -> feos.fleet.v1.InterceptCa
-	0,  // 20: feos.fleet.v1.HttpBinding.mode:type_name -> feos.fleet.v1.HttpBindingMode
-	24, // 21: feos.fleet.v1.HttpBinding.rate_limit:type_name -> feos.fleet.v1.RateLimit
-	21, // 22: feos.fleet.v1.HttpBinding.headers:type_name -> feos.fleet.v1.HeaderCredential
-	22, // 23: feos.fleet.v1.HttpBinding.basic:type_name -> feos.fleet.v1.BasicCredential
-	23, // 24: feos.fleet.v1.HttpBinding.oauth2:type_name -> feos.fleet.v1.OAuthClientCredentials
-	27, // 25: feos.fleet.v1.HttpBinding.client_certificate:type_name -> feos.fleet.v1.ClientCertificate
-	20, // 26: feos.fleet.v1.HttpBinding.pod_identity:type_name -> feos.fleet.v1.PodIdentityCredential
-	31, // 27: feos.fleet.v1.HeaderCredential.headers:type_name -> feos.fleet.v1.HeaderCredential.HeadersEntry
-	27, // 28: feos.fleet.v1.KubeBinding.client_certificate:type_name -> feos.fleet.v1.ClientCertificate
-	1,  // 29: feos.fleet.v1.FleetService.Join:input_type -> feos.fleet.v1.JoinRequest
-	4,  // 30: feos.fleet.v1.FleetService.RenewCertificate:input_type -> feos.fleet.v1.RenewCertificateRequest
-	7,  // 31: feos.fleet.v1.FleetService.ReportTelemetry:input_type -> feos.fleet.v1.Telemetry
-	10, // 32: feos.fleet.v1.FleetService.PublishEvents:input_type -> feos.fleet.v1.EventBatch
-	15, // 33: feos.fleet.v1.FleetService.IssuePodCredentials:input_type -> feos.fleet.v1.IssuePodCredentialsRequest
-	29, // 34: feos.fleet.v1.FleetService.JoinMesh:input_type -> feos.fleet.v1.JoinMeshRequest
-	2,  // 35: feos.fleet.v1.FleetService.Join:output_type -> feos.fleet.v1.JoinResponse
-	5,  // 36: feos.fleet.v1.FleetService.RenewCertificate:output_type -> feos.fleet.v1.RenewCertificateResponse
-	9,  // 37: feos.fleet.v1.FleetService.ReportTelemetry:output_type -> feos.fleet.v1.TelemetryResponse
-	14, // 38: feos.fleet.v1.FleetService.PublishEvents:output_type -> feos.fleet.v1.EventAck
-	16, // 39: feos.fleet.v1.FleetService.IssuePodCredentials:output_type -> feos.fleet.v1.IssuePodCredentialsResponse
-	30, // 40: feos.fleet.v1.FleetService.JoinMesh:output_type -> feos.fleet.v1.JoinMeshResponse
-	35, // [35:41] is the sub-list for method output_type
-	29, // [29:35] is the sub-list for method input_type
-	29, // [29:29] is the sub-list for extension type_name
-	29, // [29:29] is the sub-list for extension extendee
-	0,  // [0:29] is the sub-list for field type_name
+	33, // 3: feos.fleet.v1.Certificate.not_before:type_name -> google.protobuf.Timestamp
+	33, // 4: feos.fleet.v1.Certificate.not_after:type_name -> google.protobuf.Timestamp
+	33, // 5: feos.fleet.v1.Certificate.renew_after:type_name -> google.protobuf.Timestamp
+	9,  // 6: feos.fleet.v1.Telemetry.versions:type_name -> feos.fleet.v1.Versions
+	8,  // 7: feos.fleet.v1.Telemetry.places:type_name -> feos.fleet.v1.Place
+	3,  // 8: feos.fleet.v1.TelemetryResponse.instances:type_name -> feos.fleet.v1.ControlPlaneInstance
+	12, // 9: feos.fleet.v1.EventBatch.events:type_name -> feos.fleet.v1.Event
+	33, // 10: feos.fleet.v1.Event.time:type_name -> google.protobuf.Timestamp
+	34, // 11: feos.fleet.v1.Event.pod:type_name -> feos.pod.v1.PodEvent
+	13, // 12: feos.fleet.v1.Event.audit:type_name -> feos.fleet.v1.AuditRecord
+	35, // 13: feos.fleet.v1.Event.traffic:type_name -> feos.network.v1.TrafficRecord
+	14, // 14: feos.fleet.v1.Event.node:type_name -> feos.fleet.v1.NodeEvent
+	6,  // 15: feos.fleet.v1.IssuePodCredentialsResponse.certificate:type_name -> feos.fleet.v1.Certificate
+	18, // 16: feos.fleet.v1.IssuePodCredentialsResponse.bindings:type_name -> feos.fleet.v1.SealedBindings
+	27, // 17: feos.fleet.v1.PodBindings.kube:type_name -> feos.fleet.v1.KubeBinding
+	29, // 18: feos.fleet.v1.PodBindings.ssh:type_name -> feos.fleet.v1.SshBinding
+	20, // 19: feos.fleet.v1.PodBindings.http:type_name -> feos.fleet.v1.HttpBinding
+	26, // 20: feos.fleet.v1.PodBindings.intercept_cas:type_name -> feos.fleet.v1.InterceptCa
+	0,  // 21: feos.fleet.v1.HttpBinding.mode:type_name -> feos.fleet.v1.HttpBindingMode
+	25, // 22: feos.fleet.v1.HttpBinding.rate_limit:type_name -> feos.fleet.v1.RateLimit
+	22, // 23: feos.fleet.v1.HttpBinding.headers:type_name -> feos.fleet.v1.HeaderCredential
+	23, // 24: feos.fleet.v1.HttpBinding.basic:type_name -> feos.fleet.v1.BasicCredential
+	24, // 25: feos.fleet.v1.HttpBinding.oauth2:type_name -> feos.fleet.v1.OAuthClientCredentials
+	28, // 26: feos.fleet.v1.HttpBinding.client_certificate:type_name -> feos.fleet.v1.ClientCertificate
+	21, // 27: feos.fleet.v1.HttpBinding.pod_identity:type_name -> feos.fleet.v1.PodIdentityCredential
+	32, // 28: feos.fleet.v1.HeaderCredential.headers:type_name -> feos.fleet.v1.HeaderCredential.HeadersEntry
+	28, // 29: feos.fleet.v1.KubeBinding.client_certificate:type_name -> feos.fleet.v1.ClientCertificate
+	1,  // 30: feos.fleet.v1.FleetService.Join:input_type -> feos.fleet.v1.JoinRequest
+	4,  // 31: feos.fleet.v1.FleetService.RenewCertificate:input_type -> feos.fleet.v1.RenewCertificateRequest
+	7,  // 32: feos.fleet.v1.FleetService.ReportTelemetry:input_type -> feos.fleet.v1.Telemetry
+	11, // 33: feos.fleet.v1.FleetService.PublishEvents:input_type -> feos.fleet.v1.EventBatch
+	16, // 34: feos.fleet.v1.FleetService.IssuePodCredentials:input_type -> feos.fleet.v1.IssuePodCredentialsRequest
+	30, // 35: feos.fleet.v1.FleetService.JoinMesh:input_type -> feos.fleet.v1.JoinMeshRequest
+	2,  // 36: feos.fleet.v1.FleetService.Join:output_type -> feos.fleet.v1.JoinResponse
+	5,  // 37: feos.fleet.v1.FleetService.RenewCertificate:output_type -> feos.fleet.v1.RenewCertificateResponse
+	10, // 38: feos.fleet.v1.FleetService.ReportTelemetry:output_type -> feos.fleet.v1.TelemetryResponse
+	15, // 39: feos.fleet.v1.FleetService.PublishEvents:output_type -> feos.fleet.v1.EventAck
+	17, // 40: feos.fleet.v1.FleetService.IssuePodCredentials:output_type -> feos.fleet.v1.IssuePodCredentialsResponse
+	31, // 41: feos.fleet.v1.FleetService.JoinMesh:output_type -> feos.fleet.v1.JoinMeshResponse
+	36, // [36:42] is the sub-list for method output_type
+	30, // [30:36] is the sub-list for method input_type
+	30, // [30:30] is the sub-list for extension type_name
+	30, // [30:30] is the sub-list for extension extendee
+	0,  // [0:30] is the sub-list for field type_name
 }
 
 func init() { file_feos_fleet_v1_fleet_proto_init() }
@@ -2684,20 +2790,20 @@ func file_feos_fleet_v1_fleet_proto_init() {
 	if File_feos_fleet_v1_fleet_proto != nil {
 		return
 	}
-	file_feos_fleet_v1_fleet_proto_msgTypes[10].OneofWrappers = []any{
+	file_feos_fleet_v1_fleet_proto_msgTypes[11].OneofWrappers = []any{
 		(*Event_Pod)(nil),
 		(*Event_Audit)(nil),
 		(*Event_Traffic)(nil),
 		(*Event_Node)(nil),
 	}
-	file_feos_fleet_v1_fleet_proto_msgTypes[18].OneofWrappers = []any{
+	file_feos_fleet_v1_fleet_proto_msgTypes[19].OneofWrappers = []any{
 		(*HttpBinding_Headers)(nil),
 		(*HttpBinding_Basic)(nil),
 		(*HttpBinding_Oauth2)(nil),
 		(*HttpBinding_ClientCertificate)(nil),
 		(*HttpBinding_PodIdentity)(nil),
 	}
-	file_feos_fleet_v1_fleet_proto_msgTypes[25].OneofWrappers = []any{
+	file_feos_fleet_v1_fleet_proto_msgTypes[26].OneofWrappers = []any{
 		(*KubeBinding_Token)(nil),
 		(*KubeBinding_ClientCertificate)(nil),
 	}
@@ -2707,7 +2813,7 @@ func file_feos_fleet_v1_fleet_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_feos_fleet_v1_fleet_proto_rawDesc), len(file_feos_fleet_v1_fleet_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   31,
+			NumMessages:   32,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

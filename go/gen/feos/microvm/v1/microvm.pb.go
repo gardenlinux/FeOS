@@ -716,7 +716,12 @@ type VmConfig struct {
 	// version 2, which wants a session token first). A snapshot does not
 	// hold it: the VM service puts it in again after every load. Empty: no
 	// metadata service.
-	MetadataJson  string `protobuf:"bytes,10,opt,name=metadata_json,json=metadataJson,proto3" json:"metadata_json,omitempty"`
+	MetadataJson string `protobuf:"bytes,10,opt,name=metadata_json,json=metadataJson,proto3" json:"metadata_json,omitempty"`
+	// The directory of the place the microVM lives on (ADR 0074), a local
+	// disk of the node's: its jail, with its snapshot and the memory a
+	// suspend writes, is <place_dir>/vms/firecracker/<id>/. Empty: on
+	// /var/lib/feos, as before places.
+	PlaceDir      string `protobuf:"bytes,11,opt,name=place_dir,json=placeDir,proto3" json:"place_dir,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -796,6 +801,13 @@ func (x *VmConfig) GetVolumes() []*DataDiskConfig {
 func (x *VmConfig) GetMetadataJson() string {
 	if x != nil {
 		return x.MetadataJson
+	}
+	return ""
+}
+
+func (x *VmConfig) GetPlaceDir() string {
+	if x != nil {
+		return x.PlaceDir
 	}
 	return ""
 }
@@ -2210,7 +2222,7 @@ const file_feos_microvm_v1_microvm_proto_rawDesc = "" +
 	"\x10CreateVmResponse\x12\x13\n" +
 	"\x05vm_id\x18\x01 \x01(\tR\x04vmId\"#\n" +
 	"\fGetVmRequest\x12\x13\n" +
-	"\x05vm_id\x18\x01 \x01(\tR\x04vmId\"\xb5\x03\n" +
+	"\x05vm_id\x18\x01 \x01(\tR\x04vmId\"\xd2\x03\n" +
 	"\bVmConfig\x12.\n" +
 	"\x04cpus\x18\x01 \x01(\v2\x1a.feos.microvm.v1.CpuConfigR\x04cpus\x125\n" +
 	"\x06memory\x18\x02 \x01(\v2\x1d.feos.microvm.v1.MemoryConfigR\x06memory\x12,\n" +
@@ -2219,7 +2231,8 @@ const file_feos_microvm_v1_microvm_proto_rawDesc = "" +
 	"\tdata_disk\x18\b \x01(\v2\x1f.feos.microvm.v1.DataDiskConfigR\bdataDisk\x129\n" +
 	"\avolumes\x18\t \x03(\v2\x1f.feos.microvm.v1.DataDiskConfigR\avolumes\x12#\n" +
 	"\rmetadata_json\x18\n" +
-	" \x01(\tR\fmetadataJsonJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x06\x10\aR\timage_refR\x05disksR\bignition\"$\n" +
+	" \x01(\tR\fmetadataJson\x12\x1b\n" +
+	"\tplace_dir\x18\v \x01(\tR\bplaceDirJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x06\x10\aR\timage_refR\x05disksR\bignition\"$\n" +
 	"\x0eDataDiskConfig\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\"\x8c\x02\n" +
 	"\x12GuestNetworkConfig\x12\x1c\n" +

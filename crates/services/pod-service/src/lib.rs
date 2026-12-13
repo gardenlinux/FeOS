@@ -12,6 +12,7 @@ pub mod forward;
 #[cfg(test)]
 mod hung;
 pub mod network;
+pub mod places;
 mod pods;
 mod spec;
 mod store;

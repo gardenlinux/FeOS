@@ -48,10 +48,20 @@ pub fn unreferenced(cache_dir: &Path, manifests: &[&Manifest]) -> Result<Vec<(Ha
         .collect())
 }
 
+/// The cache's chunks referenced by none of `manifests`, in every one of
+/// its directories.
+fn unreferenced_in(cache: &Cache, manifests: &[&Manifest]) -> Result<Vec<(Hash, u64)>> {
+    let mut out = Vec::new();
+    for dir in cache.dirs() {
+        out.extend(unreferenced(dir, manifests)?);
+    }
+    Ok(out)
+}
+
 /// Local GC: unlink local chunks not referenced by `manifests`. Returns
 /// freed bytes.
 pub fn gc_local(cache: &Cache, manifests: &[&Manifest]) -> Result<u64> {
-    let garbage = unreferenced(&cache.dir(), manifests)?;
+    let garbage = unreferenced_in(cache, manifests)?;
     let mut freed = 0;
     for (h, len) in garbage {
         let p = cache.chunk_path(&h);
@@ -95,11 +105,10 @@ pub struct DanglingLayer {
 /// `layers` = (layer_id, manifest) pairs; manifests not present locally
 /// are not checked (callers load what they care about).
 pub fn fsck(
-    state_dir: &Path,
+    cache: &Cache,
     layers: &[(String, Manifest)],
     s3_has: Option<&dyn Fn(&Hash) -> bool>,
 ) -> Result<FsckReport> {
-    let cache_dir = state_dir.join("cache");
     let mut report = FsckReport::default();
 
     for (id, m) in layers {
@@ -110,7 +119,7 @@ pub fn fsck(
                 continue;
             }
             let h = Hash::from_bytes(e.hash);
-            let local = cache_dir.join(crate::chunk::cache_rel_path(&h)).is_file();
+            let local = cache.contains(&h);
             if !local {
                 missing_local += 1;
                 let remote = s3_has.map(|f| f(&h)).unwrap_or(false);
@@ -131,14 +140,21 @@ pub fn fsck(
     }
 
     let manifests: Vec<&Manifest> = layers.iter().map(|(_, m)| m).collect();
-    for (h, len) in unreferenced(&cache_dir, &manifests)? {
+    for (h, len) in unreferenced_in(cache, &manifests)? {
         report.garbage_chunks.push(h.to_hex().to_string());
         report.garbage_bytes += len;
     }
 
-    let staging = state_dir.join("staging");
-    if staging.is_dir() {
-        for e in fs::read_dir(&staging)? {
+    let mut stagings = vec![cache.staging_dir()];
+    stagings.extend(
+        cache
+            .dirs()
+            .filter_map(|d| d.parent().map(|p| p.join("staging"))),
+    );
+    stagings.sort();
+    stagings.dedup();
+    for staging in stagings.iter().filter(|s| s.is_dir()) {
+        for e in fs::read_dir(staging)? {
             let e = e?;
             if e.file_type()?.is_file() {
                 report.staging_leftovers.push(e.path());

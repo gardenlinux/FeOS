@@ -42,6 +42,7 @@ use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
 use crate::dev::{self, DeviceCtx, StartedDevice};
+use crate::places::DiskPlaces;
 use crate::state::{DeviceRow, State};
 use crate::uffd::{self, MemStats, MemoryCtx, StartedMemory};
 
@@ -56,6 +57,8 @@ type DiskLocks = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 #[derive(Clone)]
 pub struct DiskSvc {
     pub state_dir: PathBuf,
+    /// Where the disks' tops are (ADR 0074).
+    pub places: Arc<DiskPlaces>,
     pub cache: Arc<disk_store::cache::Cache>,
     pub s3: Option<Arc<disk_store::s3::S3>>,
     pub devices: DeviceTable,
@@ -166,6 +169,7 @@ pub(crate) fn set_sched_idle() {
 impl DiskSvc {
     pub fn new(
         state_dir: PathBuf,
+        places: DiskPlaces,
         cache: Arc<disk_store::cache::Cache>,
         s3: Option<Arc<disk_store::s3::S3>>,
         s3_concurrency: usize,
@@ -173,6 +177,7 @@ impl DiskSvc {
     ) -> Self {
         DiskSvc {
             state_dir,
+            places: Arc::new(places),
             cache,
             s3,
             devices: Default::default(),
@@ -230,12 +235,78 @@ impl DiskSvc {
         Ok(r)
     }
 
-    pub fn link_path(&self, pod_id: &str) -> PathBuf {
-        self.state_dir.join("live").join(pod_id).join("disk")
+    /// The directory of the disk's files on its place: its top and the
+    /// link to its device. Err with why when diskd does not have its place.
+    pub fn live_dir(&self, row: &DeviceRow, pod_id: &str) -> Result<PathBuf, String> {
+        Ok(self.places.dir(row.place())?.join("live").join(pod_id))
     }
 
-    pub fn top_path(&self, pod_id: &str) -> PathBuf {
-        self.state_dir.join("live").join(pod_id).join("top.img")
+    pub fn link_path(&self, row: &DeviceRow, pod_id: &str) -> Result<PathBuf, String> {
+        Ok(self.live_dir(row, pod_id)?.join("disk"))
+    }
+
+    pub fn top_path(&self, row: &DeviceRow, pod_id: &str) -> Result<PathBuf, String> {
+        Ok(self.live_dir(row, pod_id)?.join("top.img"))
+    }
+
+    /// Why the disk of `row` cannot be served, if it cannot (ADR 0074):
+    /// diskd does not have its place, or its directory there is gone, or
+    /// the top it has is: its place's disk was replaced and made anew, or
+    /// lost its files. Such a disk is never started anew over an empty
+    /// top. A disk without a top, sealed, has its directory still.
+    pub(crate) fn lost(&self, pod_id: &str, row: &DeviceRow) -> Option<String> {
+        let live = match self.live_dir(row, pod_id) {
+            Ok(live) => live,
+            Err(why) => return Some(why),
+        };
+        if !live.is_dir() {
+            return Some(format!(
+                "its directory {} on place {} is gone",
+                live.display(),
+                row.place()
+            ));
+        }
+        let top = live.join("top.img");
+        if row.has_top && !top.is_file() {
+            return Some(format!(
+                "its top {} on place {} is gone",
+                top.display(),
+                row.place()
+            ));
+        }
+        None
+    }
+
+    /// The row of the disk `pod_id`, or NOT_FOUND; DATA_LOSS for a disk
+    /// that is lost.
+    fn row_served(&self, pod_id: &str) -> Result<DeviceRow, Status> {
+        let row = State::load(&self.state_dir)
+            .map_err(internal)?
+            .devices
+            .get(pod_id)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("no disk of pod {pod_id}")))?;
+        match self.lost(pod_id, &row) {
+            Some(why) => Err(lost_status(pod_id, &why)),
+            None => Ok(row),
+        }
+    }
+
+    /// The disks diskd has a row of and cannot serve, with why.
+    pub(crate) fn lost_disks(&self) -> Vec<pb::LostDisk> {
+        let Ok(st) = State::load(&self.state_dir) else {
+            return Vec::new();
+        };
+        st.devices
+            .iter()
+            .filter_map(|(pod_id, row)| {
+                self.lost(pod_id, row).map(|reason| pb::LostDisk {
+                    pod_id: pod_id.clone(),
+                    place: row.place().to_string(),
+                    reason,
+                })
+            })
+            .collect()
     }
 
     fn load_layer(&self, id: &str) -> Result<disk_store::Manifest, String> {
@@ -290,11 +361,16 @@ impl DiskSvc {
         recover: bool,
         new_row: bool,
     ) -> Result<pb::Device, String> {
+        // A disk the node has is lost when its files are not where its row
+        // says (ADR 0074): never started anew over an empty top.
+        if !new_row && let Some(why) = self.lost(&pod_id, &row) {
+            return Err(format!("the disk of {pod_id} is lost: {why}"));
+        }
         let chain = self.load_chain(&row.chain)?;
         let logical = row.logical_size;
-        let live = self.state_dir.join("live").join(&pod_id);
+        let live = self.live_dir(&row, &pod_id)?;
         std::fs::create_dir_all(&live).map_err(|e| e.to_string())?;
-        let top = self.top_path(&pod_id);
+        let top = live.join("top.img");
         if !top.is_file() {
             let f = std::fs::File::create(&top).map_err(|e| e.to_string())?;
             f.set_len(logical).map_err(|e| e.to_string())?;
@@ -318,7 +394,8 @@ impl DiskSvc {
         let bdev = started.bdev.clone();
 
         // The symlink Firecracker is configured with (ADR 0011).
-        let link = self.link_path(&pod_id);
+        let link = live.join("disk");
+        let place = row.place().to_string();
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&bdev, &link).map_err(|e| e.to_string())?;
         self.devices
@@ -336,7 +413,21 @@ impl DiskSvc {
             dev_path: bdev.display().to_string(),
             link_path: link.display().to_string(),
             size_bytes: logical,
+            place,
         })
+    }
+}
+
+/// The answer to a call on a disk that is lost.
+fn lost_status(pod_id: &str, why: &str) -> Status {
+    Status::data_loss(format!("the disk of {pod_id} is lost: {why}"))
+}
+
+/// The place a new row names: None for root, as rows of before places.
+fn row_place(name: &str) -> Option<String> {
+    match feos_utils::places::name_of(name) {
+        feos_utils::places::ROOT => None,
+        name => Some(name.to_string()),
     }
 }
 
@@ -1134,6 +1225,9 @@ impl DiskService for DiskSvc {
         if req.pod_id.is_empty() || req.chain.is_empty() {
             return Err(Status::invalid_argument("pod_id and chain required"));
         }
+        self.places
+            .dir(&req.place)
+            .map_err(|why| Status::failed_precondition(format!("diskd: {why}")))?;
         let locked = self.lock_disk(&req.pod_id).await?;
         if self
             .devices
@@ -1157,6 +1251,7 @@ impl DiskService for DiskSvc {
             // Every layer handed in at create is shared/immutable; the
             // pod's private layer only appears at the first seal.
             shared_depth: req.chain.len(),
+            place: row_place(&req.place),
         };
         let this = self.clone();
         let pod_id = req.pod_id;
@@ -1193,13 +1288,19 @@ impl DiskService for DiskSvc {
                 .map(|d| d.bdev.clone());
             if let Some(bdev) = live {
                 let st = State::load(&self.state_dir).map_err(internal)?;
+                let row = st
+                    .devices
+                    .get(&req.pod_id)
+                    .ok_or_else(|| internal(format!("no row of the device of {}", req.pod_id)))?;
                 return Ok(Response::new(pb::Device {
                     dev_path: bdev.display().to_string(),
-                    link_path: self.link_path(&req.pod_id).display().to_string(),
-                    size_bytes: st
-                        .devices
-                        .get(&req.pod_id)
-                        .map_or(0, |row| row.logical_size),
+                    link_path: self
+                        .link_path(row, &req.pod_id)
+                        .map_err(internal)?
+                        .display()
+                        .to_string(),
+                    size_bytes: row.logical_size,
+                    place: row.place().to_string(),
                     pod_id: req.pod_id,
                 }));
             }
@@ -1209,6 +1310,9 @@ impl DiskService for DiskSvc {
                 .get(&req.pod_id)
                 .cloned()
                 .ok_or_else(|| Status::not_found(req.pod_id.clone()))?;
+            if let Some(why) = self.lost(&req.pod_id, &row) {
+                return Err(lost_status(&req.pod_id, &why));
+            }
             (req.pod_id.clone(), row, locked)
         } else {
             // Restore on a foreign node: pull the head and its manifests
@@ -1233,6 +1337,9 @@ impl DiskService for DiskSvc {
             let Some(chain_head) = head.chain.last() else {
                 return Err(Status::invalid_argument("head has an empty chain"));
             };
+            self.places
+                .dir(&req.place)
+                .map_err(|why| Status::failed_precondition(format!("diskd: {why}")))?;
             let locked = self.lock_disk(&head.pod_id).await?;
             if self
                 .devices
@@ -1265,6 +1372,7 @@ impl DiskService for DiskSvc {
                 chunk_size: head.chunk_size,
                 has_top: true,
                 shared_depth: head.shared_depth(),
+                place: row_place(&req.place),
             };
             (head.pod_id.clone(), row, locked)
         };
@@ -1321,7 +1429,12 @@ impl DiskService for DiskSvc {
                 }
                 Err(dev::StopError::Panicked) => return Err(internal("device thread panicked")),
             }
-            let _ = std::fs::remove_file(this.link_path(&pod));
+            let row = State::load(&this.state_dir)
+                .ok()
+                .and_then(|st| st.devices.get(&pod).cloned());
+            if let Some(link) = row.and_then(|row| this.link_path(&row, &pod).ok()) {
+                let _ = std::fs::remove_file(link);
+            }
             // Row stays (top kept); clear the dev id.
             this.update_state(|st| {
                 if let Some(row) = st.devices.get_mut(&pod) {
@@ -1360,15 +1473,22 @@ impl DiskService for DiskSvc {
         let pod = req.pod_id;
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let _locked = locked;
+            // Its directory, on its place: none on a place diskd does not
+            // have, whose files are gone with it.
+            let mut dir = None;
             this.update_state(|st| {
-                st.devices.remove(&pod);
+                if let Some(row) = st.devices.remove(&pod) {
+                    dir = this.live_dir(&row, &pod).ok();
+                }
                 Ok(())
             })?;
             // The disk is gone: nothing of it needs pins or uploads any
             // more. Its journal goes only now, so that a row the call
             // could not remove keeps its mark.
             let journal = this.remove_journal(&this.unheaded_path(&pod));
-            let dir = this.state_dir.join("live").join(&pod);
+            // A disk diskd had no row of may have left its directory on
+            // root, as before places.
+            let dir = dir.unwrap_or_else(|| this.state_dir.join("live").join(&pod));
             let live = if dir.exists() {
                 std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())
             } else {
@@ -1401,6 +1521,11 @@ impl DiskService for DiskSvc {
         }
         if req.upload && self.s3.is_none() {
             return Err(Status::failed_precondition("S3 not configured"));
+        }
+        // A lost disk has no top to seal, and is not sealed either.
+        match self.row_served(&req.pod_id) {
+            Err(e) if e.code() == tonic::Code::DataLoss => return Err(e),
+            _ => {}
         }
         let this = self.clone();
         let pod = req.pod_id.clone();
@@ -1451,7 +1576,7 @@ impl DiskService for DiskSvc {
                     None
                 };
                 let parents: Vec<&disk_store::Manifest> = chain.iter().collect();
-                let top = this.top_path(&pod);
+                let top = this.top_path(&row, &pod)?;
                 if !top.is_file() {
                     // Sealed already, by a seal whose caller lost the
                     // answer: the row names the newest layer, and the top
@@ -1606,7 +1731,7 @@ impl DiskService for DiskSvc {
                     .clone();
                 let chain = this.load_chain(&row.chain)?;
                 let parents: Vec<&disk_store::Manifest> = chain.iter().collect();
-                let top = this.top_path(&pod);
+                let top = this.top_path(&row, &pod)?;
                 if !top.is_file() {
                     return Err("no mutable top; nothing to bake".into());
                 }
@@ -1899,7 +2024,15 @@ impl DiskService for DiskSvc {
                 .map(|s3| s3.id().to_string())
                 .unwrap_or_default(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            lost_disks: Vec::new(),
+            places: self.places.listed(),
         };
+        if req.pod_id.is_empty() {
+            let this = self.clone();
+            out.lost_disks = tokio::task::spawn_blocking(move || this.lost_disks())
+                .await
+                .map_err(internal)?;
+        }
         if let Ok(st) = self.cache.stats() {
             out.cache_bytes = st.bytes;
             out.cache_entries = st.entries;
@@ -2031,7 +2164,7 @@ impl DiskService for DiskSvc {
             let layers = load_local_layers(&this.state_dir)?;
             let s3_has = |h: &disk_store::chunk::Hash| remote.contains(h);
             disk_store::gc::fsck(
-                &this.state_dir,
+                &this.cache,
                 &layers,
                 if check_s3 { Some(&s3_has) } else { None },
             )
@@ -2410,13 +2543,12 @@ impl DiskService for DiskSvc {
                 "device still live; stop and seal it first",
             ));
         }
-        let row = State::load(&self.state_dir)
+        let row = self.row_served(&req.pod_id)?;
+        if self
+            .top_path(&row, &req.pod_id)
             .map_err(internal)?
-            .devices
-            .get(&req.pod_id)
-            .cloned()
-            .ok_or_else(|| Status::not_found(format!("no disk of pod {}", req.pod_id)))?;
-        if self.top_path(&req.pod_id).is_file() {
+            .is_file()
+        {
             return Err(Status::failed_precondition(
                 "the disk has writes that are not sealed; seal it first",
             ));
@@ -2618,7 +2750,12 @@ impl Drop for SetOnDrop {
 /// changed it since it was read), with the device.
 fn put_device_row(st: &mut State, pod_id: &str, row: DeviceRow, dev_id: i32, new_row: bool) {
     match st.devices.get_mut(pod_id) {
-        Some(current) if !new_row => current.dev_id = Some(dev_id),
+        // A started device has a top: one that goes missing from here on
+        // is a lost disk's (ADR 0074), also after a seal made it anew.
+        Some(current) if !new_row => {
+            current.dev_id = Some(dev_id);
+            current.has_top = true;
+        }
         _ => {
             st.devices.insert(
                 pod_id.to_string(),
@@ -2694,7 +2831,18 @@ mod tests {
 
     fn svc(dir: &Path) -> DiskSvc {
         let cache = disk_store::cache::Cache::open(dir, 64 << 20).unwrap();
-        DiskSvc::new(dir.to_path_buf(), Arc::new(cache), None, 4, 0)
+        DiskSvc::new(
+            dir.to_path_buf(),
+            root_only(dir),
+            Arc::new(cache),
+            None,
+            4,
+            0,
+        )
+    }
+
+    fn root_only(dir: &Path) -> DiskPlaces {
+        DiskPlaces::new(dir, &feos_utils::places::Places::root_only())
     }
 
     fn row(chain: &[&str]) -> DeviceRow {
@@ -2705,7 +2853,13 @@ mod tests {
             chunk_size: CHUNK,
             has_top: true,
             shared_depth: 1,
+            place: None,
         }
+    }
+
+    /// The top of the disk "p" of `disk_with_writes`, on root.
+    fn top_p(svc: &DiskSvc) -> PathBuf {
+        svc.top_path(&row(&[]), "p").unwrap()
     }
 
     fn h(i: u8) -> Hash {
@@ -2755,7 +2909,7 @@ mod tests {
         st.devices.insert("p".into(), row(&[&l0]));
         State::store(&svc.state_dir, &st).unwrap();
         std::fs::create_dir_all(svc.state_dir.join("live/p")).unwrap();
-        let top = std::fs::File::create(svc.top_path("p")).unwrap();
+        let top = std::fs::File::create(top_p(svc)).unwrap();
         top.set_len(SIZE).unwrap();
         top.write_all_at(&[9u8; 8192], 3 * CHUNK as u64).unwrap();
         l0
@@ -2839,7 +2993,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut svc = svc(dir.path());
         let l0 = disk_with_writes(&svc);
-        let top = std::fs::read(svc.top_path("p")).unwrap();
+        let top = std::fs::read(top_p(&svc)).unwrap();
         let layers = layer_files(&svc);
         let (sealing, release) = seal_held_at(&mut svc, SealPoint::Locked).await;
 
@@ -2875,7 +3029,7 @@ mod tests {
         let row = &st.devices["p"];
         assert_eq!(row.chain, [l0]);
         assert!(row.has_top);
-        assert_eq!(std::fs::read(svc.top_path("p")).unwrap(), top);
+        assert_eq!(std::fs::read(top_p(&svc)).unwrap(), top);
         assert_eq!(layer_files(&svc), layers, "a layer was committed");
         assert!(svc.unheaded_path("p").is_file(), "as after a failed seal");
         // L0 is not uploaded: still pinned.
@@ -2889,7 +3043,7 @@ mod tests {
         assert_eq!(sealed.layer_id, layer_with_writes().await);
         let st = State::load(&svc.state_dir).unwrap();
         assert_eq!(st.devices["p"].chain[1], sealed.layer_id);
-        assert!(!svc.top_path("p").exists());
+        assert!(!top_p(&svc).exists());
         assert!(svc.disk_locks.lock().unwrap().is_empty(), "unused locks go");
     }
 
@@ -2917,7 +3071,7 @@ mod tests {
         let sealed = &st.devices["p"];
         assert_eq!(sealed.chain, [l0, want.clone()]);
         assert!(!sealed.has_top);
-        assert!(!svc.top_path("p").exists());
+        assert!(!top_p(&svc).exists());
         assert!(svc.layer_path(&want).is_file());
         assert!(svc.unheaded_path("p").is_file(), "no head names S' yet");
         let stats = svc.cache.stats().unwrap();
@@ -3234,6 +3388,124 @@ mod tests {
         assert!(svc.chunk_uploaded(&h(3)));
     }
 
+    /// A diskd with places a and b beside root, in `state`.
+    fn svc_on_places(state: &Path, a: &Path, b: Option<&Path>) -> DiskSvc {
+        let mut text = format!("a {}\n", a.display());
+        if let Some(b) = b {
+            text.push_str(&format!("b {}\n", b.display()));
+        }
+        let (places, _) = feos_utils::places::Places::parse(&text);
+        let places = DiskPlaces::new(state, &places);
+        let cache =
+            disk_store::cache::Cache::open_spread(state, &places.cache_homes(), 64 << 20).unwrap();
+        DiskSvc::new(state.to_path_buf(), places, Arc::new(cache), None, 4, 0)
+    }
+
+    /// A row of a disk on `place` with its directory, and its top if it
+    /// has one.
+    fn row_on(svc: &DiskSvc, pod: &str, place: Option<&str>, has_top: bool) -> DeviceRow {
+        let row = DeviceRow {
+            place: place.map(str::to_string),
+            has_top,
+            ..row(&["00"])
+        };
+        let live = svc.live_dir(&row, pod).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        if has_top {
+            std::fs::File::create(live.join("top.img")).unwrap();
+        }
+        svc.update_state(|st| {
+            st.devices.insert(pod.to_string(), row.clone());
+            Ok(())
+        })
+        .unwrap();
+        row
+    }
+
+    #[tokio::test]
+    async fn disks_on_a_place_that_is_gone_are_lost_never_new() {
+        let state = tempfile::tempdir().unwrap();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let svc = svc_on_places(state.path(), a.path(), Some(b.path()));
+        let on_a = row_on(&svc, "pa", Some("a"), true);
+        let on_b = row_on(&svc, "pb", Some("b"), true);
+        // A row of before places: on root, the state directory, as it was.
+        let old = row_on(&svc, "old", None, true);
+        assert!(state.path().join("live/old/top.img").is_file());
+        let sealed = row_on(&svc, "sealed", Some("a"), false);
+        assert!(a.path().join("disk/live/pa/top.img").is_file());
+        assert!(b.path().join("disk/live/pb/top.img").is_file());
+        for (pod, row) in [
+            ("pa", &on_a),
+            ("pb", &on_b),
+            ("old", &old),
+            ("sealed", &sealed),
+        ] {
+            assert_eq!(svc.lost(pod, row), None, "{pod}");
+        }
+        assert!(svc.lost_disks().is_empty());
+
+        // b leaves the places file; a's disk loses its top, as when a's
+        // disk was made anew; the sealed one its directory.
+        drop(svc);
+        let svc = svc_on_places(state.path(), a.path(), None);
+        std::fs::remove_file(a.path().join("disk/live/pa/top.img")).unwrap();
+        std::fs::remove_dir_all(a.path().join("disk/live/sealed")).unwrap();
+        let why = svc.lost("pb", &on_b).unwrap();
+        assert!(why.contains("not in the places file"), "{why}");
+        assert!(svc.lost("pa", &on_a).unwrap().contains("top"));
+        assert!(svc.lost("sealed", &sealed).unwrap().contains("directory"));
+        assert_eq!(svc.lost("old", &old), None);
+        let mut lost: Vec<String> = svc.lost_disks().into_iter().map(|l| l.pod_id).collect();
+        lost.sort();
+        assert_eq!(lost, ["pa", "pb", "sealed"]);
+
+        // Opened or sealed: DATA_LOSS, never a new top.
+        for pod in ["pa", "pb", "sealed"] {
+            let open = svc
+                .open_disk(Request::new(pb::OpenDiskRequest {
+                    pod_id: pod.into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(open.code(), tonic::Code::DataLoss, "{pod}: {open}");
+            let seal = svc
+                .seal(Request::new(pb::SealRequest {
+                    pod_id: pod.into(),
+                    upload: false,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(seal.code(), tonic::Code::DataLoss, "{pod}: {seal}");
+        }
+        assert!(!a.path().join("disk/live/pa/top.img").exists());
+        // A new disk goes on no place diskd does not have.
+        let create = svc
+            .create_disk(Request::new(pb::CreateDiskRequest {
+                pod_id: "new".into(),
+                chain: vec!["00".into()],
+                logical_size: 0,
+                place: "b".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(create.code(), tonic::Code::FailedPrecondition, "{create}");
+
+        // RemoveDevice forgets a lost disk.
+        for pod in ["pa", "pb", "sealed"] {
+            svc.remove_device(Request::new(pb::RemoveDeviceRequest { pod_id: pod.into() }))
+                .await
+                .unwrap();
+        }
+        assert!(svc.lost_disks().is_empty());
+        assert!(!a.path().join("disk/live/pa").exists());
+        assert!(
+            b.path().join("disk/live/pb").exists(),
+            "b is not diskd's now"
+        );
+    }
+
     #[tokio::test]
     async fn unused_disk_locks_go() {
         let dir = tempfile::tempdir().unwrap();
@@ -3390,7 +3662,14 @@ mod tests {
     async fn svc_with_store(dir: &Path, budget: u64) -> (DiskSvc, Objects) {
         let (s3, objects) = object_store().await;
         let cache = disk_store::cache::Cache::open(dir, budget).unwrap();
-        let svc = DiskSvc::new(dir.to_path_buf(), Arc::new(cache), Some(s3), 4, 0);
+        let svc = DiskSvc::new(
+            dir.to_path_buf(),
+            root_only(dir),
+            Arc::new(cache),
+            Some(s3),
+            4,
+            0,
+        );
         (svc, objects)
     }
 

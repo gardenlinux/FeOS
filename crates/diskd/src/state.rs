@@ -33,6 +33,18 @@ pub struct DeviceRow {
     /// or [L0, S], so the correct default is 1.
     #[serde(default = "default_shared_depth")]
     pub shared_depth: usize,
+    /// The place the disk's top is on, by its name in the places file
+    /// (ADR 0074). Rows without one, of a diskd before places, are on
+    /// root: the state directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+}
+
+impl DeviceRow {
+    /// The name of the place the row's disk is on.
+    pub fn place(&self) -> &str {
+        feos_utils::places::name_of(self.place.as_deref().unwrap_or_default())
+    }
 }
 
 fn default_shared_depth() -> usize {
@@ -62,5 +74,31 @@ impl State {
         fs::File::open(&tmp)?.sync_all()?;
         fs::rename(&tmp, &p)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_without_a_place_is_on_root() {
+        // A row as a diskd before places stored it.
+        let old = r#"{"devices":{"p":{"dev_id":3,"chain":["a"],"logical_size":4096,
+            "chunk_size":65536,"has_top":true,"shared_depth":1}}}"#;
+        let st: State = serde_json::from_str(old).unwrap();
+        let row = &st.devices["p"];
+        assert_eq!(row.place, None);
+        assert_eq!(row.place(), "root");
+        // And it is stored as it was.
+        let again = serde_json::to_string(&st).unwrap();
+        assert!(!again.contains("place"), "{again}");
+
+        let mut row = row.clone();
+        row.place = Some("feos-1".into());
+        assert_eq!(row.place(), "feos-1");
+        let json = serde_json::to_string(&row).unwrap();
+        let back: DeviceRow = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.place(), "feos-1");
     }
 }

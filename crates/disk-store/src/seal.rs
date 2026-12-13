@@ -530,7 +530,7 @@ fn seal_top_inner(
     if let Some(h) = &mut hook {
         h(SealStep::ChunksCommitted)?;
     }
-    fsync_dir(&cache.dir())?;
+    cache.fsync_dirs()?;
 
     // The last point a seal whose caller went away stops at: past it, the
     // manifest is committed, and the layer sealed.
@@ -616,7 +616,7 @@ pub fn seal_file(
     if let Some(h) = &mut hook {
         h(SealStep::ChunksCommitted)?;
     }
-    fsync_dir(&cache.dir())?;
+    cache.fsync_dirs()?;
 
     let manifest_path = commit_manifest(state_dir, &manifest, &mut hook)?;
 

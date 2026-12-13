@@ -89,6 +89,25 @@ const STOP_MARGIN: Duration = Duration::from_secs(10);
 
 /// How long the calls in flight on the node connections get when feosd
 /// stops, of the stop's `grace`.
+/// The node's places (ADR 0074), from its places file: root alone
+/// without one. A file that does not read fails feosd's start: its pods
+/// would be looked for in the wrong places.
+#[cfg(feature = "host")]
+fn load_places(path: &Path) -> Result<feos_utils::places::Places> {
+    let (places, refused) = feos_utils::places::Places::load(path)
+        .with_context(|| format!("read the places file {}", path.display()))?;
+    for line in refused {
+        warn!("Main: {}: {line}", path.display());
+    }
+    let names: Vec<String> = places
+        .list()
+        .iter()
+        .map(|place| format!("{} ({})", place.name, place.dir.display()))
+        .collect();
+    info!("Main: The pods live on {}", names.join(", "));
+    Ok(places)
+}
+
 #[cfg(feature = "host")]
 fn calls_wait(grace: Duration) -> Duration {
     CALLS_WAIT.min(grace / 10)
@@ -120,6 +139,13 @@ pub struct ServerOptions {
     /// default when unset.
     #[cfg(feature = "host")]
     pub diskd_socket: Option<std::path::PathBuf>,
+    /// The node's places file (ADR 0074): the local disks pods live on.
+    #[cfg(feature = "host")]
+    pub places_file: std::path::PathBuf,
+    /// The share of a place's filesystem that must be free for it to take
+    /// a new pod, in percent.
+    #[cfg(feature = "host")]
+    pub place_free_percent: u8,
     /// The control plane (ADR 0015); none for a node of its own.
     #[cfg(feature = "host")]
     pub fleet: Option<fleet_client::Config>,
@@ -158,6 +184,10 @@ impl ServerOptions {
             http_sockets: Vec::new(),
             #[cfg(feature = "host")]
             diskd_socket: None,
+            #[cfg(feature = "host")]
+            places_file: feos_utils::places::PLACES_FILE.into(),
+            #[cfg(feature = "host")]
+            place_free_percent: pod_service::places::FREE_PERCENT,
             #[cfg(feature = "host")]
             fleet: None,
             #[cfg(feature = "host")]
@@ -207,8 +237,12 @@ pub async fn run_server(options: ServerOptions) -> Result<()> {
 
     let (restart_tx, mut restart_rx) = mpsc::channel::<RestartSignal>(1);
 
+    // The node's places (ADR 0074), read once: the node's setup writes the
+    // file before feosd starts.
     #[cfg(feature = "host")]
-    let vms = initialize_vm_service(&setup_database().await?).await?;
+    let places = load_places(&options.places_file)?;
+    #[cfg(feature = "host")]
+    let vms = initialize_vm_service(&setup_database().await?, &places).await?;
     #[cfg(feature = "host")]
     let (pods, volumes, groups, names, traffic) = initialize_pod_service(
         vms,
@@ -216,6 +250,7 @@ pub async fn run_server(options: ServerOptions) -> Result<()> {
         options.dns_sockets,
         options.diskd_socket,
         options.authn,
+        pod_service::places::PodPlaces::new(places, options.place_free_percent),
     )
     .await?;
     #[cfg(feature = "host")]

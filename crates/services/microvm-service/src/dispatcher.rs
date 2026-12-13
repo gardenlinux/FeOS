@@ -42,6 +42,11 @@ impl VmServiceDispatcher {
         info!("VmDispatcher: Connecting to persistence layer at {db_url}...");
         let repository = VmRepository::connect(db_url).await?;
         info!("VmDispatcher: Persistence layer connected successfully.");
+        // Each VM's place (ADR 0074), before anything looks at a VM's
+        // directory: the pods do once the service is handed to them.
+        for vm in repository.list_all_vms().await? {
+            crate::set_vm_place(&vm.vm_id.to_string(), &vm.config.place_dir);
+        }
         Ok(Self {
             rx,
             event_bus_tx,

@@ -39,6 +39,7 @@ use crate::authn::{self, Authn};
 use crate::bake;
 use crate::disk::{volume_disk, Disks};
 use crate::network::{Attachment, Network};
+use crate::places::{self, PodPlaces};
 use crate::spec;
 use crate::store::Store;
 use crate::volumes::{self, Volumes};
@@ -232,6 +233,8 @@ struct Inner {
     /// Told of every event of a microVM: the steps of a bring-up that wait
     /// for their microVM look again at once, and every `POLL` without one.
     vm_changed: tokio::sync::Notify,
+    /// The node's places, which the pods live on (ADR 0074).
+    places: Arc<PodPlaces>,
 }
 
 /// Sends what the containers of a running pod wrote to its logs, before
@@ -485,6 +488,7 @@ impl Pods {
         disks: Disks,
         volumes: Volumes,
         authn: authn::Config,
+        places: PodPlaces,
     ) -> io::Result<Self> {
         let store = Store::open(dir)?;
         // Before the pods are looked at: the processes of a feosd before.
@@ -523,6 +527,7 @@ impl Pods {
                 log_drain: OnceLock::new(),
                 authn,
                 vm_changed: tokio::sync::Notify::new(),
+                places: Arc::new(places),
             }),
         };
         pods.inner
@@ -649,7 +654,7 @@ impl Pods {
             log_redact,
             ..Default::default()
         };
-        let recorded = match self.add(info, spec::has_network(&spec)).await {
+        let recorded = match self.add(info, spec::has_network(&spec), true).await {
             Ok(Ok(info)) => Ok(info),
             Ok(Err(existing)) => Err(Ok(existing)),
             Err(e) => Err(Err(e)),
@@ -692,14 +697,17 @@ impl Pods {
     }
 
     /// Adds the pod `info`, unless one with its ID is there, which comes
-    /// back as `Err`: gives it its addresses if `addresses`, keeps it, and
-    /// adds it then, off the pods' lock. It runs in a task of its own under
-    /// `records`: a caller that goes away leaves no pod kept that the pods
-    /// do not have.
+    /// back as `Err`: gives it its addresses if `addresses`, and its place
+    /// if `place` (ADR 0074), keeps it, and adds it then, off the pods'
+    /// lock. It runs in a task of its own under `records`: a caller that
+    /// goes away leaves no pod kept that the pods do not have, and the
+    /// places of pods created at once are picked one after another, each
+    /// counting the ones before.
     async fn add(
         &self,
-        info: PodInfo,
+        mut info: PodInfo,
         addresses: bool,
+        place: bool,
     ) -> Result<Result<PodInfo, PodInfo>, Status> {
         let pods = self.clone();
         tokio::spawn(async move {
@@ -713,6 +721,9 @@ impl Pods {
             }
             if let Some(existing) = pods.pods().get(&pod_id).map(|pod| pod.info.clone()) {
                 return Ok(Err(existing));
+            }
+            if place {
+                info.place = pods.pick_place().await?;
             }
             let info = match addresses {
                 true => pods.allocate(info).await?,
@@ -1800,6 +1811,9 @@ impl Pods {
                 .await?;
         }
         self.inner.volumes.take_over(pod_id, volumes).await?;
+        // Nothing of it is on the node now: it comes back on the place
+        // with room (ADR 0074).
+        self.repick_place(pod_id).await?;
         self.place(pod_id).await?;
         self.update(pod_id, |info| {
             info.checkpoint = Some(Checkpoint {
@@ -1909,7 +1923,8 @@ impl Pods {
                 log_redact: logs.redact.clone(),
                 ..Default::default()
             };
-            match self.add(info, false).await? {
+            // Its place is picked when it is restored.
+            match self.add(info, false, false).await? {
                 Ok(info) => info,
                 // Another restore was faster.
                 Err(_) => return Ok(()),
@@ -1928,17 +1943,24 @@ impl Pods {
         let vmstate = self.inner.dir.join(format!("{pod_id}.vmstate"));
         let prepared = async {
             let info = self.info(pod_id)?;
+            let place_dir = self.inner.places.vm_dir(&info.place)?;
             let attachment = self.attach(pod_id).await?;
-            let disk = self.inner.disks.open_checkpoint(pod_id, &head.key).await?;
+            let disk = self
+                .inner
+                .disks
+                .open_checkpoint(pod_id, &head.key, &info.place)
+                .await
+                .map_err(|e| self.io_failure(&info.place, e))?;
             // The snapshot's drives: its volumes, from their heads.
             let volumes = self.open_volumes(pod_id).await?;
-            let config = spec::vm_config(
+            let mut config = spec::vm_config(
                 pod_id,
                 &info.spec.unwrap_or_default(),
                 attachment.as_ref(),
                 Some(&disk),
                 &volumes,
             );
+            config.place_dir = place_dir;
             self.delete_vm(pod_id).await?;
             let request = Request::new(CreateVmRequest {
                 config: Some(config),
@@ -2047,7 +2069,12 @@ impl Pods {
             .filter(|key| !key.is_empty());
         let image = bake::image_of(&info);
         let size = u64::from(bake::disk_gib(&info)) << 30;
-        let (device, made) = self.inner.disks.open(pod_id, head_key, image, size).await?;
+        let (device, made) = self
+            .inner
+            .disks
+            .open(pod_id, head_key, image, size, &info.place)
+            .await
+            .map_err(|e| self.io_failure(&info.place, e))?;
         // A new disk: what it was made on is the pod's, for its bake
         // point and for the control plane. The boot does not wait for its
         // write: it reads the record in memory, and the pod's next write,
@@ -2062,7 +2089,9 @@ impl Pods {
     /// ones the node has, or their checkpoints', or blank ones for volumes
     /// without their filesystem. Returns the paths Firecracker takes.
     async fn open_volumes(&self, pod_id: &str) -> Result<Vec<String>, Status> {
-        let spec = self.info(pod_id)?.spec.unwrap_or_default();
+        let info = self.info(pod_id)?;
+        let place = info.place;
+        let spec = info.spec.unwrap_or_default();
         let mut paths = Vec::with_capacity(spec.volumes.len());
         for wanted in &spec.volumes {
             let failed = |e: Status| {
@@ -2083,9 +2112,9 @@ impl Pods {
             let path = self
                 .inner
                 .disks
-                .open_volume(&volume, self.inner.volumes.dir())
+                .open_volume(&volume, self.inner.volumes.dir(), &place)
                 .await
-                .map_err(failed)?;
+                .map_err(|e| failed(self.io_failure(&place, e)))?;
             if volume.state() != VolumeState::Attached {
                 self.inner
                     .volumes
@@ -2195,10 +2224,12 @@ impl Pods {
                 continue;
             }
             let disk = volume_disk(&volume.volume_id);
-            // One that never booted gets its blank disk now.
+            // One that never booted gets its blank disk now, on its pod's
+            // place.
+            let place = self.info(pod_id)?.place;
             self.inner
                 .disks
-                .open_volume(&volume, self.inner.volumes.dir())
+                .open_volume(&volume, self.inner.volumes.dir(), &place)
                 .await?;
             self.inner.disks.stop(&disk).await?;
             run.abandonable(self.inner.disks.seal_local(&disk)).await?;
@@ -2896,6 +2927,67 @@ impl Pods {
     /// Changes the pod's record and keeps it, without an event. The change
     /// is asked to be kept under the pods' lock, in its order, and waited
     /// for without it (`Store`).
+    /// The pods on each place, by its name, that hold something there: all
+    /// but the hibernated ones, whose disks are in the object store.
+    fn pods_per_place(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        for pod in self.pods().values() {
+            if pod.info.state() != PodState::Hibernated {
+                *counts
+                    .entry(feos_utils::places::name_of(&pod.info.place).to_string())
+                    .or_default() += 1;
+            }
+        }
+        counts
+    }
+
+    /// Picks the place of a pod that comes onto the node (ADR 0074), on the
+    /// blocking pool. The caller holds `records`, so that the pods it
+    /// counts are the ones the picks before it added.
+    async fn pick_place(&self) -> Result<String, Status> {
+        let counts = self.pods_per_place();
+        let places = self.inner.places.clone();
+        tokio::task::spawn_blocking(move || places.pick(&counts))
+            .await
+            .unwrap_or_else(|e| Err(Status::internal(format!("pick a place: {e}"))))
+    }
+
+    /// Picks the place of a restored pod anew, of which nothing is on the
+    /// node, under `records` as a create's. The caller holds the pod's
+    /// lock.
+    async fn repick_place(&self, pod_id: &str) -> Result<(), Status> {
+        let saved = {
+            let _records = self.inner.records.lock().await;
+            // Hibernated still: not counted where it was.
+            let place = self.pick_place().await?;
+            info!("Pods: {pod_id} is restored on place {place}");
+            self.change(pod_id, |info| info.place = place)
+        };
+        if let Some(saved) = saved
+            && let Err(e) = saved.await
+        {
+            warn!("Pods: Failed to keep {pod_id}: {e}");
+        }
+        Ok(())
+    }
+
+    /// Takes a pod's error, and the pod's place out of the placement if the
+    /// error says the place's IO failed (ADR 0074).
+    fn io_failure(&self, place: &str, e: Status) -> Status {
+        if places::io_failed(e.message()) {
+            self.inner
+                .places
+                .mark_unhealthy(place, &format!("a pod's IO failed: {}", e.message()));
+        }
+        e
+    }
+
+    /// The node's places, as its telemetry reports them: their space, their
+    /// pods, and whether they take new ones. On the blocking pool.
+    pub fn places(&self) -> Vec<places::Report> {
+        self.inner.places.candidates(&self.pods_per_place())
+    }
+
     async fn update(&self, pod_id: &str, change: impl FnOnce(&mut PodInfo)) {
         let Some(saved) = self.change(pod_id, change) else {
             return;
@@ -3254,11 +3346,15 @@ impl Pods {
     /// is in. Returns whether it booted it anew.
     async fn boot(&self, pod_id: &str, spec: &PodSpec) -> Result<bool, Status> {
         let vm_id = pod_id.to_string();
+        // A pod whose place is not on the node is lost (ADR 0074).
+        let place = self.info(pod_id)?.place;
+        let place_dir = self.inner.places.vm_dir(&place)?;
         self.place(pod_id).await?;
         let attachment = self.attach(pod_id).await?;
         let disk = self.open_disk(pod_id).await?;
         let volumes = self.open_volumes(pod_id).await?;
-        let config = spec::vm_config(pod_id, spec, attachment.as_ref(), Some(&disk), &volumes);
+        let mut config = spec::vm_config(pod_id, spec, attachment.as_ref(), Some(&disk), &volumes);
+        config.place_dir = place_dir;
         loop {
             let changed = self.inner.vm_changed.notified();
             tokio::pin!(changed);
@@ -3270,7 +3366,11 @@ impl Pods {
                         config: Some(config.clone()),
                         vm_id: Some(vm_id.clone()),
                     });
-                    self.inner.vms.create_vm(request).await?;
+                    self.inner
+                        .vms
+                        .create_vm(request)
+                        .await
+                        .map_err(|e| self.io_failure(&place, e))?;
                 }
                 // Created within milliseconds: its event ends the wait.
                 Some(VmState::Creating) => {
@@ -4013,6 +4113,7 @@ fn stale(vm: &VmInfo, wanted: &VmConfig) -> bool {
             &config.metadata_json,
             &config.data_disk,
             &config.volumes,
+            &config.place_dir,
         )
     }) != Some((
         &wanted.net,
@@ -4020,6 +4121,7 @@ fn stale(vm: &VmInfo, wanted: &VmConfig) -> bool {
         &wanted.metadata_json,
         &wanted.data_disk,
         &wanted.volumes,
+        &wanted.place_dir,
     ))
 }
 
@@ -4812,6 +4914,11 @@ mod tests {
     /// Pods kept in `dir/pods`, without a network, diskd or microVM
     /// service: what calls them fails.
     fn bare_pods(dir: &Path) -> Pods {
+        bare_pods_on(dir, PodPlaces::root_only())
+    }
+
+    /// Bare pods, on `places`.
+    fn bare_pods_on(dir: &Path, places: PodPlaces) -> Pods {
         let (vms, _) = tokio::sync::mpsc::channel(1);
         let disks = Disks::new(dir.join("no-diskd.sock"));
         Pods {
@@ -4837,8 +4944,67 @@ mod tests {
                     &dir.join("pods"),
                 ),
                 vm_changed: tokio::sync::Notify::new(),
+                places: Arc::new(places),
             }),
         }
+    }
+
+    /// Creates pick the place with the fewest pods, each counting the pods
+    /// the ones before it placed; a hibernated pod counts nowhere, and a
+    /// restore picks its place again (ADR 0074).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pods_are_spread_over_the_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let (places, refused) =
+            feos_utils::places::Places::parse(&format!("a {}\nb {}\n", a.display(), b.display()));
+        assert!(refused.is_empty());
+        let pods = bare_pods_on(dir.path(), PodPlaces::new(places, 0));
+        let ids = ["pa", "pb", "pc", "pd"];
+        let adds = ids.map(|id| {
+            let pods = pods.clone();
+            tokio::spawn(async move {
+                let info = PodInfo {
+                    pod_id: id.to_string(),
+                    ..Default::default()
+                };
+                pods.add(info, false, true).await.unwrap().unwrap().place
+            })
+        });
+        let mut placed = Vec::new();
+        for add in adds {
+            placed.push(add.await.unwrap());
+        }
+        placed.sort();
+        assert_eq!(placed, ["a", "a", "b", "b"], "creates at once spread too");
+        let reports = pods.places();
+        assert_eq!(reports.len(), 2);
+        assert!(reports.iter().all(|r| r.pods == 2 && r.healthy));
+
+        // Two of a's pods hibernate: a restore of one goes on a.
+        let on_a: Vec<String> = ids
+            .iter()
+            .filter(|id| pods.info(id).unwrap().place == "a")
+            .map(|id| id.to_string())
+            .collect();
+        for id in &on_a {
+            pods.update(id, |info| info.state = PodState::Hibernated as i32)
+                .await;
+        }
+        let on_b = ids
+            .iter()
+            .find(|id| pods.info(id).unwrap().place == "b")
+            .unwrap();
+        pods.update(on_b, |info| info.state = PodState::Hibernated as i32)
+            .await;
+        pods.repick_place(on_b).await.unwrap();
+        assert_eq!(pods.info(on_b).unwrap().place, "a", "picked again");
+        // Kept: a feosd that starts again finds it there.
+        let kept = pods.inner.store.load().unwrap();
+        let kept = kept.iter().find(|info| info.pod_id == **on_b).unwrap();
+        assert_eq!(kept.place, "a");
     }
 
     /// Holds the pods' writer on the record of another pod, which hangs
@@ -5503,6 +5669,7 @@ mod tests {
                 pod_id: POD.to_string(),
                 ..Default::default()
             },
+            false,
             false,
         );
         assert_eq!(refused.await.unwrap_err().code(), Code::Unavailable);
