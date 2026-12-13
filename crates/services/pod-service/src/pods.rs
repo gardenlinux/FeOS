@@ -107,6 +107,12 @@ const GUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const SWEEP_SAMPLE_KEYS: u32 = 1000;
 /// How often a step looks again while it waits.
 const POLL: Duration = Duration::from_millis(250);
+/// How long a step that waits for an event of its microVM waits without
+/// one before it looks again, in case it missed it (`vm_event`).
+const VM_EVENT_WAIT: Duration = Duration::from_secs(1);
+/// The events of the microVMs that `vm_changed` holds for the waiters
+/// that have not yet seen them; one that falls further behind looks again.
+const VM_EVENTS: usize = 1024;
 /// How long the VM service may take to record a change it made: a part of
 /// the suspend's budget (`budget`).
 const SETTLE_TIMEOUT: Duration = budget::RECORD_SETTLE;
@@ -235,9 +241,12 @@ struct Inner {
     log_drain: OnceLock<LogDrain>,
     /// The pods' feos-authn processes (ADR 0014, ADR 0028).
     authn: Authn,
-    /// Told of every event of a microVM: the steps of a bring-up that wait
-    /// for their microVM look again at once, and every `POLL` without one.
-    vm_changed: tokio::sync::Notify,
+    /// The ID of the microVM of every event, as it comes: a step that
+    /// waits for its microVM looks again when one of its microVM's comes,
+    /// and every `VM_EVENT_WAIT` without one (`vm_event`). The events
+    /// of other microVMs do not wake it, so that many waiting bring-ups
+    /// do not all ask for their records at each event.
+    vm_changed: broadcast::Sender<String>,
     /// The node's places, which the pods live on (ADR 0074).
     places: Arc<PodPlaces>,
 }
@@ -540,7 +549,7 @@ impl Pods {
                 adding: Mutex::new(HashMap::new()),
                 log_drain: OnceLock::new(),
                 authn,
-                vm_changed: tokio::sync::Notify::new(),
+                vm_changed: broadcast::channel(VM_EVENTS).0,
                 places: Arc::new(places),
             }),
         };
@@ -3521,10 +3530,8 @@ impl Pods {
         let volumes = self.open_volumes(pod_id).await?;
         let mut config = spec::vm_config(pod_id, spec, attachment.as_ref(), Some(&disk), &volumes);
         config.place_dir = place_dir;
+        let mut changed = self.inner.vm_changed.subscribe();
         loop {
-            let changed = self.inner.vm_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
             let vm = self.vm(pod_id).await?;
             match vm.as_ref().map(|vm| vm.state()) {
                 None => {
@@ -3539,9 +3546,7 @@ impl Pods {
                         .map_err(|e| self.io_failure(&place, e))?;
                 }
                 // Created within milliseconds: its event ends the wait.
-                Some(VmState::Creating) => {
-                    let _ = timeout(POLL, changed).await;
-                }
+                Some(VmState::Creating) => vm_event(&mut changed, pod_id).await,
                 // One made for another network or disk is made anew, such
                 // as one of the first version's with IPv4, or one from
                 // before pods had disks or a metadata service.
@@ -3581,10 +3586,8 @@ impl Pods {
         // The VM service records the start of a microVM after StartVm
         // returns: until it runs, a stopped one has not started yet.
         let mut started = false;
+        let mut changed = self.inner.vm_changed.subscribe();
         loop {
-            let changed = self.inner.vm_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
             let vm = self
                 .vm(pod_id)
                 .await?
@@ -3613,7 +3616,7 @@ impl Pods {
                 )));
             }
             // The guest's attach is an event of its microVM.
-            let _ = timeout(POLL, changed).await;
+            vm_event(&mut changed, pod_id).await;
         }
     }
 
@@ -3780,10 +3783,13 @@ impl Pods {
         info!("Pods: The pods' network is up");
     }
 
-    /// Waits until the VM service records the microVM in `state`: it
-    /// records a change after the call that made it returned.
+    /// Waits until the VM service records the microVM in `state`. It
+    /// records a change after the call that made it answered, before it
+    /// handles the next call; a create answers before the microVM is made,
+    /// and its change comes when it is.
     async fn settle(&self, pod_id: &str, state: VmState) -> Result<(), Status> {
         let deadline = Instant::now() + SETTLE_TIMEOUT;
+        let mut changed = self.inner.vm_changed.subscribe();
         loop {
             let actual = self.vm(pod_id).await?.map(|vm| vm.state());
             if actual == Some(state) {
@@ -3796,7 +3802,7 @@ impl Pods {
                     state.as_str_name()
                 )));
             }
-            sleep(POLL).await;
+            vm_event(&mut changed, pod_id).await;
         }
     }
 
@@ -3888,7 +3894,7 @@ impl Pods {
                     Ok(stream) => {
                         let mut stream = stream.into_inner();
                         while let Some(Ok(event)) = stream.next().await {
-                            pods.inner.vm_changed.notify_waiters();
+                            let _ = pods.inner.vm_changed.send(event.vm_id.clone());
                             pods.on_vm_event(event).await;
                         }
                     }
@@ -4005,6 +4011,27 @@ fn follows(pod: PodState, vm: Option<VmState>) -> Option<(PodState, &'static str
         )),
         _ => None,
     }
+}
+
+/// Waits for an event of the microVM `pod_id` that `changed` has not
+/// given yet, `VM_EVENT_WAIT` at most: those of other microVMs do not end
+/// the wait, and events it fell behind on do, as they may have been the
+/// microVM's.
+async fn vm_event(changed: &mut broadcast::Receiver<String>, pod_id: &str) {
+    let _ = timeout(VM_EVENT_WAIT, async {
+        loop {
+            match changed.recv().await {
+                Ok(vm_id) if vm_id == pod_id => return,
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => return,
+                // Never while the pods are: they hold the sender.
+                Err(broadcast::error::RecvError::Closed) => {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    })
+    .await;
 }
 
 /// A hibernation's task, as its steps see it.
@@ -4696,6 +4723,36 @@ mod tests {
         }
     }
 
+    /// A step that waits for its microVM wakes for an event of its
+    /// microVM, and for events it fell behind on, not for those of other
+    /// microVMs.
+    #[tokio::test]
+    async fn a_wait_for_a_microvm_ends_with_its_events() {
+        let (events, _) = broadcast::channel(VM_EVENTS);
+        let mut changed = events.subscribe();
+        let wait = tokio::spawn(async move {
+            vm_event(&mut changed, "a").await;
+            changed
+        });
+        for _ in 0..10 {
+            events.send("b".to_string()).unwrap();
+        }
+        sleep(Duration::from_millis(50)).await;
+        assert!(!wait.is_finished(), "another microVM's events ended it");
+        events.send("a".to_string()).unwrap();
+        let mut changed = timeout(Duration::from_millis(500), wait)
+            .await
+            .expect("its microVM's event did not end it")
+            .unwrap();
+
+        for _ in 0..=VM_EVENTS {
+            events.send("b".to_string()).unwrap();
+        }
+        timeout(Duration::from_millis(500), vm_event(&mut changed, "a"))
+            .await
+            .expect("a wait that fell behind did not end");
+    }
+
     /// A stop ends a microVM that does not shut down, but not a busy one:
     /// it answers busy, and the control plane stops the pod later.
     #[test]
@@ -5125,7 +5182,7 @@ mod tests {
                     },
                     &dir.join("pods"),
                 ),
-                vm_changed: tokio::sync::Notify::new(),
+                vm_changed: broadcast::channel(VM_EVENTS).0,
                 places: Arc::new(places),
             }),
         }
