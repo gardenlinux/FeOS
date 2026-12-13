@@ -57,6 +57,10 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Spare SQ slots beyond the armed FETCHes (see `tgt_init`).
 const SQ_HEADROOM: u16 = 16;
 
+/// The least a write leaves whole in the top: the device's physical
+/// block (`fill_unit`).
+const MIN_FILL_UNIT: u64 = 4096;
+
 /// Shared with the control plane — atomics only.
 pub struct DevShared {
     pub stats: DevStats,
@@ -409,6 +413,10 @@ async fn serve(
         ),
         None => None,
     };
+    let unit = match &top_file {
+        Some(f) => fill_unit(f)?,
+        None => MIN_FILL_UNIT,
+    };
 
     let tgt_init = |dev: &mut UblkDev| -> Result<(), UblkError> {
         if let Some(tf) = &top_file {
@@ -493,6 +501,8 @@ async fn serve(
         fetch,
         cdev,
         bufs: BufPool::default(),
+        unit,
+        locks: BlockLocks::default(),
         ctx,
     });
 
@@ -620,6 +630,10 @@ struct IoCtx {
     cdev: Option<OwnedFd>,
     /// The buffers requests are served from (user copy).
     bufs: BufPool,
+    /// The unit a write leaves whole in the top (`fill_unit`).
+    unit: u64,
+    /// The ranges of the top that writes in flight hold (`write_range`).
+    locks: BlockLocks,
 }
 
 /// One io task per tag: fetch → copy in → handle → copy out → commit,
@@ -927,16 +941,263 @@ async fn write_io(io: &Rc<IoCtx>, off: u64, buf: &[u8]) -> i32 {
     if off + buf.len() as u64 > io.ctx.logical_size {
         return -libc::EINVAL;
     }
-    // The top fd is registered as fixed file 1 whenever a top exists.
-    // SAFETY: `buf` is this tag's queue-slot buffer; the kernel copied
-    // the request into it at fetch (6.12) and it outlives the await.
-    let r = match unsafe { ops::write_at_raw(TgtFd::Fixed(1), buf.as_ptr(), buf.len() as u32, off) }
-    {
-        Ok(fut) => fut.await,
-        Err(_) => -libc::EIO,
-    };
+    let r = write_range(io, off, buf).await;
     tracing::debug!(pod = io.ctx.pod_id, off, len = buf.len(), r, "write_io");
     r
+}
+
+/// Writes `buf` into the top at `off`, and leaves every block of the
+/// top that it touches whole. The device has 512-byte sectors, and a
+/// write that covers a block of the top in part allocates all of it: in
+/// a hole, the rest would read as the zeros the filesystem gives it, no
+/// longer as the chain's data below, and a seal would take them so. Such
+/// a block is filled first from what a read returns (`fill_block`),
+/// unless the top holds it already.
+///
+/// A write that fills holds the blocks it touches alone (`BlockLocks`):
+/// two fills of the same hole would each read it before the other wrote
+/// it, and the later one would write the earlier one's sectors back as
+/// they were; a whole-block write would be lost to a fill that read the
+/// block before it. A write of whole blocks only holds them together
+/// with the others of its kind, so that a fill waits for those in flight
+/// and they for a fill. Reads hold nothing: a block of the top is a hole
+/// until one write puts all of it, and they read it either way whole.
+async fn write_range(io: &Rc<IoCtx>, off: u64, buf: &[u8]) -> i32 {
+    if io.top.is_none() {
+        return -libc::EIO;
+    }
+    if buf.is_empty() {
+        return 0;
+    }
+    let end = off + buf.len() as u64;
+    let edges = Edges::of(off, end, io.unit, io.ctx.logical_size);
+    if edges.head.is_none() && edges.tail.is_none() {
+        let _lock = io.locks.lock(off, end, false).await;
+        return write_top(off, buf).await;
+    }
+
+    let _lock = io.locks.lock(edges.start, edges.end, true).await;
+    let (mut from, mut to) = (off, end);
+    if let Some((s, e)) = edges.head {
+        match fill_block(io, s, e, off, buf).await {
+            Filled::Not => {}
+            Filled::Done => from = e.min(end),
+            Filled::Failed(r) => return r,
+        }
+    }
+    if let Some((s, e)) = edges.tail {
+        match fill_block(io, s, e, off, buf).await {
+            Filled::Not => {}
+            Filled::Done => to = s,
+            Filled::Failed(r) => return r,
+        }
+    }
+    if from < to {
+        let part = &buf[(from - off) as usize..(to - off) as usize];
+        let r = write_top(from, part).await;
+        if r < 0 {
+            return r;
+        }
+        if r as usize != part.len() {
+            return -libc::EIO;
+        }
+    }
+    buf.len() as i32
+}
+
+/// The blocks of the top that a write of [off, end) covers in part, at
+/// its two ends, each [start, end), cut at the device's end; and the
+/// range of whole blocks it touches.
+#[derive(Debug, PartialEq, Eq)]
+struct Edges {
+    start: u64,
+    end: u64,
+    head: Option<(u64, u64)>,
+    tail: Option<(u64, u64)>,
+}
+
+impl Edges {
+    /// For a write of [off, end), off < end <= size, in blocks of `unit`,
+    /// a power of two.
+    fn of(off: u64, end: u64, unit: u64, size: u64) -> Edges {
+        let first = off & !(unit - 1);
+        let first_end = (first + unit).min(size);
+        let last = (end - 1) & !(unit - 1);
+        let last_end = (last + unit).min(size);
+        Edges {
+            start: first,
+            end: last_end,
+            head: (off > first || end < first_end).then_some((first, first_end)),
+            tail: (last != first && end < last_end).then_some((last, last_end)),
+        }
+    }
+}
+
+enum Filled {
+    /// The top holds the block: the write goes there as it is.
+    Not,
+    /// The block is in the top, whole, with the write's part of it.
+    Done,
+    Failed(i32),
+}
+
+/// Fills the block [s, e) of the top, which the write of `buf` at `off`
+/// covers in part, unless the top holds all of it: with what a read of
+/// it returns (the chain below, and what the top holds of a block larger
+/// than the filesystem's), and the write's part over it, in one write.
+async fn fill_block(io: &Rc<IoCtx>, s: u64, e: u64, off: u64, buf: &[u8]) -> Filled {
+    let Some(top) = &io.top else {
+        return Filled::Failed(-libc::EIO);
+    };
+    let mut extents = Vec::new();
+    if disk_store::seal::data_extents_in(top, s, e, &mut extents).is_err() {
+        return Filled::Failed(-libc::EIO);
+    }
+    if extents.first() == Some(&(s, e)) {
+        return Filled::Not;
+    }
+    // A buffer of the pool rather than of the allocator: the ring's ops
+    // write into it, and it is never freed while one might.
+    let Some(mut block) = io.bufs.take() else {
+        return Filled::Failed(-libc::ENOMEM);
+    };
+    let filled = fill_into(
+        io,
+        &mut block.as_mut_slice()[..(e - s) as usize],
+        s,
+        off,
+        buf,
+    )
+    .await;
+    io.bufs.put(block);
+    filled
+}
+
+async fn fill_into(io: &Rc<IoCtx>, block: &mut [u8], s: u64, off: u64, buf: &[u8]) -> Filled {
+    let r = read_io(io, s, block).await;
+    if r < 0 {
+        return Filled::Failed(r);
+    }
+    let e = s + block.len() as u64;
+    let (ws, we) = (s.max(off), e.min(off + buf.len() as u64));
+    block[(ws - s) as usize..(we - s) as usize]
+        .copy_from_slice(&buf[(ws - off) as usize..(we - off) as usize]);
+    match write_top(s, block).await {
+        r if r < 0 => Filled::Failed(r),
+        r if r as usize != block.len() => Filled::Failed(-libc::EIO),
+        _ => Filled::Done,
+    }
+}
+
+async fn write_top(off: u64, buf: &[u8]) -> i32 {
+    // The top fd is registered as fixed file 1 whenever a top exists.
+    // SAFETY: `buf` is this request's buffer, or a block of the pool;
+    // it outlives the await.
+    match unsafe { ops::write_at_raw(TgtFd::Fixed(1), buf.as_ptr(), buf.len() as u32, off) } {
+        Ok(fut) => fut.await,
+        Err(_) => -libc::EIO,
+    }
+}
+
+/// The unit a write leaves whole in the top (`write_range`): the block
+/// of the top's filesystem, which a write allocates whole and SEEK_DATA
+/// tells from a hole, and at least the device's physical block.
+fn fill_unit(top: &fs::File) -> Result<u64, String> {
+    let st = nix::sys::statfs::fstatfs(top).map_err(|e| format!("statfs of the top: {e}"))?;
+    match u64::try_from(st.block_size()) {
+        Ok(b) if b.is_power_of_two() && b <= MAX_IO_BYTES as u64 => Ok(b.max(MIN_FILL_UNIT)),
+        _ => Err(format!(
+            "the top's filesystem has blocks of {} bytes",
+            st.block_size()
+        )),
+    }
+}
+
+/// The ranges of the top that writes in flight hold, in the order they
+/// came (`write_range`): a write waits for every earlier one whose range
+/// meets its own, unless both write whole blocks only. First come, first
+/// served, so that a fill is not kept waiting by whole-block writes that
+/// came after it. Device-local: the queue's thread only.
+#[derive(Default)]
+struct BlockLocks {
+    held: RefCell<Vec<Holding>>,
+    next: std::cell::Cell<u64>,
+    freed: tokio::sync::Notify,
+    /// How many locks wait for `freed`: a release with none waiting
+    /// wakes nobody.
+    waiting: std::cell::Cell<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Holding {
+    id: u64,
+    start: u64,
+    end: u64,
+    /// A fill: it holds its range alone.
+    alone: bool,
+}
+
+/// A range taken from `BlockLocks`, given back when dropped.
+struct BlockLock<'a> {
+    locks: &'a BlockLocks,
+    id: u64,
+}
+
+impl BlockLocks {
+    async fn lock(&self, start: u64, end: u64, alone: bool) -> BlockLock<'_> {
+        let id = self.next.get();
+        self.next.set(id.wrapping_add(1));
+        self.held.borrow_mut().push(Holding {
+            id,
+            start,
+            end,
+            alone,
+        });
+        // Given back also when this future is dropped while it waits.
+        let lock = BlockLock { locks: self, id };
+        loop {
+            // Created before the look, so that a release after it wakes it.
+            let freed = self.freed.notified();
+            if !self.waits(id, start, end, alone) {
+                return lock;
+            }
+            self.waiting.set(self.waiting.get() + 1);
+            let _waits = Waits(&self.waiting);
+            freed.await;
+        }
+    }
+
+    /// Whether a holding that came before `id` keeps it waiting.
+    fn waits(&self, id: u64, start: u64, end: u64, alone: bool) -> bool {
+        self.held
+            .borrow()
+            .iter()
+            .take_while(|h| h.id != id)
+            .any(|h| h.start < end && start < h.end && (alone || h.alone))
+    }
+}
+
+impl Drop for BlockLock<'_> {
+    fn drop(&mut self) {
+        let mut held = self.locks.held.borrow_mut();
+        if let Some(i) = held.iter().position(|h| h.id == self.id) {
+            held.remove(i);
+        }
+        drop(held);
+        if self.locks.waiting.get() > 0 {
+            self.locks.freed.notify_waiters();
+        }
+    }
+}
+
+/// A lock that waits, counted in `BlockLocks::waiting` until it stops
+/// waiting, also when it is dropped.
+struct Waits<'a>(&'a std::cell::Cell<usize>);
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
 }
 
 async fn read_io(io: &Rc<IoCtx>, off: u64, buf: &mut [u8]) -> i32 {
@@ -1202,32 +1463,18 @@ fn request_chunk(io: &Rc<IoCtx>, hash: &Hash, raw_len: u32) -> Result<(), ()> {
 
 /// Discard/write-zeroes: zero-write the range into `top.img` —
 /// never punch, so sealed-parent data cannot resurrect (ADR 0011,
-/// store's `discard_no_resurrection` documents the trap). The range is
-/// ≥ block-aligned by construction; writes are chunked at MAX_IO_BYTES.
+/// store's `discard_no_resurrection` documents the trap). A range that
+/// covers a block in part leaves the rest of it as it read, as a write
+/// does (`write_range`); the driver hands at most MAX_IO_BYTES.
 async fn zero_write_io(io: &Rc<IoCtx>, off: u64, buf: &mut [u8], len: usize) -> i32 {
     let st = &io.ctx.shared.stats;
     DevStats::bump(&st.discards);
-    if off + len as u64 > io.ctx.logical_size {
+    if off + len as u64 > io.ctx.logical_size || len > buf.len() {
         return -libc::EINVAL;
     }
-    let mut cursor = off;
-    for chunk in buf[..len].chunks_mut(MAX_IO_BYTES as usize) {
-        chunk.fill(0);
-        // SAFETY: the zeroed slot buffer outlives each await.
-        match unsafe {
-            ops::write_at_raw(TgtFd::Fixed(1), chunk.as_ptr(), chunk.len() as u32, cursor)
-        } {
-            Ok(fut) => {
-                let r = fut.await;
-                if r < 0 {
-                    return r;
-                }
-            }
-            Err(_) => return -libc::EIO,
-        }
-        cursor += chunk.len() as u64;
-    }
-    len as i32
+    let zeros = &mut buf[..len];
+    zeros.fill(0);
+    write_range(io, off, zeros).await
 }
 
 async fn flush_io(io: &Rc<IoCtx>) -> i32 {
@@ -1606,5 +1853,324 @@ mod tests {
         let answer = answers.recv_timeout(Duration::from_secs(20));
         assert_eq!(answer, Ok((hash, false)));
         assert!(begin.elapsed() >= deadline, "{:?}", begin.elapsed());
+    }
+
+    #[test]
+    fn a_write_finds_the_blocks_it_covers_in_part() {
+        let e = |off, end| Edges::of(off, end, 4096, 1 << 20);
+        // Whole blocks: nothing to fill.
+        assert_eq!(e(4096, 12288).head, None);
+        assert_eq!(e(4096, 12288).tail, None);
+        // A sector within a block.
+        let one = e(4096 + 2048, 4096 + 2560);
+        assert_eq!((one.head, one.tail), (Some((4096, 8192)), None));
+        assert_eq!((one.start, one.end), (4096, 8192));
+        // 36 KiB from +2048: both ends, the blocks between whole.
+        let both = e(2048, 2048 + (36 << 10));
+        assert_eq!(both.head, Some((0, 4096)));
+        assert_eq!(both.tail, Some((36 << 10, 40 << 10)));
+        assert_eq!((both.start, both.end), (0, 40 << 10));
+        // One end only.
+        assert_eq!(e(512, 8192).tail, None);
+        assert_eq!(e(4096, 8704).head, None);
+        assert_eq!(e(4096, 8704).tail, Some((8192, 12288)));
+        // A device whose size is no multiple of the block: its last block
+        // ends with it.
+        let short = Edges::of(8192, 8192 + 1536, 4096, 8192 + 1536);
+        assert_eq!(
+            (short.head, short.tail, short.end),
+            (None, None, 8192 + 1536)
+        );
+        let short = Edges::of(8192 + 512, 8192 + 1536, 4096, 8192 + 1536);
+        assert_eq!(short.head, Some((8192, 8192 + 1536)));
+    }
+
+    #[test]
+    fn fills_hold_their_blocks_alone_and_in_order() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let locks = BlockLocks::default();
+            // Whole-block writes do not wait for each other.
+            let a = locks.lock(0, 8192, false).await;
+            let b = locks.lock(4096, 12288, false).await;
+            // A fill waits for those in flight in its range ...
+            let mut fill = Box::pin(locks.lock(8192, 12288, true));
+            assert!(futures::poll!(fill.as_mut()).is_pending());
+            // ... but not for those outside it.
+            let c = locks.lock(16384, 20480, true).await;
+            // A whole-block write that comes after a fill waits for it,
+            // also while the fill waits.
+            let mut late = Box::pin(locks.lock(8192, 16384, false));
+            assert!(futures::poll!(late.as_mut()).is_pending());
+            drop(a);
+            assert!(futures::poll!(fill.as_mut()).is_pending());
+            drop(b);
+            let fill = match futures::poll!(fill.as_mut()) {
+                std::task::Poll::Ready(l) => l,
+                std::task::Poll::Pending => panic!("the fill still waits"),
+            };
+            assert!(futures::poll!(late.as_mut()).is_pending());
+            drop(fill);
+            assert!(futures::poll!(late.as_mut()).is_ready());
+            drop(late);
+            drop(c);
+            // A lock dropped while it waits leaves nothing behind.
+            let d = locks.lock(0, 4096, false).await;
+            let mut gone = Box::pin(locks.lock(0, 4096, true));
+            assert!(futures::poll!(gone.as_mut()).is_pending());
+            drop(gone);
+            drop(d);
+            assert!(locks.held.borrow().is_empty());
+            assert_eq!(locks.waiting.get(), 0);
+        });
+    }
+
+    /// A device's request path without the device: an `IoCtx` over a
+    /// chain of one layer, in the cache, and a sparse top, which the
+    /// thread's ring has as its fixed file 1, as a device's has.
+    struct Rig {
+        _dir: tempfile::TempDir,
+        io: Rc<IoCtx>,
+        /// What the device must read.
+        model: RefCell<Vec<u8>>,
+    }
+
+    const RIG_CHUNK: u32 = 64 << 10;
+    const RIG_SIZE: u64 = 4 * RIG_CHUNK as u64;
+
+    impl Rig {
+        /// Chunks 0 to 2 are data, chunk 3 zero; with the thread's runtime.
+        fn new() -> (UblkRuntime, Rc<Rig>) {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(disk_store::cache::Cache::open(dir.path(), 1 << 30).unwrap());
+            let mut l0 = Manifest::new(RIG_CHUNK, RIG_SIZE, None);
+            let mut model = vec![0u8; RIG_SIZE as usize];
+            for i in 0..3u64 {
+                let off = i * RIG_CHUNK as u64;
+                let data: Vec<u8> = (0..RIG_CHUNK)
+                    .map(|j| (j as u64 * 7 + i * 13 + 1) as u8 | 1)
+                    .collect();
+                let hash = disk_store::chunk::hash(&data);
+                cache.admit(&hash, &data).unwrap();
+                l0.entries
+                    .push(Entry::data(off, *hash.as_bytes(), RIG_CHUNK, RIG_CHUNK));
+                model[off as usize..off as usize + data.len()].copy_from_slice(&data);
+            }
+            let top_path = dir.path().join("top.img");
+            let top = fs::File::create(&top_path).unwrap();
+            top.set_len(RIG_SIZE).unwrap();
+            let top = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&top_path)
+                .unwrap();
+            let top_fd = top.as_raw_fd();
+            libublk::io::ublk_init_task_ring(|cell| {
+                let ring = io_uring::IoUring::builder()
+                    .setup_cqsize(256)
+                    .build(128)
+                    .map_err(UblkError::IOError)?;
+                ring.submitter()
+                    .register_files(&[top_fd, top_fd])
+                    .map_err(UblkError::IOError)?;
+                cell.set(RefCell::new(ring))
+                    .map_err(|_| UblkError::OtherError(-libc::EEXIST))
+            })
+            .unwrap();
+            let ctx = DeviceCtx {
+                pod_id: "rig".into(),
+                state_dir: dir.path().to_path_buf(),
+                chain: Arc::new(vec![l0]),
+                top: Some(top_path),
+                logical_size: RIG_SIZE,
+                cache,
+                s3: None,
+                shared: Arc::default(),
+                fetch_concurrency: 1,
+            };
+            let fetch = FetchBridge::spawn(&ctx, FETCH_DEADLINE);
+            let io = Rc::new(IoCtx {
+                unit: fill_unit(&top).unwrap(),
+                top: Some(top),
+                touches: Touches::default(),
+                zero_fd: open_zero(dir.path()).unwrap(),
+                pending: RefCell::new(HashMap::new()),
+                resp: RefCell::new(fetch.resp_rx.take().unwrap()),
+                fetch,
+                cdev: None,
+                bufs: BufPool::default(),
+                locks: BlockLocks::default(),
+                ctx,
+            });
+            let rig = Rig {
+                _dir: dir,
+                io,
+                model: RefCell::new(model),
+            };
+            (UblkRuntime::new().unwrap(), Rc::new(rig))
+        }
+
+        /// A write of `len` bytes at `off`, of bytes that tell it apart.
+        fn data(off: u64, len: usize, tag: u8) -> Vec<u8> {
+            (0..len)
+                .map(|i| ((off as usize + i) as u8).wrapping_mul(31) ^ tag)
+                .collect()
+        }
+
+        async fn write(&self, off: u64, data: &[u8]) {
+            assert_eq!(write_io(&self.io, off, data).await, data.len() as i32);
+        }
+
+        fn written(&self, off: u64, data: &[u8]) {
+            self.model.borrow_mut()[off as usize..off as usize + data.len()].copy_from_slice(data);
+        }
+
+        async fn read(&self, off: u64, len: usize) -> Vec<u8> {
+            let mut buf = vec![0u8; len];
+            assert_eq!(read_io(&self.io, off, &mut buf).await, len as i32);
+            buf
+        }
+
+        /// The device reads as the model; and what the top holds, which a
+        /// seal takes over the chain, is the model's too.
+        async fn check(&self) {
+            let got = self.read(0, RIG_SIZE as usize).await;
+            let model = self.model.borrow().clone();
+            if let Some(i) = (0..got.len()).find(|&i| got[i] != model[i]) {
+                panic!("the device reads {} at {i}, not {}", got[i], model[i]);
+            }
+            let top = self.io.top.as_ref().unwrap();
+            let extents = disk_store::seal::data_extents(top, RIG_SIZE).unwrap();
+            assert!(!extents.is_empty());
+            for (s, e) in extents {
+                assert_eq!(s % self.io.unit, 0, "the top holds whole blocks");
+                let mut held = vec![0u8; (e - s) as usize];
+                std::os::unix::fs::FileExt::read_exact_at(top, &mut held, s).unwrap();
+                assert!(
+                    held == model[s as usize..e as usize],
+                    "the top holds {s}..{e} wrong"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_into_part_of_a_block_keeps_the_rest_of_it() {
+        let (rt, rig) = Rig::new();
+        rt.block_on(async {
+            for (i, (off, len)) in [
+                // A sector in a hole over the chain's data.
+                (4096 + 2048, 512),
+                // 36 KiB from +2048: both ends in holes.
+                (16384 + 2048, 36 << 10),
+                // Across a chunk's end.
+                (RIG_CHUNK as u64 - 1024, 3072),
+                // Over a zero chunk.
+                (3 * RIG_CHUNK as u64 + 512, 1024),
+                // A block the top holds already.
+                (4096 + 512, 512),
+                // Whole blocks.
+                (32768, 8192),
+                // The device's last sector.
+                (RIG_SIZE - 512, 512),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let data = Rig::data(off, len, i as u8);
+                rig.write(off, &data).await;
+                rig.written(off, &data);
+            }
+            rig.check().await;
+        });
+    }
+
+    #[test]
+    fn zeroes_into_part_of_a_block_keep_the_rest_of_it() {
+        let (rt, rig) = Rig::new();
+        rt.block_on(async {
+            for (off, len) in [(4096 + 1024, 1024usize), (12288 - 512, 8192 + 1024)] {
+                let mut buf = vec![0xffu8; MAX_IO_BYTES as usize];
+                assert_eq!(zero_write_io(&rig.io, off, &mut buf, len).await, len as i32);
+                rig.written(off, &vec![0u8; len]);
+            }
+            rig.check().await;
+        });
+    }
+
+    #[test]
+    fn writes_into_one_hole_at_once_all_land() {
+        let (rt, rig) = Rig::new();
+        rt.block_on(async {
+            let block = 8192u64;
+            let old = rig.read(block, 4096).await;
+            let mut tasks = Vec::new();
+            // Every sector of a hole by a write of its own, and one across
+            // it and the next, all in flight together; a read among them.
+            for (i, (off, len)) in (0..8u64)
+                .map(|i| (block + i * 512, 512usize))
+                .chain([(block + 3584, 1024)])
+                .enumerate()
+            {
+                let data = Rig::data(off, len, 0x40 + i as u8);
+                rig.written(off, &data);
+                let writer = rig.clone();
+                tasks.push(tokio::task::spawn_local(async move {
+                    writer.write(off, &data).await;
+                    None
+                }));
+                if i == 4 {
+                    let reader = rig.clone();
+                    tasks.push(tokio::task::spawn_local(async move {
+                        Some(reader.read(block, 4096).await)
+                    }));
+                }
+            }
+            let mut seen = None;
+            for t in tasks {
+                if let Some(read) = t.await.unwrap() {
+                    seen = Some(read);
+                }
+            }
+            rig.check().await;
+            // The read saw each sector as it was or as its write put it,
+            // never the zeros of a block half filled.
+            let seen = seen.unwrap();
+            let now = rig.read(block, 4096).await;
+            for s in (0..4096).step_by(512) {
+                let sector = &seen[s..s + 512];
+                assert!(
+                    sector == &old[s..s + 512] || sector == &now[s..s + 512],
+                    "the read saw sector {} half done",
+                    s / 512
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_whole_write_that_comes_during_a_fill_is_not_lost_to_it() {
+        let (rt, rig) = Rig::new();
+        rt.block_on(async {
+            let block = 2 * RIG_CHUNK as u64 + 4096;
+            let part = Rig::data(block + 1024, 512, 1);
+            let whole = Rig::data(block, 4096, 2);
+            let first = {
+                let (rig, part) = (rig.clone(), part.clone());
+                tokio::task::spawn_local(async move { rig.write(block + 1024, &part).await })
+            };
+            let then = {
+                let (rig, whole) = (rig.clone(), whole.clone());
+                tokio::task::spawn_local(async move { rig.write(block, &whole).await })
+            };
+            first.await.unwrap();
+            then.await.unwrap();
+            // In the order they came: the whole block's write last.
+            rig.written(block + 1024, &part);
+            rig.written(block, &whole);
+            rig.check().await;
+        });
     }
 }

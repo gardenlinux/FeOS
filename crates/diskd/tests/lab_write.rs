@@ -252,3 +252,130 @@ fn lab_discard_no_resurrection() {
     l.cleanup(POD);
     println!("lab_discard_no_resurrection PASS");
 }
+
+/// Writes `data` at `off` (both in 512-byte sectors) through the device,
+/// past its page cache, as a guest's O_DIRECT writes come.
+fn dd_sectors_at(dev: &str, payload: &std::path::Path, off: u64, data: &[u8]) {
+    std::fs::write(payload, data).unwrap();
+    let st = std::process::Command::new("dd")
+        .arg(format!("if={}", payload.display()))
+        .arg(format!("of={dev}"))
+        .args([
+            "bs=512",
+            "oflag=direct",
+            "conv=notrunc,fsync",
+            "status=none",
+        ])
+        .arg(format!("seek={}", off / 512))
+        .arg(format!("count={}", data.len() / 512))
+        .output()
+        .expect("dd");
+    assert!(
+        st.status.success(),
+        "dd: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+}
+
+#[test]
+#[ignore = "lab: needs root and ublk (make diskd-lab)"]
+fn lab_partial_writes_keep_the_rest_of_their_blocks() {
+    use std::os::unix::fs::FileExt;
+    if !common::ensure_lab_daemon() {
+        return;
+    }
+    let l = Lab::new();
+    const POD: &str = "lab-partial";
+
+    let img = l.base_image();
+    let out = l
+        .ctl_json(&["import-base", &img.display().to_string()])
+        .expect("import-base");
+    let l0 = out["layer_id"].as_str().unwrap().to_string();
+    l.cleanup(POD);
+    let _ = std::process::Command::new("sudo")
+        .args(["rm", "-f"])
+        .arg(l.state.join("live").join(POD).join("top.img"))
+        .output();
+    let dev = l.ctl_json(&["create", POD, &l0]).expect("create");
+    let link = dev["link_path"].as_str().unwrap().to_string();
+
+    // A window of the base image (random data, no holes) and what the
+    // device must read there.
+    let base = 8u64 << 20;
+    let len = 1usize << 20;
+    let mut want = vec![0u8; len];
+    std::fs::File::open(&img)
+        .unwrap()
+        .read_exact_at(&mut want, base)
+        .unwrap();
+    assert!(want.iter().any(|b| *b != 0));
+
+    // Sectors into holes of the top, over the base's data: one, 36 KiB
+    // from +2 KiB (both ends in part), across two blocks.
+    let payload = l.state.join(format!("live/{POD}.payload"));
+    for (i, (off, n)) in [
+        (2048u64, 512usize),
+        (65536 + 2048, 36 << 10),
+        (131072 + 3584, 1024),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let data: Vec<u8> = (0..n)
+            .map(|j| (j as u8).wrapping_mul(7) ^ (i as u8 + 1))
+            .collect();
+        dd_sectors_at(&link, &payload, base + off, &data);
+        want[off as usize..off as usize + n].copy_from_slice(&data);
+    }
+    let _ = std::fs::remove_file(&payload);
+    // Write-zeroes of two sectors in a block.
+    let zoff = 196608u64 + 1024;
+    let blkdiscard = ["/usr/sbin/blkdiscard", "/sbin/blkdiscard", "blkdiscard"]
+        .iter()
+        .copied()
+        .find(|p| std::path::Path::new(p).exists())
+        .unwrap_or("blkdiscard");
+    let st = std::process::Command::new(blkdiscard)
+        .args([
+            "-f",
+            "-z",
+            "-o",
+            &(base + zoff).to_string(),
+            "-l",
+            "1024",
+            &link,
+        ])
+        .output()
+        .expect("blkdiscard");
+    assert!(
+        st.status.success(),
+        "blkdiscard -z: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    want[zoff as usize..zoff as usize + 1024].fill(0);
+
+    let read = |what: &str| {
+        let mut got = vec![0u8; len];
+        std::fs::File::open(&link)
+            .unwrap()
+            .read_exact_at(&mut got, base)
+            .unwrap();
+        if let Some(i) = (0..len).find(|&i| got[i] != want[i]) {
+            panic!(
+                "{what}: the device reads {} at +{i} (block +{}), not {}",
+                got[i],
+                i / 4096 * 4096,
+                want[i]
+            );
+        }
+    };
+    read("written");
+    // The seal takes what the top holds over the chain: the same.
+    l.stop(POD);
+    l.ctl_json(&["seal", POD]).expect("seal");
+    l.ctl_json(&["open", POD]).expect("open");
+    read("sealed");
+    l.cleanup(POD);
+    println!("lab_partial_writes_keep_the_rest_of_their_blocks PASS");
+}
