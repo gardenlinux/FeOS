@@ -1323,6 +1323,10 @@ that was sent before it, and a worker sends its event before it answers.
   the service, when it starts, marks a microVM stopped only if it was
   recorded running. A pod suspended whose microVM's `Suspended` was
   lost would not resume: its microVM is marked stopped instead.
+- When the service starts, every microVM recorded running or paused
+  whose VMM is gone is recorded stopped, as after a reboot, and a
+  suspended one whose snapshot is gone, all in one commit before any
+  call is taken; one whose VMM runs on is watched again.
 - A stream of events (`StreamVmEvents`) follows the events sent on from
   the moment its states are read; its client is written to in a task,
   as is a console's (`StreamVmConsole`), whose first message, which

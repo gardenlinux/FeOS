@@ -340,13 +340,13 @@ fn validate_guest_network(network: &GuestNetworkConfig) -> Result<(), VmmError> 
     Ok(())
 }
 
-pub async fn broadcast_state_change_event(
-    broadcast_tx: &mpsc::Sender<VmEventWrapper>,
+/// The event of a change of the VM's state.
+pub fn state_change_event(
     vm_id: &str,
     component: &str,
     data: VmStateChangedEvent,
     process_id: Option<i64>,
-) {
+) -> VmEventWrapper {
     let event = VmEvent {
         vm_id: vm_id.to_string(),
         id: Uuid::new_v4().to_string(),
@@ -356,12 +356,18 @@ pub async fn broadcast_state_change_event(
             value: data.encode_to_vec(),
         }),
     };
+    VmEventWrapper { event, process_id }
+}
 
-    if broadcast_tx
-        .send(VmEventWrapper { event, process_id })
-        .await
-        .is_err()
-    {
+pub async fn broadcast_state_change_event(
+    broadcast_tx: &mpsc::Sender<VmEventWrapper>,
+    vm_id: &str,
+    component: &str,
+    data: VmStateChangedEvent,
+    process_id: Option<i64>,
+) {
+    let event = state_change_event(vm_id, component, data, process_id);
+    if broadcast_tx.send(event).await.is_err() {
         log::warn!("Failed to broadcast event for VM '{vm_id}': channel closed.");
     }
 }

@@ -70,14 +70,22 @@ impl VmServiceDispatcher {
     }
 
     pub async fn run(mut self) {
-        perform_startup_sanity_check(
-            &self.repository,
+        // What the check finds is recorded before any call is taken; its
+        // changes are many after a reboot, and would not fit the events'
+        // channel, which only this loop empties.
+        let mut batch = self.repository.begin().await;
+        let changes = perform_startup_sanity_check(
+            &mut batch,
             self.hypervisor.clone(),
             self.event_bus_tx.clone(),
             &self.healthcheck_cancel_bus,
             &self.guests,
         )
         .await;
+        for change in changes {
+            self.handle_vm_event(&mut batch, change).await;
+        }
+        batch.commit().await;
 
         info!("VmDispatcher: Running and waiting for commands and events.");
         loop {
@@ -496,6 +504,30 @@ mod tests {
             waited.is_ok(),
             "{recorded} of {VMS} VMs created within 10 s of their events, with {gets} gets"
         );
+    }
+
+    /// After a reboot no VMM runs: every running VM is recorded stopped
+    /// before the dispatcher answers a call, more of them than its events'
+    /// channel holds.
+    #[tokio::test]
+    async fn a_reboot_with_many_vms_is_recorded_before_any_call() {
+        const VMS: usize = 100;
+        let (dispatcher, tx, repository, _events) = dispatcher().await;
+        let vms: Vec<PodId> = (0..VMS).map(|_| PodId::mint()).collect();
+        for &vm_id in &vms {
+            let mut record = creating(vm_id);
+            record.status.state = VmState::Running;
+            record.status.process_id = Some(i64::from(i32::MAX));
+            repository.save_vm(&record).await.unwrap();
+        }
+        tokio::spawn(dispatcher.run());
+        let first = tokio::time::timeout(Duration::from_secs(10), state(&tx, vms[0]))
+            .await
+            .expect("the dispatcher answers");
+        assert_eq!(first, VmState::Stopped);
+        for &vm_id in &vms {
+            assert_eq!(state(&tx, vm_id).await, VmState::Stopped);
+        }
     }
 
     /// A hypervisor whose VMs are made, booted and deleted at once, so

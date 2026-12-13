@@ -720,18 +720,22 @@ pub(crate) async fn handle_set_guest_network_command(
     });
 }
 
+/// Checks the VMs the records have against the node, as this service
+/// starts: returns the changes of their states that it finds, for the
+/// dispatcher to record before it takes a call. A VM that runs on is
+/// watched again.
 pub(crate) async fn check_and_cleanup_vms(
     hypervisor: Arc<dyn Hypervisor>,
     event_bus_tx: mpsc::Sender<VmEventWrapper>,
     healthcheck_cancel_bus: &broadcast::Sender<PodId>,
     vms: Vec<VmRecord>,
-) {
+) -> Vec<VmEventWrapper> {
+    let mut changes = Vec::new();
     for vm in vms {
         let vm_id = vm.vm_id.to_string();
         if vm.status.state == VmState::Suspended && !crate::vmm::snapshot::exists(&vm_id) {
             warn!("VmDispatcher (Sanity Check): VM {vm_id} was suspended, but its snapshot is gone. Marking it stopped.");
-            crate::vmm::broadcast_state_change_event(
-                &event_bus_tx,
+            changes.push(crate::vmm::state_change_event(
                 &vm_id,
                 "microvm-service",
                 VmStateChangedEvent {
@@ -739,8 +743,7 @@ pub(crate) async fn check_and_cleanup_vms(
                     reason: "The snapshot was gone when the VM service started".to_string(),
                 },
                 None,
-            )
-            .await;
+            ));
             continue;
         }
         // Only a running or paused VM has a VMM process.
@@ -766,8 +769,7 @@ pub(crate) async fn check_and_cleanup_vms(
             // The host restarted, or the VMM died while nobody watched. The
             // VM keeps its disks and can be started again.
             warn!("VmDispatcher (Sanity Check): VM {vm_id} was {:?}, but its VMM process is gone. Marking it stopped.", vm.status.state);
-            crate::vmm::broadcast_state_change_event(
-                &event_bus_tx,
+            changes.push(crate::vmm::state_change_event(
                 &vm_id,
                 "microvm-service",
                 VmStateChangedEvent {
@@ -775,21 +777,22 @@ pub(crate) async fn check_and_cleanup_vms(
                     reason: "The VMM process was gone when the VM service started".to_string(),
                 },
                 None,
-            )
-            .await;
+            ));
         }
     }
+    changes
 }
 
+/// Returns the changes of the VMs' states found (`check_and_cleanup_vms`).
 pub(crate) async fn perform_startup_sanity_check(
-    repository: &VmRepository,
+    batch: &mut Batch,
     hypervisor: Arc<dyn Hypervisor>,
     event_bus_tx: mpsc::Sender<VmEventWrapper>,
     healthcheck_cancel_bus: &broadcast::Sender<PodId>,
     guests: &Arc<Guests>,
-) {
+) -> Vec<VmEventWrapper> {
     info!("VmDispatcher: Running initial sanity check...");
-    match repository.list_all_vms().await {
+    match batch.list_all_vms().await {
         Ok(vms) => {
             // A guest that runs on attaches again once it is listened for.
             for vm in &vms {
@@ -802,17 +805,22 @@ pub(crate) async fn perform_startup_sanity_check(
             }
             if vms.is_empty() {
                 info!("VmDispatcher (Sanity Check): No VMs found in persistence, check complete.");
+                Vec::new()
             } else {
                 info!(
                     "VmDispatcher (Sanity Check): Found {} VMs in persistence, checking status...",
                     vms.len()
                 );
-                check_and_cleanup_vms(hypervisor, event_bus_tx, healthcheck_cancel_bus, vms).await;
+                let changes =
+                    check_and_cleanup_vms(hypervisor, event_bus_tx, healthcheck_cancel_bus, vms)
+                        .await;
                 info!("VmDispatcher (Sanity Check): Check complete.");
+                changes
             }
         }
         Err(e) => {
             error!("VmDispatcher (Sanity Check): Failed to list VMs from repository: {e}. Skipping check.");
+            Vec::new()
         }
     }
 }
