@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+# Tests `diskd prepare`, the node's local disks as places (ADR 0074), in a
+# throwaway qemu VM with emulated NVMe disks: nothing of the host's is
+# formatted or mounted. Needs qemu-system-x86_64, qemu-img, cloud-localds
+# (cloud-image-utils), /dev/kvm, sudo (for the kvm group) and the
+# internet, for Debian's cloud image and its packages.
+#
+#   vm-local-disks image
+#       Builds ${VM_LOCAL_DISKS_DIR}/base.qcow2 from Debian 13's cloud
+#       image with xfsprogs, e2fsprogs and fdisk.
+#   vm-local-disks run <diskd>
+#       Boots a copy of the image, its root on virtio, with NVMe disks of
+#       2 GiB told apart by their serials: empty1 and empty2, gpt (a
+#       partition table), ext4 (a filesystem) and junk (a few bytes that
+#       are not zero in its last MiB), and checks diskd prepare in it:
+#       - in a mount namespace whose mounts do not propagate, and one
+#         without device nodes, it takes no disk and writes an empty
+#         /var/lib/feos/places;
+#       - it formats and mounts the two empty disks as feos-0 and feos-1
+#         and leaves gpt, ext4, junk and the root disk as they were;
+#       - a second run keeps both and formats nothing;
+#       - after a reboot with the disks in another order, and a new empty
+#         disk empty3, the same labels are at the same places, with what
+#         was written to them, and empty3 becomes feos-2; a disk eks,
+#         formatted and mounted at /mnt/nvme/1 as the user data of some
+#         nodes does (XFS labelled feos-nvme1), is left alone;
+#       - devices named explicitly: ext4, junk, eks and the root disk
+#         refused, a FeOS disk kept;
+#       - with the places unmounted, run in a mount namespace of its own
+#         whose mounts propagate (as the feos-node pod's init container
+#         with Bidirectional), it mounts them where the VM's own
+#         namespace sees them;
+#       - with /var/lib/feos a symlink to a directory elsewhere, as on
+#         nodes whose user data set it up so, it mounts the places
+#         through it.
+#       Prints "ok"/"FAIL" per check and a summary; the transcript goes to
+#       ${VM_LOCAL_DISKS_DIR}/run.log.
+#
+# Environment: VM_LOCAL_DISKS_DIR (default target/diskd/vm-local-disks,
+# about 3 GiB: the image and the disks, which are sparse),
+# VM_LOCAL_DISKS_PORT (the VM's ssh on 127.0.0.1, default 2261).
+#
+# Example:
+#   make diskd
+#   hack/diskd/vm-local-disks image
+#   hack/diskd/vm-local-disks run target/x86_64-unknown-linux-musl/release/diskd
+set -uo pipefail
+
+thisDir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+DIR="${VM_LOCAL_DISKS_DIR:-${thisDir}/../../target/diskd/vm-local-disks}"
+mkdir -p "${DIR}"
+DIR=$(readlink -f "${DIR}")
+PORT="${VM_LOCAL_DISKS_PORT:-2261}"
+IMAGE_URL="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
+DISK_SIZE=2G
+
+die() { echo "vm-local-disks: $*" >&2; exit 1; }
+
+ssh_vm() {
+  ssh -q -i "${DIR}/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=6 -p "${PORT}" test@127.0.0.1 "$@"
+}
+scp_vm() {
+  scp -q -i "${DIR}/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P "${PORT}" "$@"
+}
+
+# boot <root> [serial ...]: starts the VM in the background with an NVMe
+# disk per serial, in that order, from ${DIR}/<serial>.raw, and waits for
+# its ssh.
+boot() {
+  local root=$1 serial nvme=()
+  shift
+  for serial in "$@"; do
+    nvme+=(-drive "file=${DIR}/${serial}.raw,if=none,id=${serial},format=raw,cache=unsafe"
+      -device "nvme,serial=${serial},drive=${serial}")
+  done
+  sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" \
+    --groups="$(id -g),$(getent group kvm | cut -d: -f3)" --inh-caps=-all \
+    qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -display none \
+    -drive file="${root}",if=virtio,cache=unsafe \
+    -drive file="${DIR}/seed.iso",if=virtio,format=raw,readonly=on \
+    "${nvme[@]}" \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:"${PORT}"-:22 -device virtio-net-pci,netdev=n0 \
+    -serial file:"${root}.console" -daemonize -pidfile "${DIR}/qemu.pid" \
+    || die "qemu did not start"
+  for _ in $(seq 1 90); do
+    ssh_vm true 2>/dev/null && return 0
+    sleep 2
+  done
+  die "the VM does not answer on ssh; console: ${root}.console"
+}
+
+halt() {
+  [ -f "${DIR}/qemu.pid" ] || return 0
+  local pid
+  pid=$(cat "${DIR}/qemu.pid")
+  ssh_vm 'sudo sync' 2>/dev/null
+  kill "${pid}" 2>/dev/null
+  for _ in $(seq 1 50); do kill -0 "${pid}" 2>/dev/null || break; sleep 0.1; done
+  rm -f "${DIR}/qemu.pid"
+}
+
+cmd_image() {
+  command -v qemu-system-x86_64 >/dev/null || die "qemu-system-x86_64 not found"
+  command -v cloud-localds >/dev/null || die "cloud-localds not found"
+  [ -f "${DIR}/key" ] || ssh-keygen -q -t ed25519 -N '' -C vm-local-disks -f "${DIR}/key"
+  if [ ! -f "${DIR}/debian.qcow2" ]; then
+    curl -sSfL -o "${DIR}/debian.qcow2.part" "${IMAGE_URL}" || die "download"
+    mv "${DIR}/debian.qcow2.part" "${DIR}/debian.qcow2"
+  fi
+  cat >"${DIR}/user-data" <<EOF
+#cloud-config
+users:
+  - name: test
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - $(cat "${DIR}/key.pub")
+ssh_pwauth: false
+EOF
+  printf 'instance-id: vm-local-disks\nlocal-hostname: vm-local-disks\n' >"${DIR}/meta-data"
+  cloud-localds "${DIR}/seed.iso" "${DIR}/user-data" "${DIR}/meta-data" || die "seed"
+  rm -f "${DIR}/base.qcow2"
+  qemu-img create -q -f qcow2 -b debian.qcow2 -F qcow2 "${DIR}/base.qcow2" 8G
+  boot "${DIR}/base.qcow2"
+  ssh_vm 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends xfsprogs e2fsprogs fdisk >/dev/null' \
+    || { halt; die "packages"; }
+  ssh_vm 'sudo apt-get clean; sudo poweroff' || true
+  sleep 3
+  halt
+  echo "image ${DIR}/base.qcow2"
+}
+
+PASS=0
+FAILED=0
+ok() { echo "ok - $*"; PASS=$((PASS + 1)); }
+not_ok() { echo "FAIL - $*"; FAILED=$((FAILED + 1)); }
+# check <what> <command ...>: runs the command on the host, ok when it
+# succeeds.
+check() {
+  local what=$1
+  shift
+  if "$@"; then ok "${what}"; else not_ok "${what}"; fi
+}
+# vm <script>: runs a script as root in the VM, with the helpers below.
+vm() {
+  ssh_vm "sudo bash -s" <<EOF
+set -uo pipefail
+# The device of the NVMe disk with this serial.
+dev() { echo /dev/\$(lsblk -dn -o NAME,SERIAL | awk -v s="\$1" '\$2 == s { print \$1 }'); }
+# The first and last MiB of a disk, hashed: what the step reads.
+ends() { { head -c 1M "\$1"; tail -c 1M "\$1"; } | sha256sum | cut -d' ' -f1; }
+$1
+EOF
+}
+places() { vm 'cat /var/lib/feos/places'; }
+# prepare [args]: runs diskd prepare in the VM; its log is the output.
+prepare() { vm "cd /home/test && ./diskd prepare $*" 2>&1; }
+
+cmd_run() {
+  [ $# -eq 1 ] || die "usage: vm-local-disks run <diskd>"
+  local diskd=$1 out mapping before after
+  [ -f "${DIR}/base.qcow2" ] || die "no image: vm-local-disks image first"
+  file "${diskd}" | grep -qE 'static(-pie)? linked' || die "${diskd} is not static"
+  exec > >(tee "${DIR}/run.log") 2>&1
+  halt
+  rm -f "${DIR}"/{empty1,empty2,empty3,gpt,ext4,junk,eks}.raw "${DIR}/run.qcow2"
+  qemu-img create -q -f qcow2 -b base.qcow2 -F qcow2 "${DIR}/run.qcow2"
+  local serial
+  for serial in empty1 empty2 empty3 gpt ext4 junk eks; do
+    truncate -s "${DISK_SIZE}" "${DIR}/${serial}.raw"
+  done
+
+  echo "# boot 1: empty1 empty2 gpt ext4 junk"
+  boot "${DIR}/run.qcow2" empty1 empty2 gpt ext4 junk
+  scp_vm "${diskd}" test@127.0.0.1:diskd || die "copy of diskd"
+  # The disks that are not empty, made in the VM.
+  vm 'echo "label: gpt" | sfdisk -q $(dev gpt) && mkfs.ext4 -q $(dev ext4) &&
+      printf "junk" | dd of=$(dev junk) bs=1 seek=$((2 * 1024 * 1024 * 1024 - 100)) conv=notrunc status=none &&
+      lsblk -o NAME,SERIAL,SIZE,FSTYPE,LABEL,MOUNTPOINTS' || die "the disks' setup"
+  before=$(vm 'for s in gpt ext4 junk; do echo $s $(ends $(dev $s)); done')
+
+  echo "# no propagation: a mount namespace of its own, private"
+  out=$(vm 'cd /home/test && unshare -m --propagation private ./diskd prepare' 2>&1)
+  echo "${out}"
+  check "without propagation it says so" grep -q "not shared with the host" <<<"${out}"
+  check "without propagation the places file is empty" test -z "$(places)"
+  check "without propagation nothing is formatted" \
+    test -z "$(vm 'blkid -p -o value -s TYPE $(dev empty1) $(dev empty2)')"
+
+  echo "# no device nodes: a /dev of its own, mounts propagating"
+  out=$(vm 'cd /home/test && unshare -m --propagation unchanged sh -c \
+    "mount --make-private /dev && mount -t tmpfs tmpfs /dev && exec ./diskd prepare"' 2>&1)
+  echo "${out}"
+  check "without device nodes it says so" grep -q "has a device node" <<<"${out}"
+  check "without device nodes the places file is empty" test -z "$(places)"
+
+  echo "# auto"
+  local auto
+  auto=$(prepare)
+  echo "${auto}"
+  check "it formats two disks" test "$(grep -c "formatting it as feos-" <<<"${auto}")" -eq 2
+  check "the places file names feos-0 and feos-1" test "$(places)" = \
+"feos-0 /var/lib/feos/local/feos-0
+feos-1 /var/lib/feos/local/feos-1"
+  mapping=$(vm 'for s in empty1 empty2; do echo $s $(blkid -p -o value -s LABEL $(dev $s)); done')
+  echo "${mapping}"
+  check "empty1 and empty2 are labelled feos-0 and feos-1" \
+    test "$(cut -d' ' -f2 <<<"${mapping}" | sort | tr '\n' ' ')" = "feos-0 feos-1 "
+  out=$(vm 'for n in 0 1; do findmnt -n -o SOURCE,FSTYPE,OPTIONS /var/lib/feos/local/feos-$n; done')
+  echo "${out}"
+  check "both are mounted, XFS, noatime" test "$(grep -c ' xfs .*noatime' <<<"${out}")" -eq 2
+  after=$(vm 'for s in gpt ext4 junk; do echo $s $(ends $(dev $s)); done')
+  check "gpt, ext4 and junk are as they were" test "${before}" = "${after}"
+  check "gpt, ext4 and junk are left alone, and say why" test "$(grep -cE \
+    "left alone: it holds (a GPT partition table|an ext2, ext3 or ext4 filesystem|bytes that are not zero in its last MiB)" \
+    <<<"${auto}")" -eq 3
+  check "the root disk is untouched" vm 'findmnt -n -o SOURCE / | grep -q "^/dev/vda1$"'
+  # What a pod would have written, to find after the reboot.
+  local s l
+  while read -r s l; do
+    vm "echo ${s} > /var/lib/feos/local/${l}/marker"
+  done <<<"${mapping}"
+
+  echo "# again"
+  local first
+  first=$(places)
+  out=$(prepare)
+  echo "${out}"
+  check "a second run formats nothing" test "$(grep -c "formatting" <<<"${out}")" -eq 0
+  check "a second run keeps both mounted" test "$(grep -c "is mounted at its place already" <<<"${out}")" -eq 2
+  check "a second run writes the same places" test "$(places)" = "${first}"
+  check "a second run mounts nothing twice" \
+    test "$(vm 'findmnt -n -l -o TARGET | grep -c /var/lib/feos/local/')" -eq 2
+
+  halt
+  echo "# boot 2: junk ext4 empty3 gpt empty2 empty1 eks, another order and new disks"
+  boot "${DIR}/run.qcow2" junk ext4 empty3 gpt empty2 empty1 eks
+  vm 'lsblk -dn -o NAME,SERIAL | grep nvme'
+  # As the user data of some nodes formats and mounts their disks.
+  vm 'mkfs.xfs -q -L feos-nvme1 $(dev eks) && mkdir -p /mnt/nvme/1 && mount $(dev eks) /mnt/nvme/1' ||
+    not_ok "eks"
+  out=$(prepare)
+  echo "${out}"
+  check "after the reboot it formats empty3 alone" test "$(grep -c "formatting it as feos-" <<<"${out}")" -eq 1
+  check "a disk mounted elsewhere is left alone" \
+    grep -q "$(vm 'basename $(dev eks)') left alone: it is in use" <<<"${out}"
+  check "empty3 becomes feos-2" test "$(vm 'blkid -p -o value -s LABEL $(dev empty3)')" = feos-2
+  check "the places file names feos-0, feos-1 and feos-2" test "$(places)" = \
+"feos-0 /var/lib/feos/local/feos-0
+feos-1 /var/lib/feos/local/feos-1
+feos-2 /var/lib/feos/local/feos-2"
+  check "each label is at its place with what was written there" \
+    test "$(vm 'for l in feos-0 feos-1; do echo $(cat /var/lib/feos/local/$l/marker) $l; done' | sort)" = "$(sort <<<"${mapping}")"
+  check "gpt, ext4 and junk are still as they were" \
+    test "$(vm 'for s in gpt ext4 junk; do echo $s $(ends $(dev $s)); done')" = "${before}"
+
+  echo "# devices named"
+  out=$(vm 'cd /home/test && ./diskd prepare --local-disks $(dev ext4),$(dev junk),/dev/vda' 2>&1)
+  echo "${out}"
+  check "a named ext4 disk is refused" grep -q "left alone: it holds an ext2, ext3 or ext4 filesystem" <<<"${out}"
+  check "a named disk with bytes that are not zero is refused" grep -q "left alone: it holds bytes that are not zero" <<<"${out}"
+  check "the named root disk is refused" grep -q "vda left alone: it holds / or the data root" <<<"${out}"
+  out=$(vm 'umount /mnt/nvme/1 && cd /home/test && ./diskd prepare --local-disks $(dev eks)' 2>&1)
+  echo "${out}"
+  check "a named disk with another XFS is refused, unmounted too" \
+    grep -q 'left alone: it holds an XFS filesystem labelled \\"feos-nvme1\\"' <<<"${out}"
+  check "named disks that are refused leave the places file empty" test -z "$(places)"
+  out=$(vm 'cd /home/test && LOCAL_DISKS=$(dev empty1),$(dev gpt) ./diskd prepare' 2>&1)
+  echo "${out}"
+  local label1
+  label1=$(awk '$1 == "empty1" { print $2 }' <<<"${mapping}")
+  check "a named FeOS disk is kept, a named gpt disk refused" test "$(places)" = \
+    "${label1} /var/lib/feos/local/${label1}"
+  check "gpt, ext4 and junk are still as they were, after being named" \
+    test "$(vm 'for s in gpt ext4 junk; do echo $s $(ends $(dev $s)); done')" = "${before}"
+
+  echo "# propagation: unmounted, then mounted from a namespace of its own"
+  vm 'umount /var/lib/feos/local/feos-*' || not_ok "unmount"
+  out=$(vm 'cd /home/test && unshare -m --propagation slave ./diskd prepare' 2>&1)
+  echo "${out}"
+  check "from a namespace that only receives, it mounts nothing" \
+    test "$(vm 'findmnt -n -l -o TARGET | grep -c /var/lib/feos/local/')" -eq 0
+  out=$(vm 'cd /home/test && unshare -m --propagation unchanged ./diskd prepare' 2>&1)
+  echo "${out}"
+  check "from a namespace whose mounts propagate, its mounts reach the VM's" \
+    test "$(vm 'findmnt -n -l -o TARGET | grep -c /var/lib/feos/local/')" -eq 3
+  check "and the places file names all three" test "$(places | wc -l)" -eq 3
+
+  echo "# /var/lib/feos a symlink"
+  vm 'umount /var/lib/feos/local/feos-* && mkdir -p /mnt/nvme/0 && mv /var/lib/feos /mnt/nvme/0/feos &&
+      ln -s /mnt/nvme/0/feos /var/lib/feos' || not_ok "the symlink"
+  out=$(prepare)
+  echo "${out}"
+  check "through the symlink the places file names all three" test "$(places)" = \
+"feos-0 /var/lib/feos/local/feos-0
+feos-1 /var/lib/feos/local/feos-1
+feos-2 /var/lib/feos/local/feos-2"
+  out=$(vm 'findmnt -n -l -o TARGET | grep /local/')
+  echo "${out}"
+  check "the places are mounted where the symlink leads" \
+    test "$(grep -c '^/mnt/nvme/0/feos/local/feos-' <<<"${out}")" -eq 3
+  out=$(prepare)
+  check "through the symlink a second run keeps all three" \
+    test "$(grep -c "is mounted at its place already" <<<"${out}")" -eq 3
+
+  halt
+  rm -f "${DIR}"/{empty1,empty2,empty3,gpt,ext4,junk,eks}.raw "${DIR}/run.qcow2" "${DIR}/run.qcow2.console"
+  echo "vm-local-disks: ${PASS} ok, ${FAILED} failed"
+  [ "${FAILED}" -eq 0 ]
+}
+
+case "${1:-}" in
+image) shift; cmd_image "$@" ;;
+run) shift; cmd_run "$@" ;;
+*) sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 64 ;;
+esac

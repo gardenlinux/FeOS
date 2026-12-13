@@ -133,6 +133,12 @@ the state is in `target/diskd/`:
     make diskd-lab-drill     # SIGKILL diskd under fio; it must recover
     make diskd-lab-down      # stop it
 
+`diskd prepare`, which formats and mounts the node's local disks
+(ADR 0074), is tried in a throwaway VM with emulated NVMe disks, never on
+the machine itself: `hack/diskd/vm-local-disks image`, then
+`hack/diskd/vm-local-disks run target/x86_64-unknown-linux-musl/release/diskd`
+(qemu, `/dev/kvm`, sudo; the script's head says what it checks).
+
 S3 is used when `S3_BUCKET` and `AWS_*` are in the environment; the lab
 tests that need it skip otherwise. Nothing reads credentials from files.
 
