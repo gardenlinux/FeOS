@@ -6,7 +6,8 @@
 //! [`VOLUMES_DIR`]`/<name>`, from where containers bind-mount it.
 //!
 //! The host says when a volume is new; the guest then formats it with
-//! [`MKE2FS`], the one tool FeOS runs. The guest still refuses to format
+//! [`MKE2FS`], the one tool the guest runs (the node's is `mkfs.xfs`,
+//! `crate::local_disks`, ADR 0074). The guest still refuses to format
 //! over a filesystem that was ever mounted: if it is the volume's own,
 //! the host's record that it is new is stale, and the guest mounts it as
 //! it is; anything else is an error. A filesystem whose superblock says it

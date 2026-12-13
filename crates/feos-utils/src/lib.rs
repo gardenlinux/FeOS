@@ -10,6 +10,7 @@ pub mod fs;
 pub mod host;
 pub mod hosts;
 pub mod listen_fds;
+pub mod local_disks;
 pub mod nft;
 #[cfg(feature = "pod-id")]
 pub mod pod_id;
