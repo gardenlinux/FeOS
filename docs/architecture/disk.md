@@ -7,7 +7,8 @@ Every pod has a disk from it, and hibernates into its object store, and
 so does every volume. The decisions behind it:
 [ADR 0011](../adr/0011-disk-daemon.md),
 [ADR 0008](../adr/0008-suspend-and-restore.md),
-[ADR 0016](../adr/0016-volumes.md).
+[ADR 0016](../adr/0016-volumes.md),
+[ADR 0074](../adr/0074-a-node-keeps-its-pods-on-its-local-disks.md).
 
 ## Processes
 
@@ -25,10 +26,10 @@ so does every volume. The decisions behind it:
 
 `diskd [--state-dir DIR] [--socket PATH] [--budget-bytes N]
 [--s3-concurrency N] [--mem-readahead N] [--s3-prefix P]
-[--stop-after-lock FILE]`. The state
+[--places-file PATH] [--stop-after-lock FILE]`. The state
 directory defaults to `/var/lib/feos/disk`, the socket to
 `<state-dir>/diskd.sock` (mode 0660, as `feosd`'s), the cache budget to
-8 GiB. Logs are JSON when stdout is not a terminal; `RUST_LOG` filters
+8 GiB, the node's places ([below](#places)) to `/var/lib/feos/places`. Logs are JSON when stdout is not a terminal; `RUST_LOG` filters
 them.
 
 One diskd per state directory: it takes an exclusive `flock(2)` on
@@ -57,7 +58,8 @@ top      a sparse file: what the pod wrote since
 ```
 
 - `CreateDisk(pod, chain)` starts a device over the chain and a fresh
-  top, and links `<state>/live/<pod>/disk` to `/dev/ublkb<N>`. A device
+  top, and links `<state>/live/<pod>/disk` to `/dev/ublkb<N>`; on a
+  place, `<place>/disk/live/<pod>/disk` ([places](#places)). A device
   has 4 KiB physical and 512 B logical blocks, one queue of depth 128,
   1 MiB requests, a volatile cache (flushes reach diskd) and discard.
   A request's data is copied through the driver's char device (ublk's
@@ -148,6 +150,76 @@ the next diskd and every task doing I/O on it hang until a reboot
 (`close_ctrl_ring` in `dev.rs`). 6.15 aborts on the char device's
 release instead, once the server is gone.
 
+## Places
+
+A node keeps its pods on its local disks, a filesystem each, a pod on
+one ([ADR 0074](../adr/0074-a-node-keeps-its-pods-on-its-local-disks.md)):
+each is a *place*. The node's setup finds and mounts them before diskd
+and `feosd` start, and writes their list, atomically, at every start of
+the node: `/var/lib/feos/places`, a place per line, `<name> <absolute
+directory>`, such as `feos-0 /var/lib/feos/local/feos-0`. A name is
+`[a-z0-9-]`, at most 63 characters, and stays the place's across the
+node's boots. diskd and `feosd` read the file once, when they start
+(`feos_utils::places`), and never format or mount anything. A node
+without the file, or with one that names no place, has one: *root*,
+`/var/lib/feos`, as before places. A line that is not a place is
+logged and passed over; a file that is there and does not read fails
+diskd's start.
+
+- **Where a disk's files are.** A place keeps diskd's files in
+  `<directory>/disk/`, which diskd makes in a directory that is there and
+  nowhere else: a disk's top and link in `live/<disk>/`, the place's
+  share of the cache in `cache/`, and `staging/`, where its chunks are
+  written before their rename. Root keeps them in the state directory,
+  where they were. Everything else, the device table, the manifests, the
+  heads, the markers, the journals, the socket and the lock, is in the
+  state directory on every node.
+- **A disk on its place.** `CreateDisk(pod, chain, place)` and
+  `OpenDisk(pod, head, place)` from a head put the disk on the place
+  named, by its name; root without one. A place the file does not name,
+  or whose directory is not there, fails the call with
+  `FAILED_PRECONDITION`. The device table records the place's name in
+  the disk's row (`place`, left out for root); a row without one, of a
+  diskd from before places, is root's. `OpenDisk` of a disk diskd has,
+  `Seal`, `Bake` and `PutHead` find its top through its row. `Device`
+  says the place of the disk it started.
+- **A lost disk.** A disk whose place the file does not name, whose
+  place's directory is not there, whose `live/<disk>/` is gone from its
+  place, or whose top is gone while the row says it has one (once a
+  device of it started), is lost: diskd never starts it over an empty
+  top. At its start it recovers the other devices and logs this one;
+  `OpenDisk`, `Seal`, `Bake` and `PutHead` of it fail with `DATA_LOSS`;
+  `Stats` lists it with its place and why (`lost_disks`), and the places
+  diskd has (`places`). Its row stays, and the place's files: a place
+  that comes back, in the file again or mounted again, brings its disks
+  with it. `RemoveDevice` forgets a lost disk.
+
+**The cache spread by hash.** The cache keeps one budget and one order
+of use over all places, and stores each chunk on the place its hash
+selects: the first byte of the hash modulo the number of places whose
+directory is there, in the order of their names (`cache::home_of`), as
+the next byte selects its directory there. A node with root alone keeps
+its chunks in `<state>/cache/`, as before. The filesystem is the index:
+a chunk is looked for on its place first, then on the others, so a
+chunk stays found when places come or go, and the state directory's own
+`cache/`, which a node had before it had places, is read as one more
+directory that takes no new chunks. Each place has a directory
+descriptor of its own, which a read opens a chunk relative to
+(`openat(2)`), as the one directory before. A chunk whose place fails
+to take it goes on the next place, logged. When diskd starts, a chunk
+found twice is kept once, on the place it was found on first in that
+order. A place that leaves takes its share of the cache with it: a
+chunk that is in the object store is fetched again. A chunk that is
+not, of a layer that is not uploaded yet, may be on another place than
+the disk whose layer it is: a place that leaves loses such chunks of
+the other places' disks too, until the node's layers are uploaded.
+
+**Rolling back.** A diskd from before places reads its rows without
+their place and looks for every disk in the state directory: the disks
+of a node's places are not found there, and it creates a disk anew of a
+pod whose disk it does not find. Roll a node with places back only
+without pods on them, or move their pods off it first.
+
 ## The cache
 
 The cache holds raw chunks within its budget (`--budget-bytes`), and drops
@@ -201,12 +273,14 @@ Every pod has one disk (`crates/services/pod-service/src/disk.rs`):
   file, and its inode tables and journal zeroed. `feosd` has diskd import
   it the first time a pod needs it after `feosd` started.
 - **A boot** of a pod (create, start) opens its disk: `OpenDisk(pod)` if
-  diskd has it, else `OpenDisk(pod, head)` from the pod's checkpoint, else
-  `CreateDisk(pod, [L0], size)`, the size of the pod's spec
+  diskd has it, else `OpenDisk(pod, head, place)` from the pod's
+  checkpoint, else `CreateDisk(pod, [L0], size, place)`, on the pod's
+  place ([node.md](node.md#places)), the size of the pod's spec
   (`Resources.disk_gib`, at most 1024 GiB) or, without one, L0's. diskd
   never makes a disk smaller than its chain; what lies beyond the chain
   reads as zeroes. The microVM's `data_disk` is the link
-  `<state>/live/<pod>/disk`; the microVM layer makes a device node of it,
+  `<state>/live/<pod>/disk`, on a place `<place>/disk/live/<pod>/disk`;
+  the microVM layer makes a device node of it,
   `data` in the jail, at every start and restore, and Firecracker attaches
   it as `/data` with `cache_type` `Writeback`. The guest mounts it at
   `/var/lib/feos`. On a boot after which the disk holds the pod's
@@ -261,7 +335,10 @@ own, `volume-<id>` in diskd and in the bucket
   `OpenDisk(volume-<id>, head)` for a checkpointed volume, else a blank
   disk for a volume without its filesystem. A volume that has its
   filesystem and whose disk diskd lost fails the boot. The microVM gets
-  the links as `volume0`, `volume1`, ... after `data`.
+  the links as `volume0`, `volume1`, ... after `data`. A new disk, blank
+  or from a checkpoint, goes on the pod's place; a disk diskd has stays
+  on the place it is on, also for a pod on another place it is attached
+  to later.
 - The disks stop with the microVM, as the pod's does, and stay when the
   pod is deleted. `DeleteVolume` stops and removes the disk.
 
@@ -358,11 +435,11 @@ pod is `RestorePod` with its own checkpoint:
 |---|---|
 | `diskd.sock` | the API |
 | `diskd.lock` | the lock of the one diskd on the state directory, with its pid |
-| `diskd.state` | the device table: pod, ublk device id, chain, size |
-| `cache/<hh>/<hash>` | raw chunks, within the budget |
+| `diskd.state` | the device table: pod, ublk device id, chain, size, place |
+| `cache/<hh>/<hash>` | raw chunks, within the budget; on a node with places, those it had before |
 | `staging/` | chunks and manifests before their rename, a compressed image while it is imported |
 | `layers/<layer>.manifest` | layer manifests |
-| `live/<pod>/top.img`, `live/<pod>/disk` | a pod's top, and the link to its device |
+| `live/<pod>/top.img`, `live/<pod>/disk` | a pod's top, and the link to its device, on root |
 | `snapshots/<pod>/head.json` | a pod's head after its last seal: chain, size |
 | `uploaded/` | which chunks and layers are in the object store |
 | `unheaded/<disk>` | a disk whose own layer no head names yet, and the journal of the chunks pushed for it |
@@ -370,6 +447,13 @@ pod is `RestorePod` with its own checkpoint:
 | `zero.bin` | zeroes to serve reads from |
 
 The state directory belongs on a filesystem of its own, preferably XFS.
+A place keeps, in `<directory>/disk/`:
+
+| Path (in a place's `disk/`) | Holds |
+|---|---|
+| `live/<pod>/top.img`, `live/<pod>/disk` | the top of a disk on the place, and the link to its device |
+| `cache/<hh>/<hash>` | the chunks whose hashes select the place |
+| `staging/` | the place's chunks before their rename |
 
 | Key (in the bucket) | Holds |
 |---|---|

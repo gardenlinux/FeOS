@@ -93,6 +93,11 @@ nothing of the machine up but the pods' network ([below](#the-pods-network)).
   the same pid, and the resolver's sockets and the HTTP bindings'
   listeners, only with `--self-upgrade`;
   without, the call fails with `FAILED_PRECONDITION`.
+- `--places-file PATH` names the node's places, the local disks its pods
+  live on (`/var/lib/feos/places` by default), and
+  `--place-free-percent PERCENT` the share of a place's filesystem that
+  must be free for it to take a new pod (10 by default)
+  ([below](#places)).
 - `--authn-binary PATH` names `feos-authn`, which it starts for every
   running pod with HTTP bindings
   ([below](#a-pods-feos-authn-and-its-http-bindings)); next to its own
@@ -146,8 +151,11 @@ nothing of the machine up but the pods' network ([below](#the-pods-network)).
 | `/var/lib/feos/feosd.lock` | the lock of the one `feosd` on the node, with its pid |
 | `/var/lib/feos/suspended-for-stop.json` | the pods a stop of `feosd` suspended, for the next `feosd` to resume ([On Kubernetes](#on-kubernetes)) |
 | `/var/lib/feos/vms.db` | the microVM records (SQLite, in WAL mode, with `vms.db-wal` and `vms.db-shm` beside it), by the pod's ID: a UUID as its 16 bytes, a short ID as text |
-| `/var/lib/feos/vms/firecracker/<id>/` | a microVM's jail: `jail.json` and the chroot `root/` |
+| `/var/lib/feos/vms/firecracker/<id>/` | a microVM's jail on root: `jail.json` and the chroot `root/` |
 | `/var/lib/feos/disk/` | diskd's state: the pods' disks, the chunk cache ([disk.md](disk.md)), the lock `diskd.lock` |
+| `/var/lib/feos/places` | the node's places ([below](#places)), which its setup writes at every start: a line `<name> <directory>` each |
+| `<place>/vms/firecracker/<id>/` | the jail of a microVM on a place |
+| `<place>/disk/` | diskd's files on a place: the tops of its disks, its share of the cache ([disk.md](disk.md#places)) |
 | `/var/lib/feos/images/` | pulled images, a `metadata.json` each |
 | `/var/lib/feos/containers/` | the host's containers, a `container.json` each |
 | `/var/lib/feos/upgrade/` | a downloaded binary before an upgrade |
@@ -411,6 +419,57 @@ and the network are pushed, waits 30 s, its connect included, since a VM
 restored from a snapshot written elsewhere has its memory served page by
 page from object storage and may answer later than 5 s; a push and the
 request to empty the memory before a snapshot wait 10 s.
+
+### Places
+
+A node keeps its pods on its local disks, a filesystem each, a pod on
+one ([ADR 0074](../adr/0074-a-node-keeps-its-pods-on-its-local-disks.md)):
+each is a place, which the node's setup mounts, under
+`/var/lib/feos/local/` as a rule, and lists in `/var/lib/feos/places`
+before diskd and `feosd` start ([disk.md](disk.md#places)). `feosd`
+reads the file once, at its start; without it, or with one that names
+no place, the node has one place, *root*, `/var/lib/feos`, and nothing
+changes: every pod goes there, with no free share and no probe, and its
+paths are those of before places.
+
+- **A pod on one place.** On a node with places of its own, a create
+  picks the pod's place: among the places that are healthy and have
+  `--place-free-percent` of their filesystem free, the one with the
+  fewest pods (all but the hibernated ones), then the one with the most
+  free bytes (statvfs(2)), then by name. It writes a byte into the
+  place's directory first: a place where that fails, but for a full
+  filesystem, is unhealthy, and the next is taken. Picks are made one
+  at a time, each counting the pods the ones before it placed. Without
+  a place, the create fails with `RESOURCE_EXHAUSTED`, or `UNAVAILABLE`
+  when every place is unhealthy. Root takes no new pods beside places
+  of the node's own.
+- **What lives there.** The pod's disk's top, the new disks of its
+  volumes and its microVM's directory, with its jail and the memory a
+  suspend writes (`VmConfig.place_dir`: the jailer's
+  `--chroot-base-dir` is `<place>/vms`). The pod's record names the
+  place (`PodInfo.place`; a pod from before places is root's), and so
+  does diskd's row of each of its disks: a restart of either finds
+  them. A stop, a start and a resume keep the place; a restore, of
+  which nothing is on the node, picks one again. Nothing moves a pod
+  that is there.
+- **A place that fails.** A place whose IO fails, a pod's disk or
+  microVM failing with `EIO` or a filesystem gone read-only, takes no new
+  pods until `feosd` starts again; its pods fail as pods fail when their
+  disk does. A place whose directory is not there when `feosd` starts
+  is unhealthy alike.
+- **A lost pod.** A pod whose place the file does not name boots no
+  more: its boot fails with `DATA_LOSS`, as does one whose disk diskd
+  lost ([disk.md](disk.md#places)). Its record stays; its control plane
+  restores it elsewhere from its checkpoint, or deletes it.
+- **Its report.** Telemetry carries the node's places
+  (`feos.fleet.v1.Place`: name, total and free bytes, pods, healthy),
+  root among them while pods are on it, and, on a node with places, the
+  sums of its healthy places as its disk's total and available bytes.
+
+A `feosd` from before places looks for every pod's microVM directory
+and disk where root keeps them: rolled back on a node with places, it
+does not find its pods' disks, and has diskd create them anew. Roll such
+a node back only without pods on its places.
 
 ## Volumes
 
@@ -1033,8 +1092,11 @@ logs how much it dropped.
 
 The microVM layer under the pods (`crates/services/microvm-service`,
 internal `feos.microvm.v1`) runs the microVMs; FeOS runs no VMs of their
-own. A microVM's directory, `/var/lib/feos/vms/firecracker/<id>/root/`, is
-the chroot its Firecracker runs in:
+own. A microVM's directory, `/var/lib/feos/vms/firecracker/<id>/root/`, or
+on a place `<place>/vms/firecracker/<id>/root/` ([places](#places)), is
+the chroot its Firecracker runs in. The microVM's record keeps its place
+(`VmConfig.place_dir`), from which `feosd` finds its directory again
+when it starts:
 
 | File | What it is |
 |---|---|
@@ -1127,7 +1189,8 @@ own timeouts but for the file steps, which their slack covers.
 
 ### Jail, user and cgroup
 
-Firecracker runs in the jailer: chrooted into the microVM's directory, in
+Firecracker runs in the jailer: chrooted into the microVM's directory, on
+the pod's place ([places](#places)), in
 a mount namespace of its own, as a user of the microVM's own, which owns
 its TAP devices. The layer creates TAP devices that do not exist and
 deletes them with the microVM.
