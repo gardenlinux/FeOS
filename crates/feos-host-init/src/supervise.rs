@@ -9,6 +9,7 @@
 //! them to every feosd it starts.
 
 use feos_utils::listen_fds;
+use feos_utils::local_disks::{self, Config};
 use log::{error, info, warn};
 use std::ffi::{CStr, CString};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
@@ -34,8 +35,12 @@ const RESTART_DELAY: Duration = Duration::from_secs(1);
 /// Where the initramfs has diskd, where the package installs it.
 const DISKD: &str = "/usr/sbin/diskd";
 /// Its state in /var/lib/feos, a tmpfs here: the pods' disks are in
-/// memory, as their snapshots are. It tiers to no object store.
+/// memory, as their snapshots are, unless the node has local disks, the
+/// places of the pods' disks then (ADR 0074). It tiers to no object store.
 const DISKD_ARGS: &[&str] = &["--state-dir", "/var/lib/feos/disk"];
+/// Which local disks are places: `feos.local-disks=auto` (the default),
+/// `off`, or devices, comma-separated, on the kernel's command line.
+const LOCAL_DISKS_PARAMETER: &str = "feos.local-disks=";
 
 /// feosd's arguments: the prefix delegated to the node, if any, is its
 /// pods' (ADR 0010).
@@ -118,6 +123,34 @@ pub async fn run_feosd(
     }
 }
 
+/// The node's local disks as places, before diskd starts (ADR 0074): the
+/// empty ones formatted, all mounted under /var/lib/feos/local, and
+/// /var/lib/feos/places written. Without local disks, or with
+/// mkfs.xfs missing for an empty one, the pods' disks stay in the tmpfs.
+pub async fn prepare_local_disks() {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let config = local_disks_config(&cmdline);
+    // It blocks, on mkfs.xfs among others, whose exit code the reaper has.
+    if let Err(e) = tokio::task::spawn_blocking(move || local_disks::prepare(&config)).await {
+        error!("Local disks: the step ended early: {e}");
+    }
+}
+
+/// What the kernel's command line says of the local disks; auto when it
+/// says nothing, off when it says what is none of them.
+fn local_disks_config(cmdline: &str) -> Config {
+    let Some(given) = cmdline
+        .split_whitespace()
+        .find_map(|parameter| parameter.strip_prefix(LOCAL_DISKS_PARAMETER))
+    else {
+        return Config::Auto;
+    };
+    given.parse().unwrap_or_else(|e| {
+        error!("{LOCAL_DISKS_PARAMETER}: {e}; taking no disk");
+        Config::Off
+    })
+}
+
 /// Runs diskd, the pods' disks (ADR 0011), and starts it again when it
 /// ends.
 pub async fn run_diskd() {
@@ -154,5 +187,20 @@ mod tests {
         let args = feosd_args(Some(("2001:db8::1".parse().unwrap(), 64)));
         assert_eq!(args.last().unwrap(), "2001:db8::/64");
         assert_eq!(feosd_args(Some((prefix, 128))), FEOSD_ARGS);
+    }
+
+    #[test]
+    fn the_command_line_names_the_local_disks() {
+        assert_eq!(local_disks_config("console=ttyS0 quiet"), Config::Auto);
+        assert_eq!(
+            local_disks_config("console=ttyS0 feos.local-disks=off"),
+            Config::Off
+        );
+        assert_eq!(
+            local_disks_config("feos.local-disks=/dev/nvme1n1,/dev/nvme2n1 quiet"),
+            Config::Devices(vec!["/dev/nvme1n1".into(), "/dev/nvme2n1".into()])
+        );
+        // What is none of them takes no disk rather than all.
+        assert_eq!(local_disks_config("feos.local-disks=nvme1n1"), Config::Off);
     }
 }

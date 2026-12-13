@@ -3,9 +3,10 @@
 
 //! feos-host-init: PID 1 when FeOS is the node's operating system. It sets
 //! the machine up (mounts, the network, SR-IOV, the clock),
-//! takes Ctrl-Alt-Del and the power signals over, reaps orphans, and starts
-//! diskd and feosd and starts them again when they end, feosd with the pods'
-//! resolver's sockets, which it holds. It serves no API and logs to the
+//! takes Ctrl-Alt-Del and the power signals over, reaps orphans, mounts the
+//! node's local disks as places (ADR 0074), and starts diskd and feosd and
+//! starts them again when they end, feosd with the pods' resolver's
+//! sockets, which it holds. It serves no API and logs to the
 //! kernel's log.
 
 mod kmsg;
@@ -45,6 +46,7 @@ async fn main() {
     feos_utils::host::power::take_over_ctrl_alt_del();
     machine::take_over_power_signals();
     let pod_prefix = machine::set_up().await;
+    supervise::prepare_local_disks().await;
     tokio::spawn(supervise::run_diskd());
     let resolver = supervise::resolver_sockets();
     let http = supervise::http_listeners();
