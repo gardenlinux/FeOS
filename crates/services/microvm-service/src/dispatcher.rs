@@ -71,8 +71,19 @@ impl VmServiceDispatcher {
 
         info!("VmDispatcher: Running and waiting for commands and events.");
         loop {
+            // Events first. A command then finds every event recorded that
+            // was sent before it: a worker sends its VM's event before it
+            // answers, so the next call of its caller sees the change.
+            // Events cannot hold the commands up for long: each comes of a
+            // command, of a VMM that ended or of a guest that attached, and
+            // their senders wait on a bounded channel. Commands first, a
+            // steady stream of them, such as waiters asking for a VM's
+            // record, kept out the events that would end their waits.
             tokio::select! {
                 biased;
+                Some(event) = self.event_bus_rx_for_dispatcher.recv() => {
+                    self.handle_vm_event(event).await;
+                }
                 Some(cmd) = self.rx.recv() => {
                     let hypervisor = self.hypervisor.clone();
                     let event_bus_tx = self.event_bus_tx.clone();
@@ -86,6 +97,10 @@ impl VmServiceDispatcher {
                         Command::StartVm(req, responder) => {
                             handle_start_vm_command(&self.repository, req, responder, hypervisor, event_bus_tx, &self.healthcheck_cancel_bus, guests).await;
                         }
+                        // Here, not in a task: it sees every event sent
+                        // before it, and the records have one connection,
+                        // which reads in tasks would take ahead of the
+                        // events' writes.
                         Command::GetVm(req, responder) => {
                             handle_get_vm_command(&self.repository, req, responder, &guests).await;
                         }
@@ -123,9 +138,6 @@ impl VmServiceDispatcher {
                         }
                     }
                 },
-                Some(event) = self.event_bus_rx_for_dispatcher.recv() => {
-                    self.handle_vm_event(event).await;
-                }
                 else => {
                     info!("VmDispatcher: A channel closed, shutting down.");
                     break;
@@ -228,5 +240,153 @@ impl VmServiceDispatcher {
                 error!("DatabaseUpdate: Failed to decode VmStateChangedEvent for VM {vm_id}: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::{VmRecord, VmStatus};
+    use feos_proto::microvm::{GetVmRequest, VmConfig, VmInfo};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+    use uuid::Uuid;
+
+    /// A dispatcher on a database in memory, with the means to make VMs
+    /// in it: their records, as CreateVm saves them, and their events,
+    /// as their workers send them.
+    async fn dispatcher() -> (
+        VmServiceDispatcher,
+        mpsc::Sender<Command>,
+        VmRepository,
+        mpsc::Sender<VmEventWrapper>,
+    ) {
+        let (tx, rx) = mpsc::channel(32);
+        let dispatcher = VmServiceDispatcher::new(rx, "sqlite::memory:")
+            .await
+            .unwrap();
+        let repository = dispatcher.repository.clone();
+        let events = dispatcher.event_bus_tx.clone();
+        (dispatcher, tx, repository, events)
+    }
+
+    /// A VM's record as CreateVm saves it.
+    fn creating(vm_id: PodId) -> VmRecord {
+        VmRecord {
+            vm_id,
+            image_uuid: Uuid::nil(),
+            status: VmStatus {
+                state: VmState::Creating,
+                last_msg: "VM creation initiated".to_string(),
+                process_id: None,
+            },
+            config: VmConfig::default(),
+        }
+    }
+
+    /// The event of a VM's worker once its VMM is up.
+    async fn created(events: &mpsc::Sender<VmEventWrapper>, vm_id: PodId) {
+        crate::vmm::broadcast_state_change_event(
+            events,
+            &vm_id.to_string(),
+            "microvm-service",
+            VmStateChangedEvent {
+                new_state: VmState::Created as i32,
+                reason: "Hypervisor process started and VM configured".to_string(),
+            },
+            Some(1),
+        )
+        .await;
+    }
+
+    fn get_vm(vm_id: PodId) -> (Command, oneshot::Receiver<Result<VmInfo, VmServiceError>>) {
+        let (answer, answered) = oneshot::channel();
+        let request = GetVmRequest {
+            vm_id: vm_id.to_string(),
+        };
+        (Command::GetVm(request, answer), answered)
+    }
+
+    async fn state(tx: &mpsc::Sender<Command>, vm_id: PodId) -> VmState {
+        let (command, answered) = get_vm(vm_id);
+        tx.send(command).await.unwrap();
+        answered.await.unwrap().unwrap().state()
+    }
+
+    /// A command finds every event recorded that was sent before it: the
+    /// next call of a worker's caller finds what the worker's call changed.
+    #[tokio::test]
+    async fn a_command_finds_the_events_sent_before_it_recorded() {
+        let (dispatcher, tx, repository, events) = dispatcher().await;
+        let vm_id = PodId::mint();
+        repository.save_vm(&creating(vm_id)).await.unwrap();
+        // Both wait when the dispatcher starts, the event sent first.
+        created(&events, vm_id).await;
+        let (command, answered) = get_vm(vm_id);
+        tx.send(command).await.unwrap();
+        tokio::spawn(dispatcher.run());
+        let info = answered.await.unwrap().unwrap();
+        assert_eq!(info.state(), VmState::Created);
+    }
+
+    /// The VMs' events are recorded while their waiters keep asking for
+    /// their records, each again as soon as it has its answer, as many
+    /// waiting bring-ups did: commands do not keep the dispatcher from the
+    /// events that end them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn events_are_recorded_while_gets_keep_coming() {
+        const VMS: usize = 200;
+        let (dispatcher, tx, repository, events) = dispatcher().await;
+        let vms: Vec<PodId> = (0..VMS).map(|_| PodId::mint()).collect();
+        for &vm_id in &vms {
+            repository.save_vm(&creating(vm_id)).await.unwrap();
+        }
+        tokio::spawn(dispatcher.run());
+
+        let gets = Arc::new(AtomicUsize::new(0));
+        let waiters: Vec<_> = vms
+            .iter()
+            .map(|&vm_id| {
+                let (tx, gets) = (tx.clone(), gets.clone());
+                tokio::spawn(async move {
+                    loop {
+                        gets.fetch_add(1, Ordering::Relaxed);
+                        if state(&tx, vm_id).await == VmState::Created {
+                            return Instant::now();
+                        }
+                    }
+                })
+            })
+            .collect();
+        // The VMs are created once their waiters keep the dispatcher busy.
+        while gets.load(Ordering::Relaxed) < 5 * VMS {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let sent = Instant::now();
+        for &vm_id in &vms {
+            let events = events.clone();
+            tokio::spawn(async move { created(&events, vm_id).await });
+        }
+
+        let waited = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut last = sent;
+            for waiter in waiters {
+                last = last.max(waiter.await.unwrap());
+            }
+            last - sent
+        })
+        .await;
+        let mut recorded = 0;
+        for &vm_id in &vms {
+            let record = repository.get_vm(vm_id).await.unwrap().unwrap();
+            recorded += usize::from(record.status.state == VmState::Created);
+        }
+        let gets = gets.load(Ordering::Relaxed);
+        eprintln!("{VMS} VMs: {recorded} created, the last wait ended {waited:?} after the events were sent, {gets} gets");
+        assert!(
+            waited.is_ok(),
+            "{recorded} of {VMS} VMs created within 10 s of their events, with {gets} gets"
+        );
     }
 }
