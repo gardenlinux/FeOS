@@ -76,7 +76,10 @@ next to its own guest; it comes into FeOS here.
 - The top is one sparse file per pod. Writes go there and nowhere else.
   A discard writes zeroes and never punches a hole, since a hole means
   "read the layer below"; the write path stays a plain write, and a seal
-  finds what changed from the file's allocation.
+  finds what changed from the file's allocation. Since a hole is a whole
+  block of the file's filesystem and the device's sectors are smaller, a
+  write that covers a block of the top in part fills the rest of it from
+  the layers below first, so that the top holds only whole blocks.
 - The node's cache holds raw chunks, so that reads need no
   decompression; the object store holds them compressed. The cache's
   budget, enforced by diskd, holds chunks that can be fetched again. The

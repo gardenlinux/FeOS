@@ -79,7 +79,17 @@ top      a sparse file: what the pod wrote since
   top's extents. A device keeps its top open, and tells the cache which
   chunks it read once a second, or every 64 chunks.
   Writes go to the top. Discards and write-zeroes write zeroes into the
-  top.
+  top. The top's holes are as large as its filesystem's blocks, at least
+  4 KiB, and a write that covers such a block in part, in 512-byte
+  sectors, would allocate all of it, the rest zeros: so a block the top
+  does not hold yet is filled first from what a read returns (the chain,
+  fetched if need be), and written whole with the write's part over it.
+  A write that fills holds the blocks it touches alone, in the order the
+  writes came, so that no other write into them is lost to the fill;
+  writes of whole blocks pay nothing for it, and reads hold nothing,
+  since a block of the top is a hole until one write puts all of it. A
+  discard or write-zeroes that covers a block in part leaves the rest of
+  it as it was.
 - Layers are cut into 64 KiB chunks (memory layers into 256 KiB ones),
   content-addressed with blake3 and stored once. A layer's manifest is a
   binary table with, per chunk, data, zero or absent (read the layer
