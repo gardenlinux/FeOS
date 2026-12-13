@@ -9,7 +9,8 @@ disk's top, its volumes, its VM directory with the memory a suspend
 writes. feosd picks the place at the pod's create, the one with the
 fewest pods among those with room, and the pod keeps it for its life;
 a restore picks again. What all pods share, the cache of chunks, is
-spread over the places by the chunks' hashes. A node without local
+spread over the places by the chunks' hashes, except chunks not yet in
+the object store, which are on their disks' places. A node without local
 disks has one place, `/var/lib/feos` as today. The same step does this
 wherever feosd runs: in the feos-node pod on Kubernetes, under FeRun
 and under the Kubernetes control plane alike, under systemd, and under
@@ -55,13 +56,18 @@ to syscalls first, beside the guest's `mke2fs`.
   Kubernetes, and by a unit of its own before diskd and feosd under
   systemd. It is idempotent: a disk that is mounted stays, a disk that
   is FeOS's is mounted, an empty one is formatted first.
-- **Only empty disks.** A disk is taken when it is a whole NVMe
-  namespace, not the root disk, not mounted, with no holders and no
-  partitions, and its first and last MiB read as zeros. Anything else,
-  a partition table, a filesystem, an LVM or LUKS header, any byte that
-  is not zero, is left alone and logged. An operator can name the disks
-  or directories instead, or turn the step off; a disk the operating
-  system has already set up is used only when named.
+- **Only empty disks.** A disk is taken when it is a whole local NVMe
+  namespace, not a network volume (an EBS volume is NVMe too, and a
+  blank one may be a volume a driver is about to format), not the root
+  disk, not mounted or held anywhere, with no partitions, and its first
+  and last MiB read as zeros, or, on a cloud's instance store, which
+  reads as noise when it is new, as noise: every sector of them noise
+  or zeros, and no header in them. Anything else, a partition table, a
+  filesystem, an LVM or LUKS header, any byte that is not zero, is left
+  alone and logged. An operator can name the disks instead, which still
+  must be empty or FeOS's, or turn the step off. A disk the operating
+  system set up is never taken: such a node keeps its one place until
+  its setup leaves the disks empty.
 - **Known by label, not by name.** Each disk FeOS formats gets the
   label `feos-<n>`, and is found by it at every later start. Device
   names change between boots; the label stays with the disk.
@@ -80,18 +86,23 @@ to syscalls first, beside the guest's `mke2fs`.
   `/var/lib/feos`. A node without local disks, or with the step off,
   has one place: `/var/lib/feos` itself.
 - **A pod on one place.** At a create feosd picks the place: among the
-  places with room (a share of the filesystem free, set by the node)
-  and no errors, the one with the fewest pods, then the most free.
-  The pod's top, its volumes' disks and its VM directory are on that
-  place, and the pod keeps it until it is deleted. The place is in the
+  places with room (a share of the filesystem free, set by the node,
+  and the pod's disk above it if it has a size of its own) and no
+  errors, the one with the fewest pods, then the most free.
+  The pod's top, the disks of volumes made for it and its VM directory
+  are on that place, and the pod keeps it until it is deleted; a volume
+  keeps the place it was made on. The place is in the
   pod's record and in diskd's row of each of its disks, so that a
   restart of either finds them. A restore, from the node's snapshot or
   the object store, picks again; nothing moves a running pod.
 - **The cache spread by hash.** diskd's chunk cache keeps one budget
-  and one order of use, and stores each chunk on the place its hash
-  names: a chunk's hash decides its place as it decides its
-  directory. A place that leaves takes its share of the cache with it;
-  its chunks are fetched again.
+  and one order of use, and stores each chunk that is in the object
+  store on the place its hash names: a chunk's hash decides its place
+  as it decides its directory. A place that leaves takes its share of
+  the cache with it; its chunks are fetched again. A chunk not yet in
+  the object store (a hibernation, a bake or an import on its way) is
+  the node's only copy, and is on the place of each disk whose layer
+  it is, so that a lost disk loses only its own pods' data.
 - **A place that fails.** A place whose IO fails takes no new pods.
   Its pods fail as a node's pods fail when their disk fails; their
   control plane replaces or restores them elsewhere. The other places
@@ -108,7 +119,11 @@ step mounts with bidirectional propagation into `/var/lib/feos`, and
 diskd and feosd see those mounts. The mounts stay when the pod ends,
 so a new feos-node pod, of a rollout or a restart, finds them mounted.
 FeRun's and the Kubernetes control plane's manifests for feos-node
-get the same change.
+get the same change. Bidirectional propagation needs the host's
+`/var/lib/feos` on a shared mount, which systemd makes the default. A
+`prepare` whose mounts would not reach the host, in a manifest without
+the change, takes no disk, says so, and keeps the places mounted
+already: the node runs on as before.
 
 ## Alternatives considered
 
@@ -142,8 +157,10 @@ get the same change.
   pods on a local place: before it, the node's pods are stopped or
   restored elsewhere.
 - Nodes report their places, their size and their free space in their
-  inventory, so that an operator and a control plane see them; neither
-  control plane books disk space yet.
+  inventory. FeRun books a pod's disk against its node's disk space:
+  the node's free space is what one pod can get, the free space of its
+  place with the most, not the sum over its places. The Kubernetes
+  control plane books memory alone.
 - The node gains one userspace tool and a package dependency.
 
 ## Open questions
@@ -154,4 +171,9 @@ get the same change.
 ## History
 
 - 2026-12-13: proposed after the second run of Test 2 found the root
-  volume to be the node's limit.
+  volume to be the node's limit. Corrected the same day as it was
+  built: named directories dropped (a disk the operating system set up
+  is never taken), network volumes excluded, an instance store that
+  reads as noise taken as empty, the cache's chunks not yet
+  uploaded kept on their disk's place, FeRun's booking of disk space
+  stated.
