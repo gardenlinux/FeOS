@@ -872,8 +872,16 @@ mod tests {
             .await;
             assert!(chain.contains("BEGIN CERTIFICATE"));
         }
-        // The one before is closed.
-        assert!(UnixStream::connect(&a).is_err());
+        // The one before is closed: its task is aborted, which ends it at
+        // its next poll, so the listener goes soon after, not at once.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while UnixStream::connect(&a).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the listener before is still open"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         // A new feosd hears which one the process holds.
         pod.feosd.hello(&[], None);
         assert_eq!(pod.feosd.recv()["op"], "ready");
