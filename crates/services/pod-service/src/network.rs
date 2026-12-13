@@ -279,10 +279,44 @@ fn has_network(info: &PodInfo) -> bool {
     info.spec.as_ref().is_some_and(crate::spec::has_network)
 }
 
+/// The addresses the other pods hold, which a new pod's must not be
+/// ([`taken`], [`Network::hand_out`]).
+pub struct Taken {
+    ipv6: HashSet<Ipv6Addr>,
+    ipv4: HashSet<Ipv4Addr>,
+}
+
+/// The addresses that `pods`, the others, hold, read where they are: no
+/// pod's record is copied and nothing is allocated for a pod, so that a
+/// caller may read them under the pods' lock, in its one look at them,
+/// however many pods there are and however busy the allocator is. An
+/// error if one of them has the TAP device the pod `pod_id` would get.
+pub fn taken<'a>(pods: impl Iterator<Item = &'a PodInfo>, pod_id: &str) -> Result<Taken, Status> {
+    let pods = pods.filter(|pod| has_network(pod));
+    let room = pods.size_hint().1.unwrap_or_default();
+    let mut taken = Taken {
+        ipv6: HashSet::with_capacity(room),
+        ipv4: HashSet::with_capacity(room),
+    };
+    for pod in pods {
+        if feos_utils::pod_id::same_tap(&pod.pod_id, pod_id) {
+            return Err(Status::already_exists(format!(
+                "pod {} has the TAP device {} already: the first 8 digits of a pod's ID tell it",
+                pod.pod_id,
+                tap_name(pod_id)
+            )));
+        }
+        taken.ipv6.extend(pod.ipv6_address.parse::<Ipv6Addr>());
+        taken.ipv4.extend(pod.ipv4_address.parse::<Ipv4Addr>());
+    }
+    Ok(taken)
+}
+
 /// What [`Network::allocate`] and [`Network::apply`] read of a pod's
 /// record: its ID, its addresses and its spec's network. A copy of it,
-/// rather than of the whole record, is what they are given of every pod,
-/// which is made under the pods' lock.
+/// rather than of the whole record, is what `apply` is given of every
+/// pod, which is made under the pods' lock; the picks under `records`
+/// read the records where they are ([`taken`]).
 pub fn view(info: &PodInfo) -> PodInfo {
     PodInfo {
         pod_id: info.pod_id.clone(),
@@ -1084,23 +1118,26 @@ impl Network {
         pods: impl Iterator<Item = &'a PodInfo>,
         info: &mut PodInfo,
     ) -> Result<(), Status> {
+        self.parts()?;
+        let taken = taken(pods, &info.pod_id)?;
+        self.hand_out(&taken, info)
+    }
+
+    /// Gives a new pod its addresses as [`Network::allocate`] does, none of
+    /// those `taken` holds: the others', read before.
+    pub fn hand_out(&self, taken: &Taken, info: &mut PodInfo) -> Result<(), Status> {
         let parts = self.parts()?;
-        let tap = tap_name(&info.pod_id);
-        let mut ipv6 = HashSet::new();
-        let mut ipv4 = HashSet::new();
-        for pod in pods.filter(|pod| has_network(pod)) {
-            if tap_name(&pod.pod_id) == tap {
-                return Err(Status::already_exists(format!(
-                    "pod {} has the TAP device {tap} already: the first 8 digits of a pod's ID tell it",
-                    pod.pod_id
-                )));
-            }
-            ipv6.extend(pod.ipv6_address.parse::<Ipv6Addr>());
-            ipv4.extend(pod.ipv4_address.parse::<Ipv4Addr>());
-        }
         let exhausted = |e: io::Error| Status::resource_exhausted(format!("no address: {e}"));
-        info.ipv6_address = parts.ipv6.allocate(&ipv6).map_err(exhausted)?.to_string();
-        info.ipv4_address = parts.ipv4.allocate(&ipv4).map_err(exhausted)?.to_string();
+        info.ipv6_address = parts
+            .ipv6
+            .allocate(&taken.ipv6)
+            .map_err(exhausted)?
+            .to_string();
+        info.ipv4_address = parts
+            .ipv4
+            .allocate(&taken.ipv4)
+            .map_err(exhausted)?
+            .to_string();
         Ok(())
     }
 

@@ -229,9 +229,10 @@ struct Inner {
     /// Held while the record of a stop is written or removed.
     stop_record: tokio::sync::Mutex<()>,
     /// Held while a pod's place and addresses are picked, one pod at a
-    /// time, off the pods' lock: each counts the pods picked before it,
-    /// those still being kept too (`adding`). What was picked is kept
-    /// after it is let go of, with what was picked meanwhile.
+    /// time, from one look at the pods under their lock that copies none
+    /// of them: each counts the pods picked before it, those still being
+    /// kept too (`adding`). What was picked is kept after it is let go
+    /// of, with what was picked meanwhile.
     records: tokio::sync::Mutex<()>,
     /// The pods whose place or addresses were picked under `records` and
     /// are being kept, by ID: new ones, not yet among `pods`, and those
@@ -396,6 +397,55 @@ async fn delete_joined(mut outcome: DeleteOutcome) -> Result<(), Status> {
         Ok(outcome) => outcome.clone().unwrap_or(Ok(())),
         Err(_) => Err(Status::internal("the delete ended without an outcome")),
     }
+}
+
+/// The pods on each place, by its name, that hold something there: all but
+/// the hibernated ones, whose disks are in the object store; those being
+/// added count where they go (`Pods::pods_per_place`). Counted where the
+/// places are named, a name allocated for each place, not for each pod.
+fn per_place(
+    pods: &HashMap<String, Pod>,
+    adding: &HashMap<String, Adding>,
+) -> HashMap<String, usize> {
+    let held = pods
+        .values()
+        .map(|pod| &pod.info)
+        .filter(|info| info.state() != PodState::Hibernated)
+        .map(|info| info.place.as_str());
+    let coming = adding
+        .iter()
+        .filter(|(pod_id, adding)| {
+            !pods.contains_key(pod_id.as_str()) && adding.picked.state() != PodState::Hibernated
+        })
+        .map(|(_, adding)| adding.picked.place.as_str());
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for place in held.chain(coming) {
+        *counts
+            .entry(feos_utils::places::name_of(place))
+            .or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(name, count)| (name.to_string(), count))
+        .collect()
+}
+
+/// The addresses held by the pods other than `pod_id`, among `pods` and
+/// those being added, read where they are (`network::taken`).
+fn others_taken(
+    pods: &HashMap<String, Pod>,
+    adding: &HashMap<String, Adding>,
+    pod_id: &str,
+) -> Result<crate::network::Taken, Status> {
+    let held = pods
+        .values()
+        .map(|pod| &pod.info)
+        .filter(|info| info.pod_id != pod_id);
+    let added = adding
+        .iter()
+        .filter(|(id, _)| *id != pod_id)
+        .map(|(_, adding)| &adding.picked);
+    crate::network::taken(held.chain(added), pod_id)
 }
 
 /// A pod's record as the API shows it while it is being deleted.
@@ -737,7 +787,7 @@ impl Pods {
         let pods = self.clone();
         tokio::spawn(async move {
             let pod_id = info.pod_id.clone();
-            let records = loop {
+            let (records, counts, taken) = loop {
                 let records = pods.inner.records.lock().await;
                 // A delete that came after the create's wait for the last one.
                 if pods.deleting().contains_key(&pod_id) {
@@ -745,31 +795,48 @@ impl Pods {
                         "pod {pod_id} is being deleted: create it again once it is gone"
                     )));
                 }
-                // Another create of the pod that is being kept ends first.
-                let ended = {
+                // One look at the pods, under their lock: another create of
+                // the pod, kept or being kept, or else what the picks read,
+                // the pods on each place and the addresses taken, where they
+                // are. Picks one after another under records are as quick as
+                // that look, which allocates nothing for a pod: feosd's
+                // allocator, musl's, has one lock for all its threads, and
+                // on a busy node every allocation may wait for it.
+                let looked = {
                     let all = pods.pods();
                     if let Some(existing) = all.get(&pod_id) {
                         return Ok(Err(existing.info.clone()));
                     }
-                    pods.adding()
-                        .get(&pod_id)
-                        .map(|adding| adding.ended.clone())
+                    let adding = pods.adding();
+                    match adding.get(&pod_id) {
+                        Some(adding) => Err(adding.ended.clone()),
+                        None => Ok((
+                            place.then(|| per_place(&all, &adding)),
+                            addresses.then(|| others_taken(&all, &adding, &pod_id)),
+                        )),
+                    }
                 };
-                let Some(mut ended) = ended else {
-                    break records;
-                };
-                drop(records);
-                let _ = ended.changed().await;
+                match looked {
+                    Ok((counts, taken)) => break (records, counts, taken),
+                    // Another create of the pod that is being kept ends first.
+                    Err(mut ended) => {
+                        drop(records);
+                        let _ = ended.changed().await;
+                    }
+                }
             };
-            if place {
-                info.place = pods.pick_place(&info).await?;
+            // What the look read holds until records is let go of: the
+            // picks are made under it, and what goes meanwhile, a deleted
+            // pod or one that hibernates, only frees room and addresses.
+            if let Some(counts) = counts {
+                info.place = pods.pick_place_of(counts, &info).await?;
             }
-            let first = match addresses {
-                true => {
-                    info = pods.allocate(info).await?;
+            let first = match taken {
+                Some(taken) => {
+                    pods.inner.network.hand_out(&taken?, &mut info)?;
                     pods.inner.network.address_files()
                 }
-                false => Vec::new(),
+                None => Vec::new(),
             };
             let ended = pods.picked(&info);
             let kept = pods.inner.store.save_with(&info, first);
@@ -798,31 +865,17 @@ impl Pods {
         .unwrap_or_else(|e| Err(Status::internal(format!("the pod's adding ended: {e}"))))
     }
 
-    /// Hands out the pod's addresses, on the blocking pool, in memory: the
-    /// caller keeps them with its record. The caller holds `records`.
-    async fn allocate(&self, mut info: PodInfo) -> Result<PodInfo, Status> {
-        let others: Vec<PodInfo> = {
+    /// Hands out the pod's addresses, in memory: the caller keeps them with
+    /// its record. The others' are read under the pods' lock where they
+    /// are (`others_taken`). The caller holds `records`.
+    fn allocate(&self, mut info: PodInfo) -> Result<PodInfo, Status> {
+        let taken = {
             let all = self.pods();
             let adding = self.adding();
-            let pods = all
-                .values()
-                .filter(|pod| pod.info.pod_id != info.pod_id)
-                .map(|pod| crate::network::view(&pod.info));
-            let added = adding
-                .iter()
-                .filter(|(pod_id, _)| **pod_id != info.pod_id)
-                .map(|(_, adding)| adding.picked.clone());
-            pods.chain(added).collect()
+            others_taken(&all, &adding, &info.pod_id)?
         };
-        let pods = self.clone();
-        tokio::task::spawn_blocking(move || {
-            pods.inner
-                .network
-                .allocate(others.iter(), &mut info)
-                .map(|()| info)
-        })
-        .await
-        .unwrap_or_else(|e| Err(Status::internal(format!("hand out addresses: {e}"))))
+        self.inner.network.hand_out(&taken, &mut info)?;
+        Ok(info)
     }
 
     /// Frees the pod's IPv4 address, and keeps that.
@@ -2120,7 +2173,7 @@ impl Pods {
             if !unplaced(&info) {
                 return Ok(());
             }
-            let info = pods.allocate(info).await?;
+            let info = pods.allocate(info)?;
             let ended = pods.picked(&info);
             let kept = pods
                 .inner
@@ -3091,33 +3144,25 @@ impl Pods {
     /// but the hibernated ones, whose disks are in the object store.
     /// Those being added count where they go.
     fn pods_per_place(&self) -> HashMap<String, usize> {
-        let mut counts = HashMap::new();
         let pods = self.pods();
-        let held = pods
-            .values()
-            .map(|pod| &pod.info)
-            .filter(|info| info.state() != PodState::Hibernated)
-            .map(|info| info.place.as_str());
         let adding = self.adding();
-        let coming = adding
-            .iter()
-            .filter(|(pod_id, adding)| {
-                !pods.contains_key(pod_id.as_str()) && adding.picked.state() != PodState::Hibernated
-            })
-            .map(|(_, adding)| adding.picked.place.as_str());
-        for place in held.chain(coming) {
-            *counts
-                .entry(feos_utils::places::name_of(place).to_string())
-                .or_default() += 1;
-        }
-        counts
+        per_place(&pods, &adding)
     }
 
     /// Picks the place of a pod that comes onto the node (ADR 0074), on the
     /// blocking pool. The caller holds `records`, so that the pods it
     /// counts are the ones the picks before it added, kept or being kept.
     async fn pick_place(&self, info: &PodInfo) -> Result<String, Status> {
-        let counts = self.pods_per_place();
+        self.pick_place_of(self.pods_per_place(), info).await
+    }
+
+    /// Picks the place as `pick_place` does, given the pods on each place,
+    /// counted under `records`, which the caller holds.
+    async fn pick_place_of(
+        &self,
+        counts: HashMap<String, usize>,
+        info: &PodInfo,
+    ) -> Result<String, Status> {
         let places = self.inner.places.clone();
         // A disk of its own size must fit its place (ADR 0074).
         let need = u64::from(bake::disk_gib(info)) << 30;
@@ -5485,17 +5530,24 @@ mod tests {
 
     /// Times creates' add() as CreatePod runs it, with addresses and a
     /// place of six, one at a time and 50 at once, with so many pods on
-    /// the node: what each waits until it is kept, and all of them. The
-    /// records and the addresses are kept below `TMPDIR`, on a disk for
-    /// its fsyncs: `TMPDIR=<a directory on a disk> <the test binary>
-    /// --ignored --nocapture creates_at_once_are_timed`.
+    /// the node: what each waits until it is kept, and all of them; on an
+    /// idle allocator and on a busy one, which four threads keep busy, as
+    /// feosd's others do on a node with creates and deletes at 15 a
+    /// second. The records and the addresses are kept below `TMPDIR`, on a
+    /// disk for its fsyncs. Built for musl, whose allocator feosd has, one
+    /// lock for all threads: `cargo test --release --target
+    /// x86_64-unknown-linux-musl -p pod-service --lib --no-run`, then
+    /// `TMPDIR=<a directory on a disk> <the test binary> --ignored
+    /// --nocapture creates_at_once_are_timed`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn creates_at_once_are_timed() {
         const ONE_BY_ONE: usize = 21;
         const AT_ONCE: usize = 50;
+        const BUSY: usize = 4;
         let ms = |time: std::time::Duration| time.as_secs_f64() * 1000.0;
-        for n in [0, 900, 1800] {
+        for (n, busy) in [0, 900, 1800].into_iter().flat_map(|n| [(n, 0), (n, BUSY)]) {
+            let busy = Busy::start(busy);
             let dir = tempfile::tempdir().unwrap();
             let mut listed = String::new();
             for i in 0..6 {
@@ -5552,14 +5604,55 @@ mod tests {
             let kept = pods.inner.store.load().unwrap();
             assert_eq!(kept.len(), ONE_BY_ONE + AT_ONCE, "each is kept");
             println!(
-                "{n} pods: one at a time {:.2} ms, at most {:.2} ms; {AT_ONCE} at once in \
-                 {:.1} ms, each {:.1} ms, at most {:.1} ms (medians)",
+                "{n} pods, {} threads allocating: one at a time {:.2} ms, at most {:.2} ms; \
+                 {AT_ONCE} at once in {:.1} ms, each {:.1} ms, at most {:.1} ms (medians)",
+                busy.threads.len(),
                 median(one.clone()),
                 ms(*one.iter().max().unwrap()),
                 ms(all),
                 median(each.clone()),
                 ms(*each.iter().max().unwrap()),
             );
+        }
+    }
+
+    /// Threads that keep the allocator busy until dropped.
+    struct Busy {
+        stop: Arc<AtomicBool>,
+        threads: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl Busy {
+        fn start(threads: usize) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let threads = (0..threads)
+                .map(|t| {
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        let mut kept = std::collections::VecDeque::new();
+                        let mut i = 0usize;
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            kept.push_back(
+                                (0..64).map(|j| format!("{t}-{i}-{j}")).collect::<Vec<_>>(),
+                            );
+                            if kept.len() > 64 {
+                                kept.pop_front();
+                            }
+                            i += 1;
+                        }
+                    })
+                })
+                .collect();
+            Self { stop, threads }
+        }
+    }
+
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            for thread in self.threads.drain(..) {
+                let _ = thread.join();
+            }
         }
     }
 

@@ -134,6 +134,21 @@ pub fn tap_name(pod_id: &str) -> String {
     }
 }
 
+/// Whether the pods `a` and `b` get TAP devices of the same name
+/// ([`tap_name`]), told without making the names: for a look over every
+/// pod on the node that allocates nothing.
+pub fn same_tap(a: &str, b: &str) -> bool {
+    match (is_short(a), is_short(b)) {
+        (true, true) => a == b,
+        (false, false) => {
+            let hex_a = a.chars().filter(|c| *c != '-').take(8);
+            hex_a.eq(b.chars().filter(|c| *c != '-').take(8))
+        }
+        // 15 characters against at most 12.
+        _ => false,
+    }
+}
+
 /// The guest's MAC address, locally administered and stable for the pod:
 /// `06:00` and the first four bytes of the SHA-256 of a short ID; for any
 /// other ID, of the 8 hex digits of its TAP device's name, as before short
@@ -292,6 +307,27 @@ mod tests {
         // Locally administered, unicast.
         assert_eq!(mac(id)[0] & 0b11, 0b10);
         assert_ne!(mac(id), mac("k7m2q9x4c1c"));
+    }
+
+    #[test]
+    fn same_tap_tells_what_the_names_tell() {
+        let short = mint();
+        let ids = [
+            UUID,
+            "8d99e180-0000-4000-8000-000000000000",
+            "8D99E180-1694-4d94-a42e-097769b89510",
+            "11111111-2222-3333-4444-555555555555",
+            "8d99e18",
+            "8-d-99e180",
+            "k7m2q9x4c1b",
+            "k7m2q9x4c1c",
+            short.as_str(),
+        ];
+        for a in ids {
+            for b in ids {
+                assert_eq!(same_tap(a, b), tap_name(a) == tap_name(b), "{a} {b}");
+            }
+        }
     }
 
     #[test]
