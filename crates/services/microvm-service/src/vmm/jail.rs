@@ -28,6 +28,7 @@ use nix::mount::{mount, umount2, MntFlags, MsFlags};
 use nix::sys::stat::{mknod, Mode, SFlag};
 use nix::unistd::{chown, Gid, Uid};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
@@ -35,7 +36,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// The first VM's user and group ID.
 const UID_BASE: u32 = 1_000_000;
@@ -499,16 +500,96 @@ impl Manifest {
     }
 }
 
-/// The lowest user ID no other jail has, on any of the node's places. The
-/// caller serializes allocations.
-pub fn allocate_uid() -> io::Result<u32> {
-    let mut taken = Vec::new();
-    for base in crate::all_vms_dirs() {
+/// The jails' user IDs. A jail has its ID from its creation until its
+/// manifest is removed (`release`), which is only once its Firecracker
+/// ended. The first allocation reads every jail's manifest, on all of the
+/// node's places, as one after a start of feosd has to: the jails of the
+/// VMs that run on keep their IDs. From then on the IDs are kept here, and
+/// an allocation reads no directory. Taken on the blocking pool only: the
+/// first allocation reads under the lock.
+#[derive(Default)]
+pub struct Uids {
+    /// None until the first allocation.
+    free: Mutex<Option<Free>>,
+}
+
+impl Uids {
+    /// The lowest user ID no jail has, the jail's from now on.
+    pub fn allocate(&self) -> io::Result<u32> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if free.is_none() {
+            *free = Some(Free::but(&taken(&crate::all_vms_dirs())?));
+        }
+        free.as_mut()
+            .and_then(Free::take)
+            .ok_or_else(|| io::Error::other("no user ID left"))
+    }
+
+    /// Gives back the ID of a jail whose manifest is gone, or that never
+    /// had one. Before the first allocation nothing is kept: that reads
+    /// the manifests there are then.
+    pub fn give_back(&self, uid: u32) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(free) = free.as_mut() {
+            free.give_back(uid);
+        }
+    }
+}
+
+/// The user IDs from `UID_BASE` on that no jail has, as ranges
+/// `first..end` by their first.
+#[derive(Debug, PartialEq)]
+struct Free(BTreeMap<u32, u32>);
+
+impl Free {
+    /// Every ID but `taken`.
+    fn but(taken: &BTreeSet<u32>) -> Self {
+        let mut free = BTreeMap::new();
+        let mut first = UID_BASE;
+        for &uid in taken.range(UID_BASE..) {
+            if uid > first {
+                free.insert(first, uid);
+            }
+            first = uid.saturating_add(1);
+        }
+        if first < u32::MAX {
+            free.insert(first, u32::MAX);
+        }
+        Self(free)
+    }
+
+    /// The lowest free ID, taken.
+    fn take(&mut self) -> Option<u32> {
+        let (first, end) = self.0.pop_first()?;
+        if first + 1 < end {
+            self.0.insert(first + 1, end);
+        }
+        Some(first)
+    }
+
+    /// Frees `uid`, unless it is free.
+    fn give_back(&mut self, uid: u32) {
+        let free = self
+            .0
+            .range(..=uid)
+            .next_back()
+            .is_some_and(|(_, &end)| uid < end);
+        if (UID_BASE..u32::MAX).contains(&uid) && !free {
+            self.0.insert(uid, uid + 1);
+        }
+    }
+}
+
+/// The user IDs of the jails in the chroot bases `bases`, as their
+/// manifests have them.
+fn taken(bases: &[PathBuf]) -> io::Result<BTreeSet<u32>> {
+    let mut taken = BTreeSet::new();
+    for base in bases {
         match fs::read_dir(base.join(crate::FIRECRACKER_BIN)) {
             Ok(entries) => {
                 for entry in entries.flatten() {
                     if let Ok(manifest) = Manifest::read(&entry.path().join(MANIFEST)) {
-                        taken.push(manifest.uid);
+                        taken.insert(manifest.uid);
                     }
                 }
             }
@@ -516,9 +597,7 @@ pub fn allocate_uid() -> io::Result<u32> {
             Err(e) => return Err(e),
         }
     }
-    (UID_BASE..u32::MAX)
-        .find(|uid| !taken.contains(uid))
-        .ok_or_else(|| io::Error::other("no user ID left"))
+    Ok(taken)
 }
 
 /// Gives the VM's user a file it creates in, such as the snapshot directory.
@@ -562,19 +641,19 @@ pub fn prepare(vm_id: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Undoes what `prepare` and the jailer did outside the jail, for a VM
-/// that is gone.
-pub fn release(vm_id: &str) {
+/// Undoes what `prepare` and the jailer did outside the jail `jail`, for a
+/// VM that is gone, and removes its manifest. Returns the jail's user ID
+/// if this removed the manifest: no jail has it any more.
+pub fn release(vm_id: &str, jail: &Path) -> Option<u32> {
     match fs::remove_dir(cgroup(vm_id)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
             warn!("Jail ({vm_id}): Failed to remove its cgroup: {e}")
         }
         _ => {}
     }
-    let Ok(manifest) = Manifest::load(vm_id) else {
-        return;
-    };
-    let root = vm_dir(vm_id);
+    let path = jail.join(MANIFEST);
+    let manifest = Manifest::read(&path).ok()?;
+    let root = jail.join("root");
     for link in &manifest.links {
         if let Err(e) = unlink(&root.join(&link.name)) {
             warn!("Jail ({vm_id}): Failed to remove {}: {e}", link.name);
@@ -583,6 +662,15 @@ pub fn release(vm_id: &str) {
     for name in &manifest.created_taps {
         if let Err(e) = tap::delete(name) {
             warn!("Jail ({vm_id}): Failed to delete TAP device {name}: {e}");
+        }
+    }
+    // Of two releases at once, one removes it.
+    match fs::remove_file(&path) {
+        Ok(()) => Some(manifest.uid),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            warn!("Jail ({vm_id}): Failed to remove its manifest: {e}");
+            None
         }
     }
 }
@@ -857,6 +945,68 @@ mod tests {
         };
         fresh.write(&path).unwrap();
         assert_eq!(Manifest::read(&path).unwrap(), fresh);
+    }
+
+    #[test]
+    fn the_lowest_free_id_is_taken_and_one_given_back_is_free_once() {
+        let taken = BTreeSet::from([UID_BASE, UID_BASE + 2, 7]);
+        let mut free = Free::but(&taken);
+        assert_eq!(free.take(), Some(UID_BASE + 1));
+        assert_eq!(free.take(), Some(UID_BASE + 3));
+        free.give_back(UID_BASE + 2);
+        // Twice, as two releases of one jail might: still once.
+        free.give_back(UID_BASE + 1);
+        free.give_back(UID_BASE + 1);
+        // Free already, and no jail's.
+        free.give_back(UID_BASE + 9);
+        free.give_back(7);
+        free.give_back(u32::MAX);
+        let next: Vec<u32> = std::iter::from_fn(|| free.take()).take(5).collect();
+        assert_eq!(
+            next,
+            [1, 2, 4, 5, 6].map(|n| UID_BASE + n),
+            "each ID once, the lowest first"
+        );
+
+        // The last ID is u32::MAX - 1, as before.
+        let mut free = Free::but(&BTreeSet::from([u32::MAX]));
+        assert_eq!(free.0.pop_last(), Some((UID_BASE, u32::MAX)));
+        free.0.insert(u32::MAX - 2, u32::MAX);
+        assert_eq!(free.take(), Some(u32::MAX - 2));
+        assert_eq!(free.take(), Some(u32::MAX - 1));
+        assert_eq!(free.take(), None);
+    }
+
+    /// After a start of feosd: the IDs of the jails there are, whose VMs
+    /// may run on, are not handed out again.
+    #[test]
+    fn the_jails_there_are_keep_their_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("vms");
+        for (id, uid) in [("a", UID_BASE), ("b", UID_BASE + 1), ("c", UID_BASE + 3)] {
+            let jail = base.join(crate::FIRECRACKER_BIN).join(id);
+            fs::create_dir_all(&jail).unwrap();
+            Manifest {
+                uid,
+                ..Default::default()
+            }
+            .write(&jail.join(MANIFEST))
+            .unwrap();
+        }
+        // One whose create did not get as far as its manifest.
+        fs::create_dir_all(base.join(crate::FIRECRACKER_BIN).join("d")).unwrap();
+        let bases = [base.clone(), dir.path().join("a place without VMs")];
+        let mut free = Free::but(&taken(&bases).unwrap());
+        assert_eq!(free.take(), Some(UID_BASE + 2));
+        assert_eq!(free.take(), Some(UID_BASE + 4));
+
+        // Released, its manifest is gone: its ID is free again, once.
+        let jail = base.join(crate::FIRECRACKER_BIN).join("b");
+        assert_eq!(release("b", &jail), Some(UID_BASE + 1));
+        assert_eq!(release("b", &jail), None);
+        let mut free = Free::but(&taken(&bases).unwrap());
+        assert_eq!(free.take(), Some(UID_BASE + 1));
+        assert_eq!(free.take(), Some(UID_BASE + 2));
     }
 
     /// Without a cgroup: what the child is given, and its failed exec.

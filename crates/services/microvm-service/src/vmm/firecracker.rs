@@ -149,8 +149,8 @@ pub struct FirecrackerAdapter {
     jailer: PathBuf,
     /// The exits of the VMM processes this service watches, by VM ID.
     exits: Mutex<HashMap<String, ExitWatch>>,
-    /// Serializes the allocation of the jails' user IDs.
-    jails: Mutex<()>,
+    /// The jails' user IDs.
+    uids: Arc<jail::Uids>,
     /// The VMs whose late snapshot Firecracker writes on: they refuse
     /// other changes until it is done.
     late: Arc<Mutex<HashSet<String>>>,
@@ -162,7 +162,7 @@ impl FirecrackerAdapter {
             firecracker,
             jailer,
             exits: Mutex::new(HashMap::new()),
-            jails: Mutex::new(()),
+            uids: Arc::default(),
             late: Arc::default(),
         }
     }
@@ -339,13 +339,16 @@ const OUTLIVED_REPORT: Duration = Duration::from_secs(60);
 
 /// Removes what is the VM's outside the jail, and its jail's directory,
 /// `jail`, where it was when the VM was deleted: its Firecracker has
-/// ended.
-async fn release(vm_id: &str, jail: PathBuf) {
+/// ended. The jail's user goes back to `uids` once its manifest is gone.
+async fn release(vm_id: &str, jail: PathBuf, uids: Arc<jail::Uids>) {
     let id = vm_id.to_string();
     let removed = blocking(move || {
-        jail::release(&id);
+        let uid = jail::release(&id, &jail);
         let removed = std::fs::remove_dir_all(&jail);
         crate::forget_vm_place(&id, &jail);
+        if let Some(uid) = uid {
+            uids.give_back(uid);
+        }
         removed
     })
     .await;
@@ -1077,37 +1080,33 @@ impl FirecrackerAdapter {
         let _ = tokio::time::timeout(KILL_TIMEOUT, vmm.exit.wait_for(Option::is_some)).await;
         let _ = std::fs::remove_file(vm_dir(vm_id).join("firecracker.pid"));
     }
-}
 
-#[tonic::async_trait]
-impl Hypervisor for FirecrackerAdapter {
-    async fn create_vm(
-        &self,
+    /// Makes the VM's directory and writes what its boot reads: the jail's
+    /// manifest, with a user of the VM's own, Firecracker's configuration,
+    /// the metadata and the console's FIFO. On the blocking pool.
+    fn write_vm(
         vm_id: &str,
-        req: CreateVmRequest,
+        config: VmConfig,
         image_dir: PathBuf,
-    ) -> Result<Option<i64>, VmmError> {
-        let config = req
-            .config
-            .ok_or_else(|| VmmError::InvalidConfig("VmConfig is required".to_string()))?;
+        uids: &jail::Uids,
+    ) -> Result<(), VmmError> {
         let (fc_config, links) = firecracker_config(&config, &image_dir)?;
 
         let dir = vm_dir(vm_id);
         std::fs::create_dir_all(&dir).map_err(internal("create the VM directory"))?;
-        {
-            let _jails = self.jails.lock().unwrap_or_else(|e| e.into_inner());
-            let (vcpus, _) = machine_size(&config);
-            let manifest = jail::Manifest {
-                uid: jail::allocate_uid().map_err(internal("allocate a user ID"))?,
-                vmm: None,
-                cpu_weight: jail::cpu_weight(vcpus),
-                links,
-                taps: tap_names(&config),
-                created_taps: Vec::new(),
-            };
-            manifest
-                .save(vm_id)
-                .map_err(internal("write the jail's manifest"))?;
+        let (vcpus, _) = machine_size(&config);
+        let manifest = jail::Manifest {
+            uid: uids.allocate().map_err(internal("allocate a user ID"))?,
+            vmm: None,
+            cpu_weight: jail::cpu_weight(vcpus),
+            links,
+            taps: tap_names(&config),
+            created_taps: Vec::new(),
+        };
+        if let Err(e) = manifest.save(vm_id) {
+            // No jail has the user.
+            uids.give_back(manifest.uid);
+            return Err(internal("write the jail's manifest")(e));
         }
         let fc_config = serde_json::to_vec_pretty(&fc_config)
             .map_err(|e| VmmError::Internal(format!("serialize the configuration: {e}")))?;
@@ -1131,6 +1130,26 @@ impl Hypervisor for FirecrackerAdapter {
             "FirecrackerAdapter ({vm_id}): Configuration written to {}",
             dir.display()
         );
+        Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl Hypervisor for FirecrackerAdapter {
+    async fn create_vm(
+        &self,
+        vm_id: &str,
+        req: CreateVmRequest,
+        image_dir: PathBuf,
+    ) -> Result<Option<i64>, VmmError> {
+        let config = req
+            .config
+            .ok_or_else(|| VmmError::InvalidConfig("VmConfig is required".to_string()))?;
+        // Files only, which a disk that writes much back may hold up.
+        let (id, uids) = (vm_id.to_string(), self.uids.clone());
+        tokio::task::spawn_blocking(move || Self::write_vm(&id, config, image_dir, &uids))
+            .await
+            .unwrap_or_else(|e| Err(VmmError::Internal(format!("create the VM: {e}"))))?;
         // Firecracker starts with the boot.
         Ok(None)
     }
@@ -1543,12 +1562,12 @@ impl Hypervisor for FirecrackerAdapter {
                  its jail goes once it ends"
             );
             let id = vm_id.to_string();
-            let jail = jail_dir(vm_id);
+            let (jail, uids) = (jail_dir(vm_id), self.uids.clone());
             tokio::spawn(async move {
-                once_ended(&id, pid, exit, OUTLIVED_REPORT, release(&id, jail)).await;
+                once_ended(&id, pid, exit, OUTLIVED_REPORT, release(&id, jail, uids)).await;
             });
         } else {
-            release(vm_id, jail_dir(vm_id)).await;
+            release(vm_id, jail_dir(vm_id), self.uids.clone()).await;
         }
         Ok(DeleteVmResponse {})
     }
@@ -2301,6 +2320,56 @@ mod tests {
                 place_dir: place.to_string_lossy().into_owned(),
                 ..Default::default()
             }),
+        }
+    }
+
+    /// Creates a pod's VM on `place`; its ID and its jail's user.
+    async fn create_on(adapter: &FirecrackerAdapter, place: &Path, image: &Path) -> (String, u32) {
+        let vm_id = PodId::mint().to_string();
+        crate::set_vm_place(&vm_id, &place.to_string_lossy());
+        adapter
+            .create_vm(&vm_id, pod_request(&vm_id, place), image.to_path_buf())
+            .await
+            .unwrap();
+        (vm_id.clone(), jail::Manifest::load(&vm_id).unwrap().uid)
+    }
+
+    /// A jail's user is no other jail's, also after a start of feosd,
+    /// which a new adapter plays: it reads the jails' manifests once. A
+    /// deleted VM's user is the next one's.
+    #[tokio::test]
+    async fn a_jails_user_is_no_other_jails_also_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = image(&["vmlinuz", "initramfs"]);
+        let place = dir.path().join("place");
+        std::fs::create_dir(&place).unwrap();
+        let adapter = FirecrackerAdapter::new("firecracker".into(), "jailer".into());
+        let mut vms = Vec::new();
+        for _ in 0..3 {
+            vms.push(create_on(&adapter, &place, image.path()).await);
+        }
+        let uids: HashSet<u32> = vms.iter().map(|(_, uid)| *uid).collect();
+        assert_eq!(uids.len(), 3, "{vms:?}");
+
+        let (gone, uid) = vms.remove(0);
+        let jail = jail_dir(&gone);
+        adapter
+            .delete_vm(DeleteVmRequest { vm_id: gone }, None)
+            .await
+            .unwrap();
+        assert!(!jail.exists());
+        let next = create_on(&adapter, &place, image.path()).await;
+        assert_eq!(next.1, uid, "the lowest free user is the deleted VM's");
+        vms.push(next);
+
+        let restarted = FirecrackerAdapter::new("firecracker".into(), "jailer".into());
+        let (_, fresh) = create_on(&restarted, &place, image.path()).await;
+        assert!(
+            vms.iter().all(|(_, uid)| *uid != fresh),
+            "{fresh} is a jail's already: {vms:?}"
+        );
+        for (vm_id, _) in &vms {
+            crate::forget_vm_place(vm_id, &place);
         }
     }
 

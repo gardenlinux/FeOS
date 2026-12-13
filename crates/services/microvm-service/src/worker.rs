@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: SAP SE or an SAP affiliate company and IronCore contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{error::VmServiceError, guest::Guests, vmm::Hypervisor, VmEventWrapper};
+use crate::{
+    error::VmServiceError,
+    guest::Guests,
+    vmm::{Hypervisor, VmmError},
+    VmEventWrapper,
+};
 use feos_proto::microvm::{
     stream_vm_console_request as console_input, ConsoleData, CreateVmRequest, CreateVmResponse,
     DeleteVmRequest, DeleteVmResponse, PingVmRequest, PingVmResponse, ResumeVmRequest,
@@ -59,7 +64,14 @@ pub async fn handle_create_vm(
     // it would be another write of the record, which Created's waits for.
     info!("VmWorker ({vm_id}): Starting creation process.");
 
-    let image_dir = match guest_dir(&vm_id, &*hypervisor) {
+    // A directory read, as are the create's and the uplink's files: on the
+    // blocking pool, which a disk that writes much back holds up instead
+    // of the runtime's threads.
+    let found = {
+        let (vm_id, hypervisor) = (vm_id.clone(), hypervisor.clone());
+        tokio::task::spawn_blocking(move || guest_dir(&vm_id, &*hypervisor)).await
+    };
+    let image_dir = match found.unwrap_or_else(|e| Err(VmmError::Internal(e.to_string()).into())) {
         Ok(dir) => dir,
         Err(e) => {
             let error_msg = e.to_string();
@@ -88,7 +100,11 @@ pub async fn handle_create_vm(
     match result {
         Ok(pid) => {
             info!("VmWorker ({vm_id}): Background creation process completed successfully.");
-            if let Err(e) = guests.listen(&vm_id, guest_network) {
+            let listened = {
+                let (vm_id, guests) = (vm_id.clone(), guests.clone());
+                tokio::task::spawn_blocking(move || guests.listen(&vm_id, guest_network)).await
+            };
+            if let Err(e) = listened.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
                 warn!("VmWorker ({vm_id}): Cannot listen for the guest's uplink: {e}");
             }
             crate::vmm::broadcast_state_change_event(
