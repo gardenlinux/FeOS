@@ -195,22 +195,44 @@ in its environment) under systemd (`diskd-prepare.service`,
   disk is mounted, in any mount namespace, or held by a device mapper, md
   or swap.
 - **FeOS's or empty.** A disk is FeOS's when its XFS superblock (`XFSB`
-  at 0) has the label `feos-<n>` (12 bytes at 108): it is mounted. It is
-  empty when its first and last MiB read as zeros: it is formatted.
-  Anything else, a partition table, another filesystem, an LVM or LUKS
-  header, a byte that is not zero, is left alone, and the log says what
+  at 0, a block size from 512 bytes to 64 KiB) has the label `feos-<n>`
+  (12 bytes at 108): it is mounted. It is empty when its first and last
+  MiB read as zeros, on any disk, or as noise on an instance store: it
+  is formatted. Anything else, a partition table, another filesystem or
+  volume, a byte that is not zero, is left alone, and the log says what
   it found. An XFS labelled `feos-<n>` whose `mkfs.xfs` did not finish
   (`sb_inprogress` at 126) is left alone too; `wipefs -a` lets the step
   format it again. Of two disks with one label, the first by its name is
   taken.
+- **Noise on an instance store.** AWS encrypts its instance store with a
+  key of the instance's: a new instance's disk reads as noise, not
+  zeros. An instance store is known by its model in sysfs
+  (`device/model`, trimmed), from a short list in the code, for now
+  `Amazon EC2 NVMe Instance Storage`. Noise is tested in blocks of
+  4 KiB: none has an aligned run of 64 zeros, each has at least 200 of
+  the 256 byte values, and no signature the step knows is in either
+  MiB. Random bytes fail that practically never (a run of zeros with
+  10^-150, too few values with 10^-387, over both MiB); headers and
+  tables are padded with zeros, and text and code use far fewer values.
+  Noise on a disk of another model is left alone (`noise, but it is not
+  an instance store`).
+- **The signatures it knows**, for the log and so that no header is
+  taken for noise: XFS, ext2/3/4 (its magic with revision 0 or 1),
+  btrfs, swap, GPT, MBR (the boot signature with four entries each 0x00
+  or 0x80), LVM, LUKS, md (the superblock's magic `0xa92b4efc` and major
+  version: 1.1 at 0, 1.2 at 4 KiB, 1.0 and 0.90 near the end), ZFS (an
+  uberblock's magic `0x00bab10c` in the ring of any of the four labels),
+  bcache (its magic at 4 KiB + 24) and Ceph BlueStore (`bluestore block
+  device` at 0). Each is 6 bytes at least or checked further, so that
+  noise is not taken for one.
 - **Formatting.** `mkfs.xfs -q -K -L feos-<n> DEVICE`, from xfsprogs,
   the node's one userspace tool, as `mke2fs` is the guest's
   ([ADR 0016](../adr/0016-volumes.md)): `n` is the smallest number that
   no disk the step sees has. Without `-f`, `mkfs.xfs` refuses what it
   recognises itself, a second guard; `-K` skips the discard of the whole
-  disk, which takes minutes on terabytes and gains nothing on a disk
-  that reads as zeros. The step reads the superblock back before it
-  mounts.
+  disk, which takes minutes on terabytes and gains nothing on an empty
+  disk: XFS reads no block it did not write. The step reads the
+  superblock back before it mounts.
 - **Mounting.** mount(2), XFS with `noatime`, at
   `/var/lib/feos/local/feos-<n>`, checked by the directory's `st_dev`
   afterwards. A place mounted already, a directory `feos-<n>` there that
@@ -244,7 +266,8 @@ A disk keeps its label: a boot that names the disks anew finds each at
 its place. `/var/lib/feos` may be a symlink, as on nodes whose own setup
 puts it on a disk: the places are named through it and mounted where it
 leads. A cloud instance's local disks (its instance store) outlive a
-reboot, not a stop; a node whose disks are new formats them again.
+reboot, not a stop; a node whose disks are new, noise again, formats
+them again.
 
 ## The control plane
 
