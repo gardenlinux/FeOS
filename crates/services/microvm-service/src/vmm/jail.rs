@@ -122,8 +122,16 @@ pub fn prepare_cgroup(vm_id: &str, cpu_weight: u64) -> io::Result<()> {
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
     };
     fs::create_dir_all(&vm)?;
-    for parent in [&base, &vms] {
-        write(parent.join("cgroup.subtree_control"), "+cpu +memory")?;
+    // A write of the controllers takes the cgroups' lock and walks every
+    // cgroup below, each VM's, also when it changes nothing: 1.3 ms beside
+    // 2,000. Written only when the VM's cgroup lacks them, as the first
+    // VM's after a start of the node does: its files say so once they are
+    // there, while a parent's cgroup.subtree_control says so as soon as
+    // another start enabled them, before the VMs' cgroups have them.
+    if !vm.join("cpu.weight").exists() || !vm.join("memory.current").exists() {
+        for parent in [&base, &vms] {
+            write(parent.join("cgroup.subtree_control"), "+cpu +memory")?;
+        }
     }
     write(vm.join("cpu.weight"), &cpu_weight.to_string())
 }
