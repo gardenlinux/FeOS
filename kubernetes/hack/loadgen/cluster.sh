@@ -137,7 +137,9 @@ YAML
   kubectl -n "$ns" cp "$bin/loadgen" nodestat:/loadgen -c s
   rm -rf "$bin"
   # The host's samples, one a second for as long as the sampler lives.
-  kubectl -n "$ns" exec nodestat -c s -- sh -c 'pgrep -f "loadgen node" >/dev/null || nohup /loadgen node -interval 1s >/tmp/node.jsonl 2>/tmp/node.err &'
+  # The pattern anchored: unanchored it finds this very sh, whose command
+  # line holds it. setsid: the sampler outlives the exec's session.
+  kubectl -n "$ns" exec nodestat -c s -- sh -c 'pgrep -f "^/loadgen node" >/dev/null || nohup setsid /loadgen node -interval 1s >/tmp/node.jsonl 2>/tmp/node.err </dev/null &'
 }
 
 run() {
