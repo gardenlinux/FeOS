@@ -30,6 +30,11 @@ data:
   # diskd's flags: an installation sizes the chunk cache to its workers'
   # local disks (--budget-bytes; 8 GiB by default).
   DISKD_ARGS: ""
+  # The workers' local disks as places for the sandboxes' disks
+  # (ADR 0074): auto, the local NVMe disks that are empty (then formatted
+  # with XFS) or FeOS's; off; or devices, comma-separated. A disk with
+  # anything on it is left alone.
+  LOCAL_DISKS: "auto"
   CONTROL_PLANE: "feos-nodes.feos-system.svc.cluster.local:7443"
   CONTROL_PLANE_NAME: "feos-nodes.feos-system.svc"
   TRUST_DOMAIN: "sandboxes.feos.internal"
@@ -70,14 +75,22 @@ spec:
       imagePullSecrets:
         - name: ghcr-pull
       initContainers:
+        # It mounts the node's local disks under /var/lib/feos/local on the
+        # host, where they stay when the pod ends (ADR 0074): the host's
+        # /dev, and the mounts propagated to the host. diskd and feosd see
+        # them by HostToContainer.
         - name: prepare
           image: ghcr.io/gardenlinux/feos/feos-node
           args: [prepare]
+          envFrom:
+            - configMapRef:
+                name: feos-node
           securityContext:
             privileged: true
           volumeMounts:
-            - { name: feos, mountPath: /var/lib/feos }
+            - { name: feos, mountPath: /var/lib/feos, mountPropagation: Bidirectional }
             - { name: modules, mountPath: /lib/modules, readOnly: true }
+            - { name: dev, mountPath: /dev }
         - name: diskd
           image: ghcr.io/gardenlinux/feos/feos-node
           restartPolicy: Always
@@ -95,7 +108,7 @@ spec:
           resources:
             requests: { cpu: 250m, memory: 2Gi }
           volumeMounts:
-            - { name: feos, mountPath: /var/lib/feos }
+            - { name: feos, mountPath: /var/lib/feos, mountPropagation: HostToContainer }
             - { name: dist, mountPath: /usr/lib/feos, readOnly: true }
             - { name: dev, mountPath: /dev }
       containers:
@@ -118,7 +131,7 @@ spec:
             # worker's 32. No limit, which would kill them.
             requests: { cpu: "4", memory: 20Gi }
           volumeMounts:
-            - { name: feos, mountPath: /var/lib/feos }
+            - { name: feos, mountPath: /var/lib/feos, mountPropagation: HostToContainer }
             - { name: dist, mountPath: /usr/lib/feos }
             - { name: dev, mountPath: /dev }
             - { name: run, mountPath: /run/feos }

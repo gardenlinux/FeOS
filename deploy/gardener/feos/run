@@ -5,10 +5,12 @@
 # The feos-node pod's containers (ADR 0020, feos.yaml):
 #
 #   run prepare   the init container: loads the ublk driver from the host's
-#                 modules, and adds this image's Firecracker and guest
-#                 versions to the node's (/var/lib/feos/dist), where the
-#                 versions before stay: a pod resumes and restores only with
-#                 the Firecracker it was suspended with
+#                 modules, mounts the node's local disks as places (diskd
+#                 prepare, LOCAL_DISKS, ADR 0074), and adds this image's
+#                 Firecracker and guest versions to the node's
+#                 (/var/lib/feos/dist), where the versions before stay: a
+#                 pod resumes and restores only with the Firecracker it was
+#                 suspended with
 #   run diskd     diskd, configured by DISKD_ARGS and the S3 variables
 #   run feosd     feosd, configured by the ConfigMap feos-node; its join
 #                 token is the key of the join Secret named after the
@@ -23,6 +25,14 @@ case "${1:-}" in
 prepare)
 	# On hosts that lack the module file, an init container before loads it.
 	[ -d /sys/module/ublk_drv ] || modprobe ublk_drv
+	# The local disks (ADR 0074): the empty ones formatted with XFS, each
+	# mounted at /var/lib/feos/local/feos-<n> on the host, which this
+	# container reaches with the host's /dev and mountPropagation
+	# Bidirectional; the places in /var/lib/feos/places, for diskd and
+	# feosd. LOCAL_DISKS: auto (the default), off, or devices,
+	# comma-separated. Without the host's /dev or the propagation it takes
+	# no disk and exits 0; it fails only on a LOCAL_DISKS it does not read.
+	/usr/sbin/diskd prepare --local-disks "${LOCAL_DISKS:-auto}"
 	for kind in firecracker guest; do
 		mkdir -p "/var/lib/feos/dist/$kind"
 		for dir in "/usr/lib/feos/$kind"/*/; do

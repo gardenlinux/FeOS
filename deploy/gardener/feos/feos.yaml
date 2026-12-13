@@ -32,6 +32,11 @@ data:
   # The chunk cache, 12 GiB, for workers with a 50 GiB root, which holds
   # the pods' disks too. 64 streams to the object store.
   DISKD_ARGS: "--budget-bytes 12884901888 --s3-concurrency 64"
+  # The workers' local disks as places for the pods' disks (ADR 0074):
+  # auto, the local NVMe disks that are empty (then formatted with XFS)
+  # or FeOS's; off; or devices, comma-separated. A disk with anything on
+  # it is left alone.
+  LOCAL_DISKS: "auto"
   # ferund's nodes' port: the fixed ClusterIP of service ferund-nodes
   # (deploy/gardener/ferun), and the name its certificate carries.
   CONTROL_PLANE: "${FERUN_NODES_IP}:7443"
@@ -75,15 +80,23 @@ spec:
       imagePullSecrets:
         - name: ghcr-pull
       initContainers:
+        # It mounts the node's local disks under /var/lib/feos/local on the
+        # host, where they stay when the pod ends (ADR 0074): the host's
+        # /dev, and the mounts propagated to the host. diskd and feosd see
+        # them by HostToContainer.
         - name: prepare
           image: ${REGISTRY}/feos-node:dev
           imagePullPolicy: Always
           args: [prepare]
+          envFrom:
+            - configMapRef:
+                name: feos-node
           securityContext:
             privileged: true
           volumeMounts:
-            - { name: feos, mountPath: /var/lib/feos }
+            - { name: feos, mountPath: /var/lib/feos, mountPropagation: Bidirectional }
             - { name: modules, mountPath: /lib/modules, readOnly: true }
+            - { name: dev, mountPath: /dev }
         # A sidecar: it starts before feosd, which waits for it, and stops
         # after feosd, whose suspend on stop writes through its disks.
         # --stop-after-lock keeps it serving while feosd still runs.
@@ -108,7 +121,7 @@ spec:
             # The chunk cache's buffers and the disks' queues.
             requests: { cpu: 250m, memory: 2Gi }
           volumeMounts:
-            - { name: feos, mountPath: /var/lib/feos }
+            - { name: feos, mountPath: /var/lib/feos, mountPropagation: HostToContainer }
             # feosd hands diskd a guest's blank data volume by its path
             # there: diskd sees every version that feosd boots.
             - { name: dist, mountPath: /usr/lib/feos, readOnly: true }
@@ -135,7 +148,7 @@ spec:
             # microVMs.
             requests: { cpu: "4", memory: 40Gi }
           volumeMounts:
-            - { name: feos, mountPath: /var/lib/feos }
+            - { name: feos, mountPath: /var/lib/feos, mountPropagation: HostToContainer }
             # The Firecracker and guest versions of every image so far.
             - { name: dist, mountPath: /usr/lib/feos }
             - { name: dev, mountPath: /dev }
