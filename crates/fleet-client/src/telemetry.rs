@@ -384,24 +384,24 @@ fn meminfo(text: &str) -> (u64, u64) {
 }
 
 /// The size of the file system of the pods' disks, and what is free of it.
-/// The space of a node with places of its own (ADR 0074): the sums of
-/// its healthy places'. None on a node with root alone, whose disk is the
-/// filesystem of diskd's state as before.
+/// The disk of a node with places of its own (ADR 0074): the sum of its
+/// healthy places' sizes, and what one new pod may take, whose disk is on
+/// one place: the most of a place's available bytes, not their sum. None
+/// on a node with root alone, whose disk is the filesystem of diskd's
+/// state as before.
 fn places_space(places: &[Place]) -> Option<(u64, u64)> {
     if places.iter().all(|place| place.name == "root") {
         return None;
     }
-    Some(
-        places
-            .iter()
-            .filter(|place| place.healthy)
-            .fold((0, 0), |(total, free), place| {
-                (
-                    total.saturating_add(place.total_bytes),
-                    free.saturating_add(place.free_bytes),
-                )
-            }),
-    )
+    let healthy = places.iter().filter(|place| place.healthy);
+    let total = healthy
+        .clone()
+        .fold(0u64, |total, place| total.saturating_add(place.total_bytes));
+    let available = healthy
+        .map(|place| place.available_bytes)
+        .max()
+        .unwrap_or_default();
+    Some((total, available))
 }
 
 fn disk() -> (u64, u64) {
@@ -537,26 +537,39 @@ mod tests {
         }
     }
 
+    /// A place whose available bytes are its free ones less a tenth of
+    /// its size, the share it keeps free, or 0 if it takes no new pods.
     fn place(name: &str, total_bytes: u64, free_bytes: u64, healthy: bool) -> Place {
+        let takes_pods = healthy && name != "root";
         Place {
             name: name.to_string(),
             total_bytes,
             free_bytes,
             pods: 1,
             healthy,
+            available_bytes: match takes_pods {
+                true => free_bytes.saturating_sub(total_bytes / 10),
+                false => 0,
+            },
         }
     }
 
     #[test]
-    fn a_node_with_places_reports_the_space_of_its_healthy_places() {
+    fn a_node_with_places_reports_what_one_pod_can_get() {
         assert_eq!(places_space(&[]), None, "as before");
         assert_eq!(places_space(&[place("root", 100, 50, true)]), None);
         let places = [
             place("feos-0", 100, 50, true),
-            place("feos-1", 100, 10, false),
+            place("feos-1", 100, 70, true),
+            place("feos-2", 100, 90, false),
             place("root", 30, 20, true),
         ];
-        assert_eq!(places_space(&places), Some((130, 70)));
+        // The healthy places' sizes; the most one of them gives a pod,
+        // not the sum of their free bytes: a disk is on one place.
+        assert_eq!(places_space(&places), Some((230, 60)));
+        // None takes pods: nothing available.
+        let places = [place("feos-0", 100, 50, false), place("root", 30, 20, true)];
+        assert_eq!(places_space(&places), Some((30, 0)));
     }
 
     /// Places of a node of its own.
@@ -576,7 +589,10 @@ mod tests {
         }
 
         fn places(&self) -> Vec<Place> {
-            vec![place("feos-0", 1 << 40, 1 << 39, true)]
+            vec![
+                place("feos-0", 1 << 40, 1 << 39, true),
+                place("feos-1", 1 << 40, 3 << 38, true),
+            ]
         }
     }
 
@@ -584,9 +600,13 @@ mod tests {
     async fn the_report_carries_the_places() {
         let mut collector = Collector::new(Placed, "start", "0.6.0", "", Duration::from_secs(60));
         let report = collector.collect().await;
-        assert_eq!(report.places, [place("feos-0", 1 << 40, 1 << 39, true)]);
-        assert_eq!(report.disk_total_bytes, 1 << 40);
-        assert_eq!(report.disk_available_bytes, 1 << 39);
+        assert_eq!(report.places, Placed.places());
+        assert_eq!(report.disk_total_bytes, 2 << 40);
+        assert_eq!(
+            report.disk_available_bytes,
+            (3 << 38) - (1 << 40) / 10,
+            "feos-1's, less its free share"
+        );
     }
 
     #[test]

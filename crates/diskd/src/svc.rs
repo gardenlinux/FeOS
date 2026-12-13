@@ -26,7 +26,7 @@
 
 #![allow(clippy::disallowed_types)] // control plane only — see module docs
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1091,47 +1091,86 @@ impl DiskSvc {
     /// uploaded, and of an unheaded disk's own layer. Rows only: a memory
     /// or baked layer is in no row, and is evictable once the call that
     /// sealed it, and pushed it if it did, has ended; until then it holds
-    /// the layer's chunks.
-    fn pinned_row_chunks(&self) -> Result<HashSet<Hash>, String> {
+    /// the layer's chunks. Beside them, by the directory of each place
+    /// that disks pinning them are on, the chunks that must be there (ADR
+    /// 0074); a lost disk's place is not there.
+    #[allow(clippy::type_complexity)]
+    fn pinned_row_chunks(
+        &self,
+    ) -> Result<(HashSet<Hash>, BTreeMap<PathBuf, HashSet<Hash>>), String> {
         let st = State::load(&self.state_dir).map_err(|e| e.to_string())?;
-        let mut layers: BTreeSet<&str> = BTreeSet::new();
+        let mut layers: BTreeMap<&str, BTreeSet<PathBuf>> = BTreeMap::new();
         for (disk, row) in &st.devices {
             let unheaded = self.unheaded_path(disk).is_file();
+            let place = self.places.dir(row.place()).ok();
             for (i, id) in row.chain.iter().enumerate() {
                 let own = i >= row.shared_depth;
                 if (unheaded && own) || !self.state_dir.join("uploaded").join(id).is_file() {
-                    layers.insert(id);
+                    layers.entry(id).or_default().extend(place.iter().cloned());
                 }
             }
         }
         let mut keep = HashSet::new();
-        for id in layers {
+        let mut on: BTreeMap<PathBuf, HashSet<Hash>> = BTreeMap::new();
+        for (id, places) in layers {
             match self.load_layer(id) {
-                Ok(m) => keep.extend(
-                    m.entries
+                Ok(m) => {
+                    let hashes: Vec<Hash> = m
+                        .entries
                         .iter()
                         .filter(|e| e.kind == disk_store::manifest::EntryKind::Data)
-                        .map(|e| Hash::from(e.hash)),
-                ),
+                        .map(|e| Hash::from(e.hash))
+                        .collect();
+                    for place in places {
+                        on.entry(place).or_default().extend(&hashes);
+                    }
+                    keep.extend(hashes);
+                }
                 // A row whose layer is gone cannot be read anyway.
                 Err(e) => warn!(layer = %id, error = %e, "pins: layer skipped"),
             }
         }
-        Ok(keep)
+        Ok((keep, on))
     }
 
-    /// Pins what `pinned_row_chunks` names, in place of what was pinned.
-    /// After every change of the rows, the uploads or the unheaded disks,
-    /// and at startup. Blocking context.
+    /// Pins what `pinned_row_chunks` names, in place of what was pinned,
+    /// and then copies each pinned chunk onto the place of every disk that
+    /// pins it, where it is not: a place whose disk goes takes no chunk
+    /// with it that only the node holds of another place's disk (ADR
+    /// 0074). After every change of the rows, the uploads or the unheaded
+    /// disks, and at startup. Blocking context.
     pub(crate) fn refresh_pins(&self) {
         let _one = self.pins_mu.lock().unwrap_or_else(|e| e.into_inner());
         match self.pinned_row_chunks() {
-            Ok(keep) => {
+            Ok((keep, on)) => {
                 debug!(chunks = keep.len(), "pins refreshed");
                 self.cache.pin(keep);
+                for (dir, hashes) in on {
+                    let Some(place) = self.cache.place(&dir) else {
+                        continue;
+                    };
+                    match self.cache.keep_on(place, &hashes) {
+                        Ok(0) => {}
+                        Ok(copied) => {
+                            info!(place = %dir.display(), copied, "pins: chunks copied onto their disks' place")
+                        }
+                        Err(e) => {
+                            warn!(place = %dir.display(), error = %e, "pins: chunks not copied onto their disks' place")
+                        }
+                    }
+                }
             }
             Err(e) => warn!(error = %e, "pins not refreshed"),
         }
+    }
+
+    /// The place of the cache that the disk `pod`'s chunks go on while it
+    /// pins them: its place's (ADR 0074). None for a disk diskd does not
+    /// have, or whose place is not there: spread by hash then.
+    fn cache_place_of_disk(&self, pod: &str) -> Option<disk_store::cache::CachePlace> {
+        let st = State::load(&self.state_dir).ok()?;
+        let dir = self.places.dir(st.devices.get(pod)?.place()).ok()?;
+        self.cache.place(&dir)
     }
 
     async fn refresh_pins_now(&self) {
@@ -1543,8 +1582,8 @@ impl DiskService for DiskSvc {
                 hook(SealPoint::Locked);
             }
             // The new layer's chunks, from their admission until the pins
-            // below name them.
-            let hold = this.cache.hold();
+            // below name them, on the disk's place (ADR 0074).
+            let hold = this.cache.hold_on(this.cache_place_of_disk(&pod));
             let sealed = (|| -> Result<disk_store::seal::SealOutcome, String> {
                 let st = State::load(&this.state_dir).map_err(|e| e.to_string())?;
                 let row = st
@@ -1718,8 +1757,9 @@ impl DiskService for DiskSvc {
         let pod_log = pod.clone();
         // The layer's chunks, new or in the cache already, from their
         // admission until the call ends: until its upload, or until its
-        // manifest names it, which Evict keeps as a layer not pushed.
-        let hold = Arc::new(self.cache.hold());
+        // manifest names it, which Evict keeps as a layer not pushed. On
+        // the disk's place (ADR 0074).
+        let hold = Arc::new(self.cache.hold_on(self.cache_place_of_disk(&req.pod_id)));
         let held = hold.clone();
         let res = tokio::task::spawn_blocking(
             move || -> Result<disk_store::seal::SealOutcome, String> {
@@ -1803,8 +1843,13 @@ impl DiskService for DiskSvc {
         let path = req.path.clone();
         // The layer's chunks, new or in the cache already, from their
         // admission until the call ends: the push needs every one, and a
-        // memory layer is in no row, so nothing else keeps them.
-        let hold = Arc::new(self.cache.hold());
+        // memory layer is in no row, so nothing else keeps them. On the
+        // place the file is on, its pod's (ADR 0074).
+        let on = self
+            .places
+            .containing(Path::new(&req.path))
+            .and_then(|dir| self.cache.place(&dir));
+        let hold = Arc::new(self.cache.hold_on(on));
         let held = hold.clone();
         let res = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
@@ -3191,9 +3236,11 @@ mod tests {
         for disk in ["x", "w"] {
             write_journal(&svc.unheaded_path(disk), unix_now(), &svc.journal_tmp()).unwrap();
         }
-        let pinned = svc.pinned_row_chunks().unwrap();
+        let (pinned, on) = svc.pinned_row_chunks().unwrap();
         let want: HashSet<Hash> = [h(3), h(10), h(11), h(30)].into_iter().collect();
         assert_eq!(pinned, want);
+        // Rows without a place are root's: the state directory's.
+        assert_eq!(on, BTreeMap::from([(svc.state_dir.clone(), want)]));
     }
 
     // A marker of a chunk this node PUT is trusted for 12 hours; one
@@ -3420,6 +3467,72 @@ mod tests {
         })
         .unwrap();
         row
+    }
+
+    /// A chunk that only the node holds is on the place of every disk that
+    /// pins it, and on one place again once it is uploaded (ADR 0074).
+    #[test]
+    fn pinned_chunks_are_on_the_places_of_their_disks() {
+        let state = tempfile::tempdir().unwrap();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let svc = svc_on_places(state.path(), a.path(), Some(b.path()));
+        let chunk = |i: u32| {
+            let mut data = vec![7u8; 4096];
+            data[..4].copy_from_slice(&i.to_le_bytes());
+            let h = disk_store::chunk::hash(&data);
+            svc.cache.admit(&h, &data).unwrap();
+            h
+        };
+        let local: Vec<Hash> = (0..16).map(chunk).collect();
+        let pushed: Vec<Hash> = (100..116).map(chunk).collect();
+        let l0 = layer(&svc, None, &local);
+        let lu = layer(&svc, None, &pushed);
+        uploaded(&svc, &lu);
+        let id = |m: &Manifest| m.layer_id().hex();
+        for (pod, place, chain) in [
+            ("x", "a", id(&l0)),
+            ("y", "b", id(&l0)),
+            ("z", "b", id(&lu)),
+        ] {
+            let row = DeviceRow {
+                place: Some(place.to_string()),
+                ..row(&[&chain])
+            };
+            svc.update_state(|st| {
+                st.devices.insert(pod.to_string(), row);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let (_, on) = svc.pinned_row_chunks().unwrap();
+        let want: HashSet<Hash> = local.iter().copied().collect();
+        assert_eq!(
+            on,
+            BTreeMap::from([
+                (a.path().join("disk"), want.clone()),
+                (b.path().join("disk"), want)
+            ])
+        );
+        let file = |dir: &Path, h: &Hash| {
+            dir.join("disk/cache")
+                .join(disk_store::chunk::cache_rel_path(h))
+                .is_file()
+        };
+        let on_both = |h: &Hash| file(a.path(), h) && file(b.path(), h);
+        assert!(!local.iter().all(on_both), "spread by hash before");
+        svc.refresh_pins();
+        assert!(local.iter().all(on_both), "x's and y's on both places");
+        assert!(
+            !pushed.iter().any(on_both),
+            "an uploaded layer's stay spread"
+        );
+        // Uploaded: one copy each, in its home.
+        uploaded(&svc, &l0);
+        svc.refresh_pins();
+        svc.cache.stats().unwrap();
+        for h in &local {
+            assert!(file(a.path(), h) != file(b.path(), h), "one copy");
+        }
     }
 
     #[tokio::test]

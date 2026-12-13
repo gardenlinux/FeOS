@@ -452,8 +452,10 @@ type Telemetry struct {
 	Load1                float64 `protobuf:"fixed64,6,opt,name=load1,proto3" json:"load1,omitempty"`
 	MemoryTotalBytes     uint64  `protobuf:"varint,7,opt,name=memory_total_bytes,json=memoryTotalBytes,proto3" json:"memory_total_bytes,omitempty"`
 	MemoryAvailableBytes uint64  `protobuf:"varint,8,opt,name=memory_available_bytes,json=memoryAvailableBytes,proto3" json:"memory_available_bytes,omitempty"`
-	// Of the file system that holds the pods' disks; on a node with places
-	// of its own (ADR 0074), the sums of its healthy places'.
+	// Of the file system that holds the pods' disks. On a node with places
+	// of its own (ADR 0074), whose pod's disk is on one of them: the total
+	// is the sum of its healthy places', available is what one new pod may
+	// take, the most of a place's available bytes.
 	DiskTotalBytes     uint64 `protobuf:"varint,9,opt,name=disk_total_bytes,json=diskTotalBytes,proto3" json:"disk_total_bytes,omitempty"`
 	DiskAvailableBytes uint64 `protobuf:"varint,10,opt,name=disk_available_bytes,json=diskAvailableBytes,proto3" json:"disk_available_bytes,omitempty"`
 	// The pods on the node, by state.
@@ -671,9 +673,14 @@ type Place struct {
 	Pods uint32 `protobuf:"varint,4,opt,name=pods,proto3" json:"pods,omitempty"`
 	// Whether it takes new pods: its directory is there, and its IO has not
 	// failed since feosd started.
-	Healthy       bool `protobuf:"varint,5,opt,name=healthy,proto3" json:"healthy,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Healthy bool `protobuf:"varint,5,opt,name=healthy,proto3" json:"healthy,omitempty"`
+	// What one new pod may take of it: its free bytes above the share of
+	// its filesystem the node keeps free (feosd's --place-free-percent); 0
+	// when it takes no new pods. A pod's disk of its own size goes only on
+	// a place where it fits so.
+	AvailableBytes uint64 `protobuf:"varint,6,opt,name=available_bytes,json=availableBytes,proto3" json:"available_bytes,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Place) Reset() {
@@ -739,6 +746,13 @@ func (x *Place) GetHealthy() bool {
 		return x.Healthy
 	}
 	return false
+}
+
+func (x *Place) GetAvailableBytes() uint64 {
+	if x != nil {
+		return x.AvailableBytes
+	}
+	return 0
 }
 
 // What the node has installed (ADR 0009).
@@ -2532,7 +2546,7 @@ const file_feos_fleet_v1_fleet_proto_rawDesc = "" +
 	"\n" +
 	"pod_prefix\x18\x12 \x01(\tR\tpodPrefix\x12&\n" +
 	"\x0fobject_store_id\x18\x13 \x01(\tR\robjectStoreId\x12,\n" +
-	"\x06places\x18\x14 \x03(\v2\x14.feos.fleet.v1.PlaceR\x06places\"\x89\x01\n" +
+	"\x06places\x18\x14 \x03(\v2\x14.feos.fleet.v1.PlaceR\x06places\"\xb2\x01\n" +
 	"\x05Place\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
 	"\vtotal_bytes\x18\x02 \x01(\x04R\n" +
@@ -2540,7 +2554,8 @@ const file_feos_fleet_v1_fleet_proto_rawDesc = "" +
 	"\n" +
 	"free_bytes\x18\x03 \x01(\x04R\tfreeBytes\x12\x12\n" +
 	"\x04pods\x18\x04 \x01(\rR\x04pods\x12\x18\n" +
-	"\ahealthy\x18\x05 \x01(\bR\ahealthy\"\x86\x01\n" +
+	"\ahealthy\x18\x05 \x01(\bR\ahealthy\x12'\n" +
+	"\x0favailable_bytes\x18\x06 \x01(\x04R\x0eavailableBytes\"\x86\x01\n" +
 	"\bVersions\x12\x14\n" +
 	"\x05feosd\x18\x01 \x01(\tR\x05feosd\x12\x16\n" +
 	"\x06kernel\x18\x02 \x01(\tR\x06kernel\x12 \n" +

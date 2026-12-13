@@ -62,6 +62,7 @@ impl Inventory for Node {
                 free_bytes: place.free_bytes,
                 pods: u32::try_from(place.pods).unwrap_or(u32::MAX),
                 healthy: place.healthy,
+                available_bytes: place.available_bytes,
             })
             .collect()
     }

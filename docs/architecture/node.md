@@ -519,9 +519,11 @@ paths are those of before places.
 
 - **A pod on one place.** On a node with places of its own, a create
   picks the pod's place: among the places that are healthy and have
-  `--place-free-percent` of their filesystem free, the one with the
-  fewest pods (all but the hibernated ones), then the one with the most
-  free bytes (statvfs(2)), then by name. It writes a byte into the
+  `--place-free-percent` of their filesystem free, and room above that
+  share for the pod's disk if it has a size of its own
+  (`resources.disk_gib`), the one with the fewest pods (all but the
+  hibernated ones), then the one with the most free bytes (statvfs(2)),
+  then by name. It writes a byte into the
   place's directory first: a place where that fails, but for a full
   filesystem, is unhealthy, and the next is taken. Picks are made one
   at a time, each counting the pods the ones before it placed. Without
@@ -547,9 +549,16 @@ paths are those of before places.
   lost ([disk.md](disk.md#places)). Its record stays; its control plane
   restores it elsewhere from its checkpoint, or deletes it.
 - **Its report.** Telemetry carries the node's places
-  (`feos.fleet.v1.Place`: name, total and free bytes, pods, healthy),
-  root among them while pods are on it, and, on a node with places, the
-  sums of its healthy places as its disk's total and available bytes.
+  (`feos.fleet.v1.Place`: name, total and free bytes, pods, healthy,
+  and available bytes, what one new pod may take of it: its free bytes
+  above its free share, 0 if it takes no new pods), root among them
+  while pods are on it. On a node with places, its disk's total bytes
+  are the sum of its healthy places', and its available bytes what one
+  new pod may take, the most of a place's, not their sum: a pod's disk
+  is on one place. FeRun gates a pod with a disk of its own size on
+  them, and a create puts it on a place where it fits, so that what
+  FeRun admits the node can place; FeRun books its disk against the
+  total, the sum, which does not tell which place has the room.
 
 A `feosd` from before places looks for every pod's microVM directory
 and disk where root keeps them: rolled back on a node with places, it

@@ -4,9 +4,11 @@
 //! Lab: places (ADR 0074). A diskd of its own, on two places, two
 //! directories here: a disk on each, the cache spread over both by hash,
 //! a restart that finds both disks again, and the disks that are lost
-//! when their place leaves the places file or their top its place. With
-//! S3 (S3_BUCKET and AWS_*), the chunks of a place that left are fetched
-//! again.
+//! when their place leaves the places file or their top its place. What
+//! only the node holds of a disk, a layer not uploaded, is on the disk's
+//! place: it stays when another place goes. With S3 (S3_BUCKET and
+//! AWS_*), the chunks of a place that left are fetched again, and a
+//! sealed layer is pushed from its disk's place.
 
 mod common;
 
@@ -41,6 +43,21 @@ fn chunks_in(cache: &Path) -> Vec<String> {
         }
     }
     found
+}
+
+/// The data chunks of a layer, by their hashes in hex.
+fn layer_chunks(lab: &Lab, layer: &str) -> Vec<String> {
+    lab.load_layer_manifest(layer)
+        .entries
+        .iter()
+        .filter(|e| e.kind == disk_store::manifest::EntryKind::Data)
+        .map(|e| blake3::Hash::from_bytes(e.hash).to_hex().to_string())
+        .collect()
+}
+
+/// Whether `place`'s share of the cache has the chunk `hex`.
+fn on(place: &Path, hex: &str) -> bool {
+    place.join("disk/cache").join(&hex[..2]).join(hex).is_file()
 }
 
 fn stop_daemon(daemon: &mut std::process::Child) {
@@ -158,7 +175,20 @@ fn lab_places() {
         assert_eq!(dev["place"], place);
         assert!(dir.join("disk/live").join(pod).join("top.img").is_file());
         write_at(&link, 8, byte);
+        // The same on both: chunks that both disks' layers will share.
+        write_at(&link, 16, 0xcc);
         links.push((pod, link, byte));
+    }
+    // A base that is not uploaded is only the node's: on the place of
+    // every disk on it.
+    let base_chunks = layer_chunks(&node.lab, &l0);
+    if !s3 {
+        for hex in &base_chunks {
+            assert!(
+                on(&a, hex) && on(&b, hex),
+                "base chunk {hex} on both places"
+            );
+        }
     }
     // No place, no disk.
     assert!(node
@@ -182,11 +212,47 @@ fn lab_places() {
         );
     }
 
-    // A seal of a disk on a place reads its top there.
-    node.lab.stop("lab-pl-b");
-    let sealed = node.lab.ctl_json(&["seal", "lab-pl-b"]).expect("seal");
-    assert!(sealed["layer_id"].as_str().is_some_and(|id| !id.is_empty()));
-    node.lab.ctl_json(&["open", "lab-pl-b"]).expect("open");
+    // A seal of a disk on a place reads its top there, and its layer,
+    // which no head names yet, is on its place, the chunk both disks
+    // wrote on both.
+    let mut sealed = Vec::new();
+    for (pod, dir) in [("lab-pl-a", &a), ("lab-pl-b", &b)] {
+        node.lab.stop(pod);
+        let layer = node.lab.ctl_json(&["seal", pod]).expect("seal")["layer_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let chunks = layer_chunks(&node.lab, &layer);
+        assert!(!chunks.is_empty());
+        for hex in &chunks {
+            assert!(on(dir, hex), "{pod}'s chunk {hex} on its place");
+        }
+        sealed.push((layer, chunks));
+        node.lab.ctl_json(&["open", pod]).expect("open");
+    }
+    let shared: Vec<&String> = sealed[0]
+        .1
+        .iter()
+        .filter(|hex| sealed[1].1.contains(hex))
+        .collect();
+    assert!(!shared.is_empty(), "the layers share a chunk");
+    assert!(shared.iter().all(|hex| on(&a, hex) && on(&b, hex)));
+    // A memory file on a place: its layer's chunks go there, while the
+    // call holds them, and stay there after.
+    let memory = a.join("vms/lab-pl-a/memory");
+    std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+    let bytes: Vec<u8> = (0..4u32 << 20).map(|i| (i >> 18) as u8 + 1).collect();
+    std::fs::write(&memory, &bytes).unwrap();
+    let mem = node
+        .lab
+        .ctl_json(&["seal-file", &memory.display().to_string()])
+        .expect("seal-file")["layer_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mem_chunks = layer_chunks(&node.lab, &mem);
+    assert_eq!(mem_chunks.len(), 16);
+    assert!(mem_chunks.iter().all(|hex| on(&a, hex)), "memory on a");
 
     // Place b leaves the places file: its disk is lost, reported, and
     // never made anew; a's is there. Its files are kept.
@@ -211,6 +277,10 @@ fn lab_places() {
     );
     node.lab.ctl_json(&["open", "lab-pl-a"]).expect("open a");
     assert!(read_at(&links[0].1, 8).iter().all(|x| *x == 0xa1));
+    assert!(read_at(&links[0].1, 16).iter().all(|x| *x == 0xcc));
+    // a's sealed layer, and what of the base was not uploaded, did not go
+    // with b.
+    assert!(sealed[0].1.iter().all(|hex| on(&a, hex)));
     assert!(
         b.join("disk/live/lab-pl-b/top.img").is_file(),
         "b's top kept"
@@ -218,22 +288,26 @@ fn lab_places() {
     // a holds the cache now: b's chunks are not looked for.
     let stats = node.lab.ctl_json(&["stats"]).expect("stats");
     assert_eq!(stats["places"].as_array().unwrap().len(), 1);
+    // The base's first 8 MiB, which a's disk never wrote: on a when the
+    // base is only the node's; else what was on b comes from the object
+    // store, onto a.
+    let before = chunks_in(&homes[0]).len();
+    let base_image = std::fs::read(&img).unwrap();
+    for mb in 0..8u64 {
+        let at = (mb as usize) << 20;
+        assert!(
+            read_at(&links[0].1, mb) == base_image[at..at + (1 << 20)],
+            "MiB {mb} of the base"
+        );
+    }
     if s3 {
-        // The base's first 8 MiB, which a's disk never wrote: what was on
-        // b comes from the object store, onto a.
-        let before = chunks_in(&homes[0]).len();
-        let base = std::fs::read(&img).unwrap();
-        for mb in 0..8u64 {
-            let at = (mb as usize) << 20;
-            assert!(
-                read_at(&links[0].1, mb) == base[at..at + (1 << 20)],
-                "MiB {mb} of the base"
-            );
-        }
         let stats = node.lab.ctl_json(&["stats", "lab-pl-a"]).expect("stats");
         let fetches = stats["devices"][0]["s3_fetches"].as_u64().unwrap_or(0);
         assert!(fetches > 0, "b's chunks fetched again: {stats}");
         assert!(chunks_in(&homes[0]).len() > before, "onto a");
+        // a's layer is pushed from a, b gone.
+        let o = node.lab.ctl(&["push", &sealed[0].0]);
+        assert!(o.status.success(), "push of a's layer: {o:?}");
     }
 
     // b comes back: its disk with it.

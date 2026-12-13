@@ -723,7 +723,7 @@ impl Pods {
                 return Ok(Err(existing));
             }
             if place {
-                info.place = pods.pick_place().await?;
+                info.place = pods.pick_place(&info).await?;
             }
             let info = match addresses {
                 true => pods.allocate(info).await?,
@@ -2944,10 +2944,12 @@ impl Pods {
     /// Picks the place of a pod that comes onto the node (ADR 0074), on the
     /// blocking pool. The caller holds `records`, so that the pods it
     /// counts are the ones the picks before it added.
-    async fn pick_place(&self) -> Result<String, Status> {
+    async fn pick_place(&self, info: &PodInfo) -> Result<String, Status> {
         let counts = self.pods_per_place();
         let places = self.inner.places.clone();
-        tokio::task::spawn_blocking(move || places.pick(&counts))
+        // A disk of its own size must fit its place (ADR 0074).
+        let need = u64::from(bake::disk_gib(info)) << 30;
+        tokio::task::spawn_blocking(move || places.pick(&counts, need))
             .await
             .unwrap_or_else(|e| Err(Status::internal(format!("pick a place: {e}"))))
     }
@@ -2959,7 +2961,8 @@ impl Pods {
         let saved = {
             let _records = self.inner.records.lock().await;
             // Hibernated still: not counted where it was.
-            let place = self.pick_place().await?;
+            let info = self.info(pod_id)?;
+            let place = self.pick_place(&info).await?;
             info!("Pods: {pod_id} is restored on place {place}");
             self.change(pod_id, |info| info.place = place)
         };
@@ -2985,7 +2988,7 @@ impl Pods {
     /// The node's places, as its telemetry reports them: their space, their
     /// pods, and whether they take new ones. On the blocking pool.
     pub fn places(&self) -> Vec<places::Report> {
-        self.inner.places.candidates(&self.pods_per_place())
+        self.inner.places.report(&self.pods_per_place())
     }
 
     async fn update(&self, pod_id: &str, change: impl FnOnce(&mut PodInfo)) {

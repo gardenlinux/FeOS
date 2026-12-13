@@ -90,6 +90,24 @@ impl DiskPlaces {
         }
     }
 
+    /// The directory diskd keeps the files of the place that `path` is on
+    /// in: the place whose directory holds it, the deepest one; root's,
+    /// the state directory, for a path in `/var/lib/feos` that is on no
+    /// place of the file. None for a path elsewhere, or on a place whose
+    /// directory is not there.
+    pub fn containing(&self, path: &Path) -> Option<PathBuf> {
+        let on = self
+            .places
+            .iter()
+            .filter(|p| path.starts_with(&p.place.dir))
+            .max_by_key(|p| p.place.dir.as_os_str().len());
+        match on {
+            Some(p) => p.dir.clone(),
+            None if path.starts_with(feos_utils::places::ROOT_DIR) => Some(self.state_dir.clone()),
+            None => None,
+        }
+    }
+
     /// The places the cache is spread over, in the order the chunks'
     /// hashes select them by: those whose directory is there, by name.
     pub fn cache_homes(&self) -> Vec<PathBuf> {
@@ -152,6 +170,16 @@ mod tests {
             .dir("d")
             .unwrap_err()
             .contains("not in the places file"));
+        // A file's place: the deepest place it is in.
+        let memory = a.path().join("vms/firecracker/p/root/snapshot/memory");
+        assert_eq!(places.containing(&memory), Some(a.path().join("disk")));
+        assert_eq!(places.containing(&a.path().join("not-mounted/x")), None);
+        assert_eq!(
+            places.containing(Path::new("/var/lib/feos/vms/firecracker/p/root/memory")),
+            Some(state.path().to_path_buf()),
+            "root's"
+        );
+        assert_eq!(places.containing(Path::new("/tmp/memory")), None);
         let listed = places.listed();
         assert_eq!(listed.len(), 3);
         assert!(listed[0].cache && listed[1].cache && !listed[2].cache);

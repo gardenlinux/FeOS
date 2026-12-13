@@ -20,6 +20,15 @@
 //! are; the state directory's own `cache/`, from before places, is always
 //! looked in.
 //!
+//! A chunk that is pinned or held for a disk is on that disk's place too
+//! (ADR 0074): a seal's hold names the place ([`Cache::hold_on`]), and its
+//! chunks go there, or are copied there when the cache has them elsewhere;
+//! [`Cache::keep_on`] copies the chunks the caller pins for a disk onto
+//! its place. A chunk pinned by disks on two places is on both, so that
+//! losing one place's disk loses no chunk that only the node holds of
+//! another place's disk. Once no pin or hold wants it, its copies are
+//! trimmed to one, in its home if it is there.
+//!
 //! The budget is one of reconstructible bytes. A chunk the node holds the
 //! only durable copy of is pinned instead: never evicted, and outside the
 //! budget. The caller names those ([`Cache::pin`], which replaces the set);
@@ -85,6 +94,10 @@ enum Msg {
     Remove {
         hash: Hash,
     },
+    /// These chunks may be in more than one directory now.
+    Copies {
+        hashes: Vec<Hash>,
+    },
     /// Replaces the pinned set.
     Pin {
         keep: HashSet<Hash>,
@@ -137,6 +150,11 @@ pub struct Cache {
     refill: Option<Refill>,
     next_hold: AtomicU64,
 }
+
+/// A directory of the cache, a place's (ADR 0074): where the chunks a
+/// disk on the place pins go ([`Cache::hold_on`], [`Cache::keep_on`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachePlace(usize);
 
 /// A directory of chunks: `<dir>/cache/<hh>/<hash>`, staged in
 /// `<dir>/staging/` on the same filesystem.
@@ -205,10 +223,12 @@ pub fn home_of(hash: &Hash, homes: usize) -> usize {
 /// Chunks admitted under a hold ([`Cache::admit_batch`]) stay in the cache,
 /// outside the budget, until the hold is dropped. A seal holds the chunks
 /// of its layer so, from their admission until the caller has pinned them
-/// ([`Cache::pin`]), pushed them, or given the layer up.
+/// ([`Cache::pin`]), pushed them, or given the layer up. A hold on a place
+/// puts them there.
 pub struct Hold {
     id: u64,
     tx: mpsc::Sender<Msg>,
+    on: Option<CachePlace>,
 }
 
 impl Drop for Hold {
@@ -257,35 +277,22 @@ impl Cache {
 
         // Every directory's chunks, in ascending mtime so the LRU order
         // approximates the pre-restart access history. A chunk found twice
-        // (in a directory of before and where its hash puts it now) is
-        // kept once, where it is looked for first.
-        let mut found: HashMap<Hash, (usize, u64, i64)> = HashMap::new();
-        for (i, dir) in dirs.iter().enumerate() {
+        // (pinned on two places, or in a directory of before and where its
+        // hash puts it now) is accounted once; what is pinned is not known
+        // yet, so its copies stay until the first pin trims those of a
+        // chunk no pin wants.
+        let mut found: HashMap<Hash, (u64, i64)> = HashMap::new();
+        let mut copied: HashSet<Hash> = HashSet::new();
+        for dir in &dirs {
             for (hash, len, mtime) in scan_chunks(&dir.cache)? {
-                let rank = |at: usize| {
-                    if at == home_of(&hash, homes) {
-                        0
-                    } else {
-                        at + 1
-                    }
-                };
-                match found.get(&hash) {
-                    Some(&(at, _, _)) if rank(at) <= rank(i) => {
-                        let _ = fs::remove_file(dir.path(&hash));
-                    }
-                    Some(&(at, _, _)) => {
-                        let _ = fs::remove_file(dirs[at].path(&hash));
-                        found.insert(hash, (i, len, mtime));
-                    }
-                    None => {
-                        found.insert(hash, (i, len, mtime));
-                    }
+                if found.insert(hash, (len, mtime)).is_some() {
+                    copied.insert(hash);
                 }
             }
         }
         let mut adopted: Vec<(Hash, u64, i64)> = found
             .into_iter()
-            .map(|(hash, (_, len, mtime))| (hash, len, mtime))
+            .map(|(hash, (len, mtime))| (hash, len, mtime))
             .collect();
         adopted.sort_by_key(|&(_, _, mtime)| mtime);
         let mut lru: LinkedHashMap<Hash, u64> = LinkedHashMap::new();
@@ -299,7 +306,7 @@ impl Cache {
         let actor_dirs: Vec<PathBuf> = dirs.iter().map(|d| d.cache.clone()).collect();
         let actor = std::thread::Builder::new()
             .name("cache-budget".into())
-            .spawn(move || actor_loop(actor_dirs, homes, budget_bytes, rx, lru, total))
+            .spawn(move || actor_loop(actor_dirs, homes, budget_bytes, rx, lru, total, copied))
             .map_err(Error::Io)?;
 
         Ok(Cache {
@@ -473,7 +480,14 @@ impl Cache {
     /// With a hold, every chunk of the batch is held, those the cache had
     /// already too: they are held before the files are looked at, so a
     /// chunk is either evicted before, and written again here, or kept.
+    /// With a hold on a place, every chunk of the batch goes onto it: one
+    /// the cache has elsewhere is written there too (ADR 0074).
     pub fn admit_batch(&self, chunks: &[(Hash, Vec<u8>)], hold: Option<&Hold>) -> Result<()> {
+        if let Some(hold @ Hold { on: Some(on), .. }) = hold
+            && self.dirs.len() > 1
+        {
+            return self.admit_batch_on(chunks, hold, *on);
+        }
         if let Some(hold) = hold {
             let (rtx, rrx) = mpsc::channel();
             self.tx
@@ -516,6 +530,110 @@ impl Cache {
         Ok(())
     }
 
+    /// `admit_batch` under a hold on `on`: every chunk onto `on`, those
+    /// the cache has elsewhere copied there. A place that does not take
+    /// them fails the batch: what only the node holds of a disk goes on the
+    /// disk's place or nowhere.
+    fn admit_batch_on(
+        &self,
+        chunks: &[(Hash, Vec<u8>)],
+        hold: &Hold,
+        on: CachePlace,
+    ) -> Result<()> {
+        let dir = &self.dirs[on.0];
+        let (rtx, rrx) = mpsc::channel();
+        self.tx
+            .send(Msg::Hold {
+                id: hold.id,
+                hashes: chunks.iter().map(|(h, _)| *h).collect(),
+                reply: rtx,
+            })
+            .map_err(|_| Error::Head("budget actor gone".into()))?;
+        rrx.recv()
+            .map_err(|_| Error::Head("budget actor gone".into()))?;
+        let mut wrote = false;
+        let mut copies = Vec::new();
+        let written = chunks.iter().try_for_each(|(hash, bytes)| {
+            if !dir.path(hash).is_file() {
+                let elsewhere = self.contains(hash);
+                write_into(dir, hash, bytes, false)?;
+                wrote = true;
+                if elsewhere {
+                    copies.push(*hash);
+                }
+            }
+            // Accounted as held, also if its own admit is still on the way.
+            let _ = self.tx.send(Msg::Admit {
+                hash: *hash,
+                len: bytes.len() as u64,
+            });
+            io::Result::Ok(())
+        });
+        // The copies made, also of a batch that failed: an eviction takes
+        // each of them.
+        if !copies.is_empty() {
+            let _ = self.tx.send(Msg::Copies { hashes: copies });
+        }
+        written?;
+        if wrote {
+            syncfs(&dir.cache)?;
+        }
+        Ok(())
+    }
+
+    /// The place whose directory is `dir`: a home, or the state directory,
+    /// whose chunks root's disks pin. None for a directory the cache does
+    /// not have.
+    pub fn place(&self, dir: &Path) -> Option<CachePlace> {
+        let cache = dir.join("cache");
+        self.dirs
+            .iter()
+            .position(|d| d.cache == cache)
+            .map(CachePlace)
+    }
+
+    /// Copies each of `hashes` that the cache has onto `on` where it is not
+    /// there yet: the chunks a disk on the place pins, which must not hang
+    /// on another place's disk (ADR 0074). The caller pins them first, so
+    /// that no eviction takes them meanwhile. The place is synced once.
+    /// Returns how many it copied; a chunk the cache does not have is
+    /// passed over, and a place that does not take a copy fails the call.
+    pub fn keep_on<'a>(
+        &self,
+        on: CachePlace,
+        hashes: impl IntoIterator<Item = &'a Hash>,
+    ) -> Result<usize> {
+        if self.dirs.len() < 2 {
+            return Ok(0);
+        }
+        let dir = &self.dirs[on.0];
+        let mut copies = Vec::new();
+        let written = hashes.into_iter().try_for_each(|hash| {
+            if dir.path(hash).is_file() {
+                return Ok(());
+            }
+            let read = self
+                .dirs
+                .iter()
+                .filter(|d| !std::ptr::eq(*d, dir))
+                .find_map(|d| fs::read(d.path(hash)).ok());
+            if let Some(bytes) = read {
+                write_into(dir, hash, &bytes, false)?;
+                copies.push(*hash);
+            }
+            io::Result::Ok(())
+        });
+        let copied = copies.len();
+        if copied > 0 {
+            let _ = self.tx.send(Msg::Copies { hashes: copies });
+        }
+        written?;
+        if copied > 0 {
+            syncfs(&dir.cache)?;
+        }
+        Ok(copied)
+    }
+
     /// fsync(2)s every directory of chunks: after a batch's renames, which
     /// `admit_batch`'s syncfs covers already where it wrote.
     pub fn fsync_dirs(&self) -> io::Result<()> {
@@ -555,9 +673,16 @@ impl Cache {
 
     /// A new hold, for one seal's admits.
     pub fn hold(&self) -> Hold {
+        self.hold_on(None)
+    }
+
+    /// A new hold whose chunks go on `on`, the place of the disk the seal
+    /// is of (ADR 0074); spread by hash without one.
+    pub fn hold_on(&self, on: Option<CachePlace>) -> Hold {
         Hold {
             id: self.next_hold.fetch_add(1, Ordering::Relaxed),
             tx: self.tx.clone(),
+            on,
         }
     }
 
@@ -637,6 +762,9 @@ struct Budget {
     pins: HashSet<Hash>,
     /// The open holds, with the chunks each of them holds.
     holds: HashMap<u64, HashSet<Hash>>,
+    /// The chunks that may be in more than one directory: copied onto a
+    /// place for a pin or a hold, or found twice at the start.
+    copied: HashSet<Hash>,
     /// Evicts that read what they keep now (`Freeze`), and the holds that
     /// ended meanwhile, to end once none does.
     frozen: u32,
@@ -654,8 +782,43 @@ impl Budget {
         }
         if ended {
             self.unpin_unwanted();
+            self.trim_copies();
             self.evict_to(self.budget, &HashSet::new());
         }
+    }
+
+    /// Trims the copies of the chunks no pin or hold wants to one: the one
+    /// in its home if it is there, else the first found.
+    fn trim_copies(&mut self) {
+        let unwanted: Vec<Hash> = self
+            .copied
+            .iter()
+            .filter(|h| !self.wanted(h))
+            .copied()
+            .collect();
+        for h in unwanted {
+            self.copied.remove(&h);
+            let rel = chunk::cache_rel_path(&h);
+            let mut kept = false;
+            for i in self.order(&h) {
+                let path = self.dirs[i].join(&rel);
+                if !kept {
+                    kept = path.is_file();
+                    continue;
+                }
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => debug!(hash = %h.to_hex(), error = %e, "copy not trimmed"),
+                }
+            }
+        }
+    }
+
+    /// The directories, the chunk's home first.
+    fn order(&self, h: &Hash) -> impl Iterator<Item = usize> + use<> {
+        let home = home_of(h, self.homes);
+        std::iter::once(home).chain((0..self.dirs.len()).filter(move |&i| i != home))
     }
 
     fn wanted(&self, h: &Hash) -> bool {
@@ -730,14 +893,14 @@ impl Budget {
     }
 
     /// Unlinks the chunk's file where it is: in its home, else in another
-    /// directory.
-    fn unlink(&self, h: &Hash) {
+    /// directory; every copy of one that may have several.
+    fn unlink(&mut self, h: &Hash) {
         let rel = chunk::cache_rel_path(h);
-        let home = home_of(h, self.homes);
-        let order = std::iter::once(home).chain((0..self.dirs.len()).filter(|&i| i != home));
-        for i in order {
+        let every = self.copied.remove(h);
+        for i in self.order(h) {
             match fs::remove_file(self.dirs[i].join(&rel)) {
-                Ok(()) => return,
+                Ok(()) if !every => return,
+                Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 // A directory that fails holds nothing it serves: on.
                 Err(e) => debug!(hash = %h.to_hex(), error = %e, "evict unlink failed"),
@@ -784,6 +947,7 @@ fn actor_loop(
     rx: mpsc::Receiver<Msg>,
     lru: LinkedHashMap<Hash, u64>,
     bytes: u64,
+    copied: HashSet<Hash>,
 ) -> CacheStats {
     let mut b = Budget {
         dirs,
@@ -795,6 +959,7 @@ fn actor_loop(
         pinned_bytes: 0,
         pins: HashSet::new(),
         holds: HashMap::new(),
+        copied,
         frozen: 0,
         ended: Vec::new(),
         evicted_entries: 0,
@@ -827,11 +992,14 @@ fn actor_loop(
                 if let Some(len) = b.pinned.remove(&hash) {
                     b.pinned_bytes = b.pinned_bytes.saturating_sub(len);
                 }
+                b.copied.remove(&hash);
             }
+            Msg::Copies { hashes } => b.copied.extend(hashes),
             Msg::Pin { keep } => {
                 b.pin_from_lru(&keep);
                 b.pins = keep;
                 b.unpin_unwanted();
+                b.trim_copies();
                 b.evict_to(b.budget, &nothing);
             }
             Msg::Hold { id, hashes, reply } => {
@@ -1286,19 +1454,114 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_found_twice_is_kept_once() {
+    fn a_chunk_found_twice_is_kept_once_no_pin_wants_it() {
         let state = tempfile::tempdir().unwrap();
         let a = tempfile::tempdir().unwrap();
         let before = Cache::open(state.path(), 1 << 30).unwrap();
         let h = admit(&before, 3);
+        let g = admit(&before, 4);
         drop(before);
-        let home = chunk_file(a.path(), &h);
-        fs::create_dir_all(home.parent().unwrap()).unwrap();
-        fs::write(&home, data(3)).unwrap();
+        for x in [&h, &g] {
+            let home = chunk_file(a.path(), x);
+            fs::create_dir_all(home.parent().unwrap()).unwrap();
+            fs::write(&home, data(if *x == h { 3 } else { 4 })).unwrap();
+        }
         let cache = Cache::open_spread(state.path(), &[a.path().to_path_buf()], 1 << 30).unwrap();
-        assert_eq!(settled(&cache).entries, 1);
-        assert!(home.is_file(), "kept where it is looked for first");
+        assert_eq!(settled(&cache).entries, 2, "accounted once");
+        // What is pinned is not known yet: both copies stay.
+        assert!(chunk_file(state.path(), &h).is_file());
+        // The first pin trims the copies of what it does not pin, to the
+        // one in the chunk's home.
+        cache.pin(HashSet::from([g]));
+        settled(&cache);
+        assert!(chunk_file(a.path(), &h).is_file(), "kept in its home");
         assert!(!chunk_file(state.path(), &h).exists());
+        assert!(chunk_file(a.path(), &g).is_file() && chunk_file(state.path(), &g).is_file());
+        cache.pin(HashSet::new());
+        settled(&cache);
+        assert!(!chunk_file(state.path(), &g).exists());
+        assert!(cache.contains(&g));
+    }
+
+    fn two_places() -> (tempfile::TempDir, [tempfile::TempDir; 2], Cache) {
+        let state = tempfile::tempdir().unwrap();
+        let places = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let homes = [
+            places[0].path().to_path_buf(),
+            places[1].path().to_path_buf(),
+        ];
+        let cache = Cache::open_spread(state.path(), &homes, 1 << 30).unwrap();
+        (state, places, cache)
+    }
+
+    /// A seal's chunks go on the place of its disk, not where their hashes
+    /// put them; one the cache has elsewhere is copied there; once the hold
+    /// ends and no pin wants them, the copies go (ADR 0074).
+    #[test]
+    fn held_chunks_go_on_the_place_of_their_hold() {
+        let (state, [a, b], cache) = two_places();
+        let on_b = cache.place(b.path()).unwrap();
+        let (i, even) = data_at(0x10, 0);
+        let (j, shared) = data_at(0x12, i + 1);
+        // shared is in the cache already, in its home a.
+        cache.admit(&shared, &data(j)).unwrap();
+        let hold = cache.hold_on(Some(on_b));
+        cache
+            .admit_batch(&[(even, data(i)), (shared, data(j))], Some(&hold))
+            .unwrap();
+        assert!(chunk_file(b.path(), &even).is_file(), "on its disk's place");
+        assert!(!chunk_file(a.path(), &even).exists(), "not in its home");
+        assert!(chunk_file(b.path(), &shared).is_file(), "copied there");
+        assert!(chunk_file(a.path(), &shared).is_file());
+        assert_eq!(settled(&cache).pinned_entries, 2);
+        // Pinned by a disk on a too: on both while pinned.
+        cache.pin(HashSet::from([shared]));
+        drop(hold);
+        settled(&cache);
+        assert!(chunk_file(a.path(), &shared).is_file() && chunk_file(b.path(), &shared).is_file());
+        assert!(chunk_file(b.path(), &even).is_file(), "one copy: kept");
+        // Unpinned: one copy, in its home.
+        cache.pin(HashSet::new());
+        settled(&cache);
+        assert!(chunk_file(a.path(), &shared).is_file());
+        assert!(!chunk_file(b.path(), &shared).exists());
+        // An eviction takes every copy.
+        let on_state = cache.place(state.path()).unwrap();
+        let hold = cache.hold_on(Some(on_state));
+        cache
+            .admit_batch(&[(shared, data(j))], Some(&hold))
+            .unwrap();
+        assert!(chunk_file(state.path(), &shared).is_file(), "root's place");
+        drop(hold);
+        assert_eq!(cache.evict(EvictTarget::All).unwrap().removed_entries, 2);
+        for dir in [a.path(), b.path(), state.path()] {
+            assert!(!chunk_file(dir, &shared).exists());
+            assert!(!chunk_file(dir, &even).exists());
+        }
+        assert_eq!(cache.place(Path::new("/elsewhere")), None);
+    }
+
+    /// The chunks a disk pins are copied onto its place, which has them
+    /// then, also when the place of their hash goes.
+    #[test]
+    fn pinned_chunks_are_kept_on_their_disks_place() {
+        let (state, [a, b], cache) = two_places();
+        let hashes: Vec<Hash> = (0..16).map(|i| admit(&cache, i)).collect();
+        let on_a = cache.place(a.path()).unwrap();
+        cache.pin(hashes.iter().copied().collect());
+        let copied = cache.keep_on(on_a, &hashes).unwrap();
+        let on_b_before = hashes
+            .iter()
+            .filter(|h| chunk_file(b.path(), h).is_file())
+            .count();
+        assert_eq!(copied, on_b_before, "those b had");
+        assert!(copied > 0, "some hash puts its chunk on b");
+        assert!(hashes.iter().all(|h| chunk_file(a.path(), h).is_file()));
+        assert_eq!(cache.keep_on(on_a, &hashes).unwrap(), 0, "once");
+        // b goes: a has them all.
+        drop(cache);
+        let cache = Cache::open_spread(state.path(), &[a.path().to_path_buf()], 1 << 30).unwrap();
+        assert!(hashes.iter().all(|h| cache.open_chunk(h).is_ok()));
     }
 
     #[test]
