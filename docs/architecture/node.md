@@ -208,14 +208,17 @@ in its environment) under systemd (`diskd-prepare.service`,
   key of the instance's: a new instance's disk reads as noise, not
   zeros. An instance store is known by its model in sysfs
   (`device/model`, trimmed), from a short list in the code, for now
-  `Amazon EC2 NVMe Instance Storage`. Noise is tested in blocks of
-  4 KiB: none has an aligned run of 64 zeros, each has at least 200 of
-  the 256 byte values, and no signature the step knows is in either
-  MiB. Random bytes fail that practically never (a run of zeros with
-  10^-150, too few values with 10^-387, over both MiB); headers and
-  tables are padded with zeros, and text and code use far fewer values.
-  Noise on a disk of another model is left alone (`noise, but it is not
-  an instance store`).
+  `Amazon EC2 NVMe Instance Storage`. Noise is tested in sectors of 512
+  bytes: each is all zeros, as AWS's are in the first 16 KiB and the last
+  15 KiB, or has no aligned run of 64 zeros and at least 160 of the 256
+  byte values; and no signature the step knows is in either MiB. A disk
+  whose ends are all zeros is empty as any other. Random bytes fail that
+  practically never (a run of zeros with 10^-150, 159 values or fewer
+  with 10^-32.8, over the 4096 sectors of both MiB; 512 random bytes
+  have 221.5 values on average); headers and tables are padded with
+  zeros, text and most sectors of code use far fewer values, and every
+  sector must pass. Noise on a disk of another model is left alone
+  (`noise, but it is not an instance store`).
 - **The signatures it knows**, for the log and so that no header is
   taken for noise: XFS, ext2/3/4 (its magic with revision 0 or 1),
   btrfs, swap, GPT, MBR (the boot signature with four entries each 0x00
