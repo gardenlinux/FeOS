@@ -218,7 +218,9 @@ in its environment) under systemd (`diskd-prepare.service`,
   `Amazon EC2 NVMe Instance Storage`. Noise is tested in sectors of 512
   bytes: each is all zeros, as AWS's are in the first 16 KiB and the last
   15 KiB, or has no aligned run of 64 zeros and at least 160 of the 256
-  byte values; and no signature the step knows is in either MiB. A disk
+  byte values, and at least half of each MiB's sectors are of the
+  latter (AWS's: 98 in 100); and no signature the step knows is in
+  either MiB. A disk
   whose ends are all zeros is empty as any other. Random bytes fail that
   practically never (a run of zeros with 10^-150, 159 values or fewer
   with 10^-32.8, over the 4096 sectors of both MiB; 512 random bytes

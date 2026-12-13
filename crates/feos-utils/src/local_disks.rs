@@ -95,7 +95,9 @@ const INSTANCE_STORE_MODELS: &[&str] = &["Amazon EC2 NVMe Instance Storage"];
 /// text uses far fewer values, and so do most sectors of machine code
 /// (of x86-64's, 1 to 3 in 100 pass alone), while every sector of a MiB
 /// must pass. Compressed data pass, as ciphertext does: noise is what neither
-/// can be told from.
+/// can be told from. At least half the sectors of each MiB must be noise,
+/// not zeros (the measured disks have 98 in 100), so that a MiB of zeros
+/// with a sector of dense data in it is not noise.
 const NOISE_SECTOR: usize = 512;
 const NOISE_ZERO_RUN: usize = 64;
 const NOISE_MIN_DISTINCT: usize = 160;
@@ -643,26 +645,34 @@ fn classify(head: &[u8], tail: &[u8], size: u64) -> Content {
 }
 
 /// Whether `bytes` are noise, sector by sector, with sectors of zeros
-/// among them: see [`NOISE_SECTOR`].
+/// among them, and at least half of them noise: see [`NOISE_SECTOR`].
 fn noise(bytes: &[u8]) -> bool {
-    bytes.chunks(NOISE_SECTOR).all(|sector| {
+    let mut sectors = 0;
+    let mut noisy = 0;
+    for sector in bytes.chunks(NOISE_SECTOR) {
+        sectors += 1;
         if sector.len() != NOISE_SECTOR {
             return false;
         }
         if sector.iter().all(|b| *b == 0) {
-            return true;
+            continue;
         }
         let mut seen = [false; 256];
         for byte in sector {
             seen[usize::from(*byte)] = true;
         }
-        !sector
+        let dense = !sector
             .as_chunks::<NOISE_ZERO_RUN>()
             .0
             .iter()
             .any(|run| run.iter().all(|b| *b == 0))
-            && seen.iter().filter(|seen| **seen).count() >= NOISE_MIN_DISTINCT
-    })
+            && seen.iter().filter(|seen| **seen).count() >= NOISE_MIN_DISTINCT;
+        if !dense {
+            return false;
+        }
+        noisy += 1;
+    }
+    sectors > 0 && 2 * noisy >= sectors
 }
 
 /// md's superblock magic, little-endian in 1.x and on the hosts FeOS
@@ -1509,6 +1519,18 @@ mod tests {
         let mut bytes = random(MIB, 3);
         bytes[sector..sector + NOISE_SECTOR].fill(0);
         assert!(noise(&bytes));
+        // Half the sectors zeros is noise still; one more is not.
+        let half = MIB / 2;
+        let mut bytes = random(MIB, 3);
+        bytes[..half].fill(0);
+        assert!(noise(&bytes));
+        bytes[..half + NOISE_SECTOR].fill(0);
+        assert!(!noise(&bytes));
+        // A MiB of zeros with one dense sector is not noise.
+        let mut bytes = vec![0; MIB];
+        bytes[sector..sector + NOISE_SECTOR]
+            .copy_from_slice(&random(MIB, 3)[sector..sector + NOISE_SECTOR]);
+        assert!(!noise(&bytes));
         // A sector of the values 1 to 159 only: no zeros, but too few
         // values; 1 to 160 are enough.
         let few = |values: usize| {
@@ -1525,12 +1547,12 @@ mod tests {
         assert!(!noise(&text[..MIB]));
         // Nor is a MiB that is not whole sectors.
         assert!(!noise(&random(MIB - 1, 5)));
-        // Noise at one end and zeros at the other is noise: every
-        // sector is one or the other. Text at the other is not.
+        // Noise at one end and zeros at the other is not noise: each
+        // MiB must be half noise. Nor is text at the other.
         let size = 4u64 << 30;
         assert_eq!(
             classify(&random(MIB, 1), &vec![0u8; MIB], size),
-            Content::Noise
+            Content::Other("bytes that are not zero, the first at 0".to_string())
         );
         assert_eq!(
             classify(&random(MIB, 1), &text[..MIB], size),
