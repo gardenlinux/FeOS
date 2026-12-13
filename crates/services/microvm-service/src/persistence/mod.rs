@@ -23,6 +23,10 @@ pub enum PersistenceError {
 
     #[error("Invalid state string '{0}' in database")]
     InvalidStateString(String),
+
+    /// The batch a change was written in was not committed.
+    #[error("The VM records were not kept: {0}")]
+    NotKept(String),
 }
 
 #[derive(Debug, Clone)]

@@ -161,7 +161,7 @@ nothing of the machine up but the pods' network ([below](#the-pods-network)).
 | `/var/lib/feos/volumes/<id>.pb` | a volume (a `feos.volume.v1.Volume`); `empty-layer.img`, the image of the volumes' empty L0 |
 | `/var/lib/feos/feosd.lock` | the lock of the one `feosd` on the node, with its pid |
 | `/var/lib/feos/suspended-for-stop.json` | the pods a stop of `feosd` suspended, for the next `feosd` to resume ([On Kubernetes](#on-kubernetes)) |
-| `/var/lib/feos/vms.db` | the microVM records (SQLite, in WAL mode, with `vms.db-wal` and `vms.db-shm` beside it), by the pod's ID: a UUID as its 16 bytes, a short ID as text |
+| `/var/lib/feos/vms.db` | the microVM records (SQLite, in WAL mode, with `vms.db-wal` and `vms.db-shm` beside it), by the pod's ID: a UUID as its 16 bytes, a short ID as text ([records](#the-microvms-records)) |
 | `/var/lib/feos/vms/firecracker/<id>/` | a microVM's jail on root: `jail.json` and the chroot `root/` |
 | `/var/lib/feos/disk/` | diskd's state: the pods' disks, the chunk cache ([disk.md](disk.md)), the lock `diskd.lock` |
 | `<place>/vms/firecracker/<id>/` | the jail of a microVM on a place |
@@ -1293,6 +1293,40 @@ the pod service waits for it. A microVM has one data disk at most and
 its volumes after it, in their order, which Firecracker opens with a
 writeback cache, so that the guest's flushes reach diskd, and no huge
 pages, which Firecracker backs neither an initramfs nor a balloon with.
+
+### The microVMs' records
+
+The microVMs' records are in `/var/lib/feos/vms.db`: each microVM's
+state and why, its VMM's pid and its configuration. One loop, the
+dispatcher, reads and writes them, on SQLite's one connection, and takes
+the microVMs' events, a worker's change of state, a VMM that ended, a
+guest that attached, before the calls: a call finds every event recorded
+that was sent before it, and a worker sends its event before it answers.
+
+- What waits when the loop takes a call or an event is taken with it,
+  events first, 256 at most, in one transaction, committed once: a group
+  commit. A commit syncs SQLite's log (WAL), which takes ~5 ms on a
+  node's disk and tens of ms while the disk writes back much else; a
+  pod costs four writes (its create, its `Created`, its `Running`, its
+  delete; an event's state and pid are one write), and the pods that
+  come at once share their syncs.
+- What rests on a change is done once it is kept: a call's answer, the
+  worker it starts, an event sent on to the streams. What rests on a
+  record that the batch did not change is done at once. A batch that is
+  not kept fails what rested on it, with `INTERNAL`, and sends none of
+  its events on.
+- Every commit is durable (`synchronous=FULL`), not only against a crash
+  of `feosd`, as `NORMAL` would be: with it, a crash of the node loses
+  the commits since SQLite last synced its log, while the pods' records
+  are kept durably. A pod recorded `RUNNING` whose microVM's `Running`,
+  `Created` or record was lost would then stay running after a reboot:
+  the service, when it starts, marks a microVM stopped only if it was
+  recorded running. A pod suspended whose microVM's `Suspended` was
+  lost would not resume: its microVM is marked stopped instead.
+- A stream of events (`StreamVmEvents`) follows the events sent on from
+  the moment its states are read; its client is written to in a task,
+  as is a console's (`StreamVmConsole`), whose first message, which
+  names the microVM, the loop does not wait for.
 
 ### The suspend's budget
 

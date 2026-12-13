@@ -10,7 +10,7 @@ use crate::{
     },
     error::VmServiceError,
     guest::Guests,
-    persistence::repository::VmRepository,
+    persistence::repository::{Batch, VmRepository},
     vmm::{factory, Hypervisor, VmmType},
     worker, Command, VmEventWrapper,
 };
@@ -19,7 +19,17 @@ use feos_utils::pod_id::PodId;
 use log::{debug, error, info};
 use prost::Message;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
+
+/// The commands and events kept by one commit at most: past it, a batch
+/// that keeps them waiting answers none of them.
+const BATCH: usize = 256;
+/// A batch that takes longer than this, its commit with it, is logged.
+const SLOW_BATCH: Duration = Duration::from_millis(250);
+/// The events sent on that a stream may fall behind by. A batch sends its
+/// events on at once, after its commit, as many as it took.
+const STATUS_EVENTS: usize = 4096;
 
 pub struct VmServiceDispatcher {
     rx: mpsc::Receiver<Command>,
@@ -35,7 +45,7 @@ pub struct VmServiceDispatcher {
 impl VmServiceDispatcher {
     pub async fn new(rx: mpsc::Receiver<Command>, db_url: &str) -> Result<Self, VmServiceError> {
         let (event_bus_tx, event_bus_rx_for_dispatcher) = mpsc::channel(32);
-        let (status_channel_tx, _) = broadcast::channel(32);
+        let (status_channel_tx, _) = broadcast::channel(STATUS_EVENTS);
         let (healthcheck_cancel_bus, _) = broadcast::channel::<PodId>(32);
         let hypervisor = Arc::from(factory(VmmType::Firecracker));
         let guests = Guests::new(event_bus_tx.clone());
@@ -79,74 +89,154 @@ impl VmServiceDispatcher {
             // their senders wait on a bounded channel. Commands first, a
             // steady stream of them, such as waiters asking for a VM's
             // record, kept out the events that would end their waits.
-            tokio::select! {
+            let first = tokio::select! {
                 biased;
-                Some(event) = self.event_bus_rx_for_dispatcher.recv() => {
-                    self.handle_vm_event(event).await;
-                }
-                Some(cmd) = self.rx.recv() => {
-                    let hypervisor = self.hypervisor.clone();
-                    let event_bus_tx = self.event_bus_tx.clone();
-                    let status_channel_tx = self.status_channel_tx.clone();
-                    let guests = self.guests.clone();
-
-                    match cmd {
-                        Command::CreateVm(req, responder) => {
-                            handle_create_vm_command(&self.repository, req, responder, hypervisor, event_bus_tx, guests).await;
-                        }
-                        Command::StartVm(req, responder) => {
-                            handle_start_vm_command(&self.repository, req, responder, hypervisor, event_bus_tx, &self.healthcheck_cancel_bus, guests).await;
-                        }
-                        // Here, not in a task: it sees every event sent
-                        // before it, and the records have one connection,
-                        // which reads in tasks would take ahead of the
-                        // events' writes.
-                        Command::GetVm(req, responder) => {
-                            handle_get_vm_command(&self.repository, req, responder, &guests).await;
-                        }
-                        Command::StreamVmEvents(req, stream_tx) => {
-                            handle_stream_vm_events_command(&self.repository, req, stream_tx, status_channel_tx).await;
-                        }
-                        Command::DeleteVm(req, responder) => {
-                            handle_delete_vm_command(&self.repository, &self.healthcheck_cancel_bus, req, responder, hypervisor, event_bus_tx, guests).await;
-                        }
-                        Command::StreamVmConsole(input_stream, output_tx) => {
-                            handle_stream_vm_console_command(&self.repository, input_stream, output_tx, hypervisor).await;
-                        }
-                        Command::PingVm(req, responder) => {
-                            tokio::spawn(worker::handle_ping_vm(req, responder, hypervisor));
-                        }
-                        Command::ShutdownVm(req, responder) => {
-                            handle_shutdown_vm_command(&self.repository, req, responder, hypervisor, event_bus_tx).await;
-                        }
-                        Command::SuspendVm(req, responder) => {
-                            handle_suspend_vm_command(&self.repository, req, responder, hypervisor, event_bus_tx, guests).await;
-                        }
-                        Command::ResumeVm(req, responder) => {
-                            handle_resume_vm_command(&self.repository, req, responder, hypervisor, event_bus_tx, &self.healthcheck_cancel_bus, guests).await;
-                        }
-                        Command::CheckFree(vm_id, responder) => {
-                            let busy = match hypervisor.check_free(&vm_id) {
-                                Ok(()) => None,
-                                Err(crate::vmm::VmmError::Busy(why)) => Some(why),
-                                Err(e) => Some(e.to_string()),
-                            };
-                            let _ = responder.send(busy);
-                        }
-                        Command::SetGuestNetwork(vm_id, network, responder) => {
-                            handle_set_guest_network_command(&self.repository, vm_id, network, responder, guests).await;
-                        }
-                    }
-                },
+                Some(event) = self.event_bus_rx_for_dispatcher.recv() => Taken::Event(event),
+                Some(cmd) = self.rx.recv() => Taken::Command(Box::new(cmd)),
                 else => {
                     info!("VmDispatcher: A channel closed, shutting down.");
                     break;
                 }
+            };
+            // What waits meanwhile is taken too, in the same order, and
+            // kept by one commit: each commit syncs the records' log, which
+            // takes milliseconds, and tens of them when the disk writes
+            // back much else. Every answer, worker and event sent on that
+            // rests on a change comes after the commit (`Batch::then_for`).
+            let started = Instant::now();
+            let mut batch = self.repository.begin().await;
+            let mut taken = 0;
+            let mut next = Some(first);
+            while let Some(item) = next.take() {
+                taken += 1;
+                match item {
+                    Taken::Event(event) => self.handle_vm_event(&mut batch, event).await,
+                    Taken::Command(cmd) => {
+                        // An event sent before the command is in its
+                        // channel by now: it goes first.
+                        while let Ok(event) = self.event_bus_rx_for_dispatcher.try_recv() {
+                            taken += 1;
+                            self.handle_vm_event(&mut batch, event).await;
+                        }
+                        self.handle_command(&mut batch, *cmd).await;
+                    }
+                }
+                if taken < BATCH {
+                    next = match self.event_bus_rx_for_dispatcher.try_recv() {
+                        Ok(event) => Some(Taken::Event(event)),
+                        Err(_) => self
+                            .rx
+                            .try_recv()
+                            .ok()
+                            .map(|cmd| Taken::Command(Box::new(cmd))),
+                    };
+                }
+            }
+            let handled = started.elapsed();
+            let (waited, committed) = batch.commit().await;
+            if handled + committed >= SLOW_BATCH {
+                info!(
+                    "VmDispatcher: {taken} commands and events took {} ms, their commit {} ms, {waited} waiting for it",
+                    handled.as_millis(),
+                    committed.as_millis()
+                );
             }
         }
     }
 
-    async fn handle_vm_event(&mut self, event_wrapper: VmEventWrapper) {
+    async fn handle_command(&mut self, batch: &mut Batch, cmd: Command) {
+        let hypervisor = self.hypervisor.clone();
+        let event_bus_tx = self.event_bus_tx.clone();
+        let status_channel_tx = self.status_channel_tx.clone();
+        let guests = self.guests.clone();
+
+        match cmd {
+            Command::CreateVm(req, responder) => {
+                handle_create_vm_command(batch, req, responder, hypervisor, event_bus_tx, guests)
+                    .await;
+            }
+            Command::StartVm(req, responder) => {
+                handle_start_vm_command(
+                    batch,
+                    req,
+                    responder,
+                    hypervisor,
+                    event_bus_tx,
+                    &self.healthcheck_cancel_bus,
+                    guests,
+                )
+                .await;
+            }
+            // Here, not in a task: it sees every event sent before it, and
+            // the records have one connection, which reads in tasks would
+            // take ahead of the events' writes.
+            Command::GetVm(req, responder) => {
+                handle_get_vm_command(batch, req, responder, &guests).await;
+            }
+            Command::StreamVmEvents(req, stream_tx) => {
+                handle_stream_vm_events_command(batch, req, stream_tx, status_channel_tx).await;
+            }
+            Command::DeleteVm(req, responder) => {
+                handle_delete_vm_command(
+                    batch,
+                    &self.healthcheck_cancel_bus,
+                    req,
+                    responder,
+                    hypervisor,
+                    event_bus_tx,
+                    guests,
+                )
+                .await;
+            }
+            Command::StreamVmConsole(input_stream, output_tx) => {
+                handle_stream_vm_console_command(
+                    self.repository.clone(),
+                    input_stream,
+                    output_tx,
+                    hypervisor,
+                );
+            }
+            Command::PingVm(req, responder) => {
+                tokio::spawn(worker::handle_ping_vm(req, responder, hypervisor));
+            }
+            Command::ShutdownVm(req, responder) => {
+                handle_shutdown_vm_command(batch, req, responder, hypervisor, event_bus_tx).await;
+            }
+            Command::SuspendVm(req, responder) => {
+                handle_suspend_vm_command(batch, req, responder, hypervisor, event_bus_tx, guests)
+                    .await;
+            }
+            Command::ResumeVm(req, responder) => {
+                handle_resume_vm_command(
+                    batch,
+                    req,
+                    responder,
+                    hypervisor,
+                    event_bus_tx,
+                    &self.healthcheck_cancel_bus,
+                    guests,
+                )
+                .await;
+            }
+            Command::CheckFree(vm_id, responder) => {
+                let busy = match hypervisor.check_free(&vm_id) {
+                    Ok(()) => None,
+                    Err(crate::vmm::VmmError::Busy(why)) => Some(why),
+                    Err(e) => Some(e.to_string()),
+                };
+                let _ = responder.send(busy);
+            }
+            Command::SetGuestNetwork(vm_id, network, responder) => {
+                handle_set_guest_network_command(batch, vm_id, network, responder, guests).await;
+            }
+        }
+    }
+
+    /// Records the event's change of its VM, its state and its VMM's pid
+    /// in one write, and sends it on once that is kept. A change of state
+    /// whose record is gone is not sent on; other events change no record
+    /// and are sent on as they are.
+    async fn handle_vm_event(&mut self, batch: &mut Batch, event_wrapper: VmEventWrapper) {
         let event_to_forward = event_wrapper.clone();
         let event = event_wrapper.event;
 
@@ -169,78 +259,88 @@ impl VmServiceDispatcher {
             }
         };
 
-        if let Some(pid) = event_wrapper.process_id {
-            info!("DatabaseUpdate: Updating pid for VM {parsed_id} to {pid}");
-            if let Err(e) = self.repository.update_vm_pid(parsed_id, pid).await {
-                error!("DatabaseUpdate: Failed to update pid for VM {parsed_id}: {e}");
-            }
-        }
-
-        match &event.data {
+        let state_change = match &event.data {
             Some(data) if data.type_url.contains("VmStateChangedEvent") => {
-                self.handle_vm_state_changed_event(data, parsed_id, &event.vm_id, event_to_forward)
-                    .await;
-            }
-            // Other events change no record.
-            _ => {
-                let _ = self.status_channel_tx.send(event_to_forward);
-            }
-        }
-    }
-
-    async fn handle_vm_state_changed_event(
-        &mut self,
-        data: &prost_types::Any,
-        parsed_id: PodId,
-        vm_id: &str,
-        event_to_forward: VmEventWrapper,
-    ) {
-        match VmStateChangedEvent::decode(&*data.value) {
-            Ok(state_change) => {
-                let new_state = match VmState::try_from(state_change.new_state) {
-                    Ok(s) => s,
+                match decode_state_change(data) {
+                    Ok(change) => Some(change),
                     Err(e) => {
-                        error!(
-                            "DatabaseUpdate: Invalid VmState value '{}' in event: {e}",
-                            state_change.new_state
-                        );
+                        error!("DatabaseUpdate: {e} for VM {}", event.vm_id);
                         return;
-                    }
-                };
-
-                info!(
-                    "DatabaseUpdate: Updating status for VM {parsed_id} to {new_state:?} with message: '{}'",
-                    state_change.reason
-                );
-                match self
-                    .repository
-                    .update_vm_status(parsed_id, new_state, &state_change.reason)
-                    .await
-                {
-                    Ok(true) => {
-                        if let Err(e) = self.status_channel_tx.send(event_to_forward) {
-                            debug!(
-                                "VmDispatcher: Failed to forward successful VM status event for {vm_id}: {e}"
-                            );
-                        }
-                    }
-                    Ok(false) => {
-                        info!(
-                            "DatabaseUpdate: Update for VM {parsed_id} was a no-op (record likely already deleted). Event not forwarded."
-                        );
-                    }
-                    Err(e) => {
-                        error!(
-                            "DatabaseUpdate: Failed to execute status update for VM {parsed_id}: {e}"
-                        );
                     }
                 }
             }
-            Err(e) => {
-                error!("DatabaseUpdate: Failed to decode VmStateChangedEvent for VM {vm_id}: {e}");
-            }
+            _ => None,
+        };
+
+        let pid = event_wrapper.process_id;
+        if let Some(pid) = pid {
+            info!("DatabaseUpdate: Updating pid for VM {parsed_id} to {pid}");
         }
+        if let Some((new_state, reason)) = &state_change {
+            info!(
+                "DatabaseUpdate: Updating status for VM {parsed_id} to {new_state:?} with message: '{reason}'"
+            );
+        }
+        let updated = match (&state_change, pid) {
+            (None, None) => Ok(true),
+            (status, pid) => {
+                let status = status
+                    .as_ref()
+                    .map(|(state, reason)| (*state, reason.as_str()));
+                batch.update_vm(parsed_id, status, pid).await
+            }
+        };
+        let forward = match (updated, state_change.is_some()) {
+            (Ok(true), _) => true,
+            (Ok(false), true) => {
+                info!(
+                    "DatabaseUpdate: Update for VM {parsed_id} was a no-op (record likely already deleted). Event not forwarded."
+                );
+                false
+            }
+            (Err(e), true) => {
+                error!("DatabaseUpdate: Failed to execute status update for VM {parsed_id}: {e}");
+                false
+            }
+            (Err(e), false) => {
+                error!("DatabaseUpdate: Failed to update pid for VM {parsed_id}: {e}");
+                true
+            }
+            (Ok(false), false) => true,
+        };
+        if !forward {
+            return;
+        }
+        let status_channel_tx = self.status_channel_tx.clone();
+        let vm_id = event.vm_id;
+        batch.then_for(Some(parsed_id), move |kept| match kept {
+            Ok(()) => {
+                if let Err(e) = status_channel_tx.send(event_to_forward) {
+                    debug!("VmDispatcher: Failed to forward VM event for {vm_id}: {e}");
+                }
+            }
+            Err(e) => error!("VmDispatcher: Event for VM {vm_id} not forwarded: {e}"),
+        });
     }
+}
+
+/// A VM's new state and why, from a `VmStateChangedEvent`.
+fn decode_state_change(data: &prost_types::Any) -> Result<(VmState, String), String> {
+    let state_change = VmStateChangedEvent::decode(&*data.value)
+        .map_err(|e| format!("Failed to decode VmStateChangedEvent: {e}"))?;
+    let new_state = VmState::try_from(state_change.new_state).map_err(|e| {
+        format!(
+            "Invalid VmState value '{}' in event: {e}",
+            state_change.new_state
+        )
+    })?;
+    Ok((new_state, state_change.reason))
+}
+
+/// What the dispatcher took from its channels.
+enum Taken {
+    Event(VmEventWrapper),
+    Command(Box<Command>),
 }
 
 #[cfg(test)]

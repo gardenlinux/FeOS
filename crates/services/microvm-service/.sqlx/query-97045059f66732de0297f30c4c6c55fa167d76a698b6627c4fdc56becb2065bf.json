@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n            UPDATE vms\n            SET state = coalesce(?1, state), last_msg = coalesce(?2, last_msg),\n                pid = coalesce(?3, pid)\n            WHERE vm_id = ?4\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "97045059f66732de0297f30c4c6c55fa167d76a698b6627c4fdc56becb2065bf"
+}

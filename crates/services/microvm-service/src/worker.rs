@@ -172,12 +172,12 @@ pub async fn handle_start_vm(
     }
 }
 
+/// Streams the events sent on from the time `broadcast_rx` was subscribed.
 pub async fn handle_stream_vm_events(
     req: StreamVmEventsRequest,
     stream_tx: mpsc::Sender<Result<VmEvent, Status>>,
-    broadcast_tx: broadcast::Sender<VmEventWrapper>,
+    mut broadcast_rx: broadcast::Receiver<VmEventWrapper>,
 ) {
-    let mut broadcast_rx = broadcast_tx.subscribe();
     let vm_id_to_watch = req.vm_id;
 
     let watcher_desc = vm_id_to_watch

@@ -4,7 +4,10 @@
 use crate::{
     error::VmServiceError,
     guest::Guests,
-    persistence::{repository::VmRepository, VmRecord, VmStatus},
+    persistence::{
+        repository::{Batch, VmRepository},
+        PersistenceError, VmRecord, VmStatus,
+    },
     vmm::Hypervisor,
     worker, VmEventWrapper,
 };
@@ -46,7 +49,7 @@ fn vm_info(record: VmRecord, guests: &Guests) -> VmInfo {
 }
 
 async fn prepare_vm_creation(
-    repository: &VmRepository,
+    batch: &mut Batch,
     req: &CreateVmRequest,
     hypervisor: &dyn Hypervisor,
 ) -> Result<PodId, VmServiceError> {
@@ -67,7 +70,7 @@ async fn prepare_vm_creation(
 
     let (vm_id, is_user_provided) = vm_id_res?;
 
-    if is_user_provided && repository.get_vm(vm_id).await?.is_some() {
+    if is_user_provided && batch.get_vm(vm_id).await?.is_some() {
         return Err(VmServiceError::AlreadyExists(format!(
             "VM with ID {vm_id} already exists."
         )));
@@ -116,20 +119,20 @@ async fn prepare_vm_creation(
 
     // Its jail goes on its place from here on.
     crate::set_vm_place(&vm_id.to_string(), &record.config.place_dir);
-    repository.save_vm(&record).await?;
+    batch.save_vm(&record).await?;
     info!("VmDispatcher: Saved initial record for VM {vm_id}");
     Ok(vm_id)
 }
 
 async fn get_vm_info(
-    repository: &VmRepository,
+    batch: &mut Batch,
     req: &GetVmRequest,
     guests: &Guests,
 ) -> Result<VmInfo, VmServiceError> {
     let vm_id = PodId::parse(&req.vm_id)
         .map_err(|_| VmServiceError::InvalidArgument("Invalid VM ID format.".to_string()))?;
 
-    match repository.get_vm(vm_id).await? {
+    match batch.get_vm(vm_id).await? {
         Some(record) => Ok(vm_info(record, guests)),
         None => Err(VmServiceError::Vmm(crate::vmm::VmmError::VmNotFound(
             vm_id.to_string(),
@@ -139,12 +142,12 @@ async fn get_vm_info(
 
 async fn parse_vm_id_and_get_record(
     vm_id_str: &str,
-    repository: &VmRepository,
+    batch: &mut Batch,
 ) -> Result<(PodId, VmRecord), VmServiceError> {
     let vm_id = PodId::parse(vm_id_str)
         .map_err(|_| VmServiceError::InvalidArgument("Invalid VM ID format.".to_string()))?;
 
-    match repository.get_vm(vm_id).await? {
+    match batch.get_vm(vm_id).await? {
         Some(record) => Ok((vm_id, record)),
         None => Err(VmServiceError::Vmm(crate::vmm::VmmError::VmNotFound(
             vm_id.to_string(),
@@ -152,17 +155,41 @@ async fn parse_vm_id_and_get_record(
     }
 }
 
+/// What a call found, once the batch it ran in is kept: an error if it is
+/// not.
+fn once_kept<T>(
+    kept: Result<(), PersistenceError>,
+    result: Result<T, VmServiceError>,
+) -> Result<T, VmServiceError> {
+    kept.map_err(VmServiceError::from).and(result)
+}
+
+/// Answers once what the batch wrote of the VM's record before is kept:
+/// the answer may rest on it.
+fn answer<T: Send + 'static>(
+    batch: &mut Batch,
+    vm_id: Option<PodId>,
+    responder: oneshot::Sender<Result<T, VmServiceError>>,
+    result: Result<T, VmServiceError>,
+) {
+    batch.then_for(vm_id, move |kept| {
+        let _ = responder.send(once_kept(kept, result));
+    });
+}
+
 pub(crate) async fn handle_create_vm_command(
-    repository: &VmRepository,
+    batch: &mut Batch,
     req: CreateVmRequest,
     responder: oneshot::Sender<Result<CreateVmResponse, VmServiceError>>,
     hypervisor: Arc<dyn Hypervisor>,
     event_bus_tx: mpsc::Sender<VmEventWrapper>,
     guests: Arc<Guests>,
 ) {
-    let result = prepare_vm_creation(repository, &req, &*hypervisor).await;
+    let result = prepare_vm_creation(batch, &req, &*hypervisor).await;
 
-    match result {
+    // Made once its record is kept.
+    let vm_id = result.as_ref().ok().copied();
+    batch.then_for(vm_id, move |kept| match once_kept(kept, result) {
         Ok(vm_id) => {
             tokio::spawn(worker::handle_create_vm(
                 vm_id.to_string(),
@@ -181,157 +208,138 @@ pub(crate) async fn handle_create_vm_command(
                 );
             }
         }
-    }
+    });
 }
 
 pub(crate) async fn handle_get_vm_command(
-    repository: &VmRepository,
+    batch: &mut Batch,
     req: GetVmRequest,
     responder: oneshot::Sender<Result<VmInfo, VmServiceError>>,
     guests: &Guests,
 ) {
-    let result = get_vm_info(repository, &req, guests).await;
+    let result = get_vm_info(batch, &req, guests).await;
 
-    if responder.send(result).is_err() {
-        error!("VmDispatcher: Failed to send response for GetVm.");
+    // What it read is kept before it is told.
+    batch.then_for(PodId::parse(&req.vm_id).ok(), move |kept| {
+        if responder.send(once_kept(kept, result)).is_err() {
+            error!("VmDispatcher: Failed to send response for GetVm.");
+        }
+    });
+}
+
+fn initial_event(vm_id: String, record: &VmRecord, reason: String) -> VmEvent {
+    let state_change_event = VmStateChangedEvent {
+        new_state: record.status.state as i32,
+        reason,
+    };
+    VmEvent {
+        vm_id,
+        id: Uuid::new_v4().to_string(),
+        component_id: "microvm-service-db".to_string(),
+        data: Some(Any {
+            type_url: "type.googleapis.com/feos.microvm.v1.VmStateChangedEvent".to_string(),
+            value: state_change_event.encode_to_vec(),
+        }),
     }
 }
 
+/// Streams the VM's state, or every VM's, as the records have it, then
+/// every event sent on from here: the stream follows the events from the
+/// moment the states are read, so that it misses none in between. The
+/// states and the events go to the client in a task, which waits for it.
 pub(crate) async fn handle_stream_vm_events_command(
-    repository: &VmRepository,
+    batch: &mut Batch,
     req: StreamVmEventsRequest,
     stream_tx: mpsc::Sender<Result<VmEvent, Status>>,
     status_channel_tx: broadcast::Sender<VmEventWrapper>,
 ) {
-    if let Some(vm_id_str) = req.vm_id.clone() {
-        let vm_id = match PodId::parse(&vm_id_str) {
-            Ok(id) => id,
-            Err(_) => {
-                let status = Status::invalid_argument("Invalid VM ID format.");
-                if stream_tx.send(Err(status)).await.is_err() {
-                    warn!("StreamEvents: Client for {vm_id_str} disconnected before error could be sent.");
-                }
-                return;
-            }
-        };
-
-        match repository.get_vm(vm_id).await {
-            Ok(Some(record)) => {
-                info!(
-                    "StreamEvents: Sending initial state for VM {vm_id_str}: {:?}",
-                    record.status.state
-                );
-                let state_change_event = VmStateChangedEvent {
-                    new_state: record.status.state as i32,
-                    reason: record.status.last_msg,
-                };
-                let initial_event = VmEvent {
-                    vm_id: vm_id_str.clone(),
-                    id: Uuid::new_v4().to_string(),
-                    component_id: "microvm-service-db".to_string(),
-                    data: Some(Any {
-                        type_url: "type.googleapis.com/feos.microvm.v1.VmStateChangedEvent"
-                            .to_string(),
-                        value: state_change_event.encode_to_vec(),
-                    }),
-                };
-
-                if stream_tx.send(Ok(initial_event)).await.is_err() {
+    let initial: Result<Vec<VmEvent>, Status> = match req.vm_id.clone() {
+        Some(vm_id_str) => match PodId::parse(&vm_id_str) {
+            Err(_) => Err(Status::invalid_argument("Invalid VM ID format.")),
+            Ok(vm_id) => match batch.get_vm(vm_id).await {
+                Ok(Some(record)) => {
                     info!(
-                        "StreamEvents: Client for {vm_id_str} disconnected before live events could be streamed."
+                        "StreamEvents: Sending initial state for VM {vm_id_str}: {:?}",
+                        record.status.state
                     );
-                    return;
+                    let reason = record.status.last_msg.clone();
+                    Ok(vec![initial_event(vm_id_str, &record, reason)])
                 }
-
-                tokio::spawn(worker::handle_stream_vm_events(
-                    req,
-                    stream_tx,
-                    status_channel_tx,
-                ));
-            }
-            Ok(None) => {
-                warn!("VM with ID {vm_id} not found");
-                if stream_tx
-                    .send(Err(Status::not_found(format!(
-                        "VM with ID {vm_id} not found"
-                    ))))
-                    .await
-                    .is_err()
-                {
-                    warn!(
-                        "StreamEvents: Client for {vm_id_str} disconnected before not-found error could be sent."
-                    );
+                Ok(None) => {
+                    warn!("VM with ID {vm_id} not found");
+                    Err(Status::not_found(format!("VM with ID {vm_id} not found")))
                 }
-            }
-            Err(e) => {
-                error!("StreamEvents: Failed to get VM {vm_id_str} from database for event stream: {e}");
-                if stream_tx
-                    .send(Err(Status::internal(
+                Err(e) => {
+                    error!("StreamEvents: Failed to get VM {vm_id_str} from database for event stream: {e}");
+                    Err(Status::internal(
                         "Failed to retrieve VM information for event stream.",
-                    )))
-                    .await
-                    .is_err()
-                {
-                    warn!("StreamEvents: Client for {vm_id_str} disconnected before internal-error could be sent.");
+                    ))
+                }
+            },
+        },
+        None => {
+            info!("StreamEvents: Request to stream events for all VMs received.");
+            match batch.list_all_vms().await {
+                Ok(records) => {
+                    info!(
+                        "StreamEvents: Found {} existing VMs to send initial state for.",
+                        records.len()
+                    );
+                    Ok(records
+                        .iter()
+                        .map(|record| {
+                            let reason =
+                                format!("Initial state from DB: {}", record.status.last_msg);
+                            initial_event(record.vm_id.to_string(), record, reason)
+                        })
+                        .collect())
+                }
+                Err(e) => {
+                    error!(
+                        "StreamEvents: Failed to list all VMs from database for event stream: {e}"
+                    );
+                    Err(Status::internal(
+                        "Failed to retrieve initial VM list for event stream.",
+                    ))
                 }
             }
         }
-    } else {
-        info!("StreamEvents: Request to stream events for all VMs received.");
-        match repository.list_all_vms().await {
-            Ok(records) => {
-                info!(
-                    "StreamEvents: Found {} existing VMs to send initial state for.",
-                    records.len()
-                );
-                for record in records {
-                    let state_change_event = VmStateChangedEvent {
-                        new_state: record.status.state as i32,
-                        reason: format!("Initial state from DB: {}", record.status.last_msg),
-                    };
-                    let initial_event = VmEvent {
-                        vm_id: record.vm_id.to_string(),
-                        id: Uuid::new_v4().to_string(),
-                        component_id: "microvm-service-db".to_string(),
-                        data: Some(Any {
-                            type_url: "type.googleapis.com/feos.microvm.v1.VmStateChangedEvent"
-                                .to_string(),
-                            value: state_change_event.encode_to_vec(),
-                        }),
-                    };
-
-                    if stream_tx.send(Ok(initial_event)).await.is_err() {
-                        info!("StreamEvents: Client for all VMs disconnected while sending initial states.");
-                        return;
+    };
+    let live = status_channel_tx.subscribe();
+    let watched = req.vm_id.clone().unwrap_or_else(|| "all VMs".to_string());
+    let vm_id = req.vm_id.as_deref().and_then(|id| PodId::parse(id).ok());
+    batch.then_for(vm_id, move |kept| {
+        let initial = match kept {
+            Ok(()) => initial,
+            Err(e) => {
+                error!("StreamEvents: The states for {watched} were not kept: {e}");
+                Err(Status::internal("The VM records were not kept."))
+            }
+        };
+        tokio::spawn(async move {
+            match initial {
+                Ok(events) => {
+                    for event in events {
+                        if stream_tx.send(Ok(event)).await.is_err() {
+                            info!("StreamEvents: Client for {watched} disconnected before live events could be streamed.");
+                            return;
+                        }
+                    }
+                    info!("StreamEvents: Initial states sent. Starting live event stream for {watched}.");
+                    worker::handle_stream_vm_events(req, stream_tx, live).await;
+                }
+                Err(status) => {
+                    if stream_tx.send(Err(status)).await.is_err() {
+                        warn!("StreamEvents: Client for {watched} disconnected before the error could be sent.");
                     }
                 }
             }
-            Err(e) => {
-                error!("StreamEvents: Failed to list all VMs from database for event stream: {e}");
-                if stream_tx
-                    .send(Err(Status::internal(
-                        "Failed to retrieve initial VM list for event stream.",
-                    )))
-                    .await
-                    .is_err()
-                {
-                    warn!("StreamEvents: Client for all VMs disconnected before internal-error could be sent.");
-                }
-                return;
-            }
-        }
-
-        info!("StreamEvents: Initial states sent. Starting live event stream for all VMs.");
-        tokio::spawn(worker::handle_stream_vm_events(
-            req,
-            stream_tx,
-            status_channel_tx,
-        ));
-    }
+        });
+    });
 }
 
 pub(crate) async fn handle_delete_vm_command(
-    repository: &VmRepository,
+    batch: &mut Batch,
     healthcheck_cancel_bus: &broadcast::Sender<PodId>,
     req: DeleteVmRequest,
     responder: oneshot::Sender<Result<DeleteVmResponse, VmServiceError>>,
@@ -349,52 +357,52 @@ pub(crate) async fn handle_delete_vm_command(
         }
     };
 
-    match repository.get_vm(vm_id).await {
+    let process_id_to_kill = match batch.get_vm(vm_id).await {
         Ok(Some(record)) => {
-            let process_id_to_kill = record.status.process_id;
-
-            if let Err(e) = repository.delete_vm(vm_id).await {
+            if let Err(e) = batch.delete_vm(vm_id).await {
                 error!("Failed to delete VM {vm_id} from database: {e}");
-                let _ = responder.send(Err(e.into()));
+                batch.then_for(Some(vm_id), move |_| {
+                    let _ = responder.send(Err(e.into()));
+                });
                 return;
             }
             info!("VmDispatcher: Deleted record for VM {vm_id} from database.");
-
-            if let Err(e) = healthcheck_cancel_bus.send(vm_id) {
-                warn!("VmDispatcher: Failed to send healthcheck cancellation for {vm_id}: {e}");
-            }
-
-            tokio::spawn(worker::handle_delete_vm(
-                req,
-                process_id_to_kill,
-                responder,
-                hypervisor,
-                event_bus_tx,
-                guests,
-            ));
+            record.status.process_id
         }
         Ok(None) => {
             let msg = format!("VM with ID {vm_id} not found in database for deletion");
             warn!("VmDispatcher: {msg}. Still attempting hypervisor cleanup.");
-
-            if let Err(e) = healthcheck_cancel_bus.send(vm_id) {
-                warn!("VmDispatcher: Failed to send healthcheck cancellation for {vm_id}: {e}");
-            }
-
-            tokio::spawn(worker::handle_delete_vm(
-                req,
-                None,
-                responder,
-                hypervisor,
-                event_bus_tx,
-                guests,
-            ));
+            None
         }
         Err(e) => {
             error!("Failed to get VM {vm_id} from database: {e}");
-            let _ = responder.send(Err(e.into()));
+            batch.then_for(Some(vm_id), move |_| {
+                let _ = responder.send(Err(e.into()));
+            });
+            return;
         }
-    }
+    };
+
+    // The VM goes once its record is gone for good.
+    let healthcheck_cancel_bus = healthcheck_cancel_bus.clone();
+    batch.then_for(Some(vm_id), move |kept| {
+        if let Err(e) = kept {
+            let _ = responder.send(Err(e.into()));
+            return;
+        }
+        if let Err(e) = healthcheck_cancel_bus.send(vm_id) {
+            warn!("VmDispatcher: Failed to send healthcheck cancellation for {vm_id}: {e}");
+        }
+
+        tokio::spawn(worker::handle_delete_vm(
+            req,
+            process_id_to_kill,
+            responder,
+            hypervisor,
+            event_bus_tx,
+            guests,
+        ));
+    });
 }
 
 async fn get_attach_message(stream: &mut crate::ConsoleInput) -> Result<String, Status> {
@@ -412,56 +420,69 @@ async fn get_attach_message(stream: &mut crate::ConsoleInput) -> Result<String, 
     }
 }
 
-pub(crate) async fn handle_stream_vm_console_command(
-    repository: &VmRepository,
+/// Bridges a console client to its VM's console, in a task: the client's
+/// attach message, which names the VM, may come late or never, and the
+/// dispatcher does not wait for it. The VM's record is read then, outside
+/// the dispatcher.
+pub(crate) fn handle_stream_vm_console_command(
+    repository: VmRepository,
     mut input_stream: crate::ConsoleInput,
     output_tx: mpsc::Sender<Result<StreamVmConsoleResponse, Status>>,
     hypervisor: Arc<dyn Hypervisor>,
 ) {
-    let vm_id_str = match get_attach_message(&mut input_stream).await {
-        Ok(id) => id,
-        Err(status) => {
-            let _ = output_tx.send(Err(status)).await;
-            return;
-        }
-    };
+    tokio::spawn(async move {
+        let vm_id_str = match get_attach_message(&mut input_stream).await {
+            Ok(id) => id,
+            Err(status) => {
+                let _ = output_tx.send(Err(status)).await;
+                return;
+            }
+        };
 
-    let (_vm_id, record) = match parse_vm_id_and_get_record(&vm_id_str, repository).await {
-        Ok(result) => result,
-        Err(e) => {
-            if output_tx.send(Err(e.into())).await.is_err() {
+        let record = match PodId::parse(&vm_id_str) {
+            Err(_) => Err(VmServiceError::InvalidArgument(
+                "Invalid VM ID format.".to_string(),
+            )),
+            Ok(vm_id) => match repository.get_vm(vm_id).await {
+                Ok(Some(record)) => Ok(record),
+                Ok(None) => Err(VmServiceError::Vmm(crate::vmm::VmmError::VmNotFound(
+                    vm_id.to_string(),
+                ))),
+                Err(e) => Err(e.into()),
+            },
+        };
+        let record = match record {
+            Ok(record) => record,
+            Err(e) => {
+                if output_tx.send(Err(e.into())).await.is_err() {
+                    warn!(
+                        "StreamConsole: Client for {vm_id_str} disconnected before error could be sent."
+                    );
+                }
+                return;
+            }
+        };
+
+        if record.status.state != VmState::Running {
+            let status = VmServiceError::InvalidState(format!(
+                "Cannot open console for VM in {:?} state. Must be in Running.",
+                record.status.state
+            ))
+            .into();
+            if output_tx.send(Err(status)).await.is_err() {
                 warn!(
-                    "StreamConsole: Client for {vm_id_str} disconnected before error could be sent."
+                    "StreamConsole: Client for {vm_id_str} disconnected before precondition error could be sent."
                 );
             }
             return;
         }
-    };
 
-    if record.status.state != VmState::Running {
-        let status = VmServiceError::InvalidState(format!(
-            "Cannot open console for VM in {:?} state. Must be in Running.",
-            record.status.state
-        ))
-        .into();
-        if output_tx.send(Err(status)).await.is_err() {
-            warn!(
-                "StreamConsole: Client for {vm_id_str} disconnected before precondition error could be sent."
-            );
-        }
-        return;
-    }
-
-    tokio::spawn(worker::spawn_console_bridge(
-        vm_id_str,
-        input_stream,
-        output_tx,
-        hypervisor,
-    ));
+        worker::spawn_console_bridge(vm_id_str, input_stream, output_tx, hypervisor).await;
+    });
 }
 
 pub(crate) async fn handle_start_vm_command(
-    repository: &VmRepository,
+    batch: &mut Batch,
     req: StartVmRequest,
     responder: oneshot::Sender<Result<StartVmResponse, VmServiceError>>,
     hypervisor: Arc<dyn Hypervisor>,
@@ -469,10 +490,11 @@ pub(crate) async fn handle_start_vm_command(
     healthcheck_cancel_bus_tx: &broadcast::Sender<PodId>,
     guests: Arc<Guests>,
 ) {
-    let (_vm_id, record) = match parse_vm_id_and_get_record(&req.vm_id, repository).await {
+    let vm_id = PodId::parse(&req.vm_id).ok();
+    let (_vm_id, record) = match parse_vm_id_and_get_record(&req.vm_id, batch).await {
         Ok(result) => result,
         Err(e) => {
-            let _ = responder.send(Err(e));
+            answer(batch, vm_id, responder, Err(e));
             return;
         }
     };
@@ -482,58 +504,83 @@ pub(crate) async fn handle_start_vm_command(
         current_state,
         VmState::Created | VmState::Stopped | VmState::Suspended
     ) {
-        let _ = responder.send(Err(VmServiceError::InvalidState(format!(
+        answer(
+            batch,
+            vm_id,
+            responder,
+            Err(VmServiceError::InvalidState(format!(
             "Cannot start VM in {current_state:?} state. Must be in Created, Stopped or Suspended."
-        ))));
+            ))),
+        );
         return;
     }
 
     // Every boot is a new VMM process to watch.
     let cancel_bus = Some(healthcheck_cancel_bus_tx.subscribe());
 
-    tokio::spawn(worker::handle_start_vm(
-        req,
-        responder,
-        hypervisor,
-        event_bus_tx,
-        cancel_bus,
-        guests,
-    ));
+    batch.then_for(vm_id, move |kept| match kept {
+        Ok(()) => {
+            tokio::spawn(worker::handle_start_vm(
+                req,
+                responder,
+                hypervisor,
+                event_bus_tx,
+                cancel_bus,
+                guests,
+            ));
+        }
+        Err(e) => {
+            let _ = responder.send(Err(e.into()));
+        }
+    });
 }
 
 pub(crate) async fn handle_shutdown_vm_command(
-    repository: &VmRepository,
+    batch: &mut Batch,
     req: ShutdownVmRequest,
     responder: oneshot::Sender<Result<ShutdownVmResponse, VmServiceError>>,
     hypervisor: Arc<dyn Hypervisor>,
     event_bus_tx: mpsc::Sender<VmEventWrapper>,
 ) {
-    let (_vm_id, record) = match parse_vm_id_and_get_record(&req.vm_id, repository).await {
+    let vm_id = PodId::parse(&req.vm_id).ok();
+    let (_vm_id, record) = match parse_vm_id_and_get_record(&req.vm_id, batch).await {
         Ok(result) => result,
         Err(e) => {
-            let _ = responder.send(Err(e));
+            answer(batch, vm_id, responder, Err(e));
             return;
         }
     };
 
     let current_state = record.status.state;
     if current_state != VmState::Running {
-        let _ = responder.send(Err(VmServiceError::InvalidState(format!(
-            "Cannot shutdown VM in {current_state:?} state. Must be in Running."
-        ))));
+        answer(
+            batch,
+            vm_id,
+            responder,
+            Err(VmServiceError::InvalidState(format!(
+                "Cannot shutdown VM in {current_state:?} state. Must be in Running."
+            ))),
+        );
         return;
     }
 
-    tokio::spawn(worker::handle_shutdown_vm(
-        req,
-        responder,
-        hypervisor,
-        event_bus_tx,
-    ));
+    batch.then_for(vm_id, move |kept| match kept {
+        Ok(()) => {
+            tokio::spawn(worker::handle_shutdown_vm(
+                req,
+                responder,
+                hypervisor,
+                event_bus_tx,
+            ));
+        }
+        Err(e) => {
+            let _ = responder.send(Err(e.into()));
+        }
+    });
 }
 
 pub(crate) async fn handle_resume_vm_command(
-    repository: &VmRepository,
+    batch: &mut Batch,
     req: ResumeVmRequest,
     responder: oneshot::Sender<Result<ResumeVmResponse, VmServiceError>>,
     hypervisor: Arc<dyn Hypervisor>,
@@ -541,10 +588,11 @@ pub(crate) async fn handle_resume_vm_command(
     healthcheck_cancel_bus_tx: &broadcast::Sender<PodId>,
     guests: Arc<Guests>,
 ) {
-    let (_vm_id, record) = match parse_vm_id_and_get_record(&req.vm_id, repository).await {
+    let vm_id = PodId::parse(&req.vm_id).ok();
+    let (_vm_id, record) = match parse_vm_id_and_get_record(&req.vm_id, batch).await {
         Ok(result) => result,
         Err(e) => {
-            let _ = responder.send(Err(e));
+            answer(batch, vm_id, responder, Err(e));
             return;
         }
     };
@@ -553,45 +601,64 @@ pub(crate) async fn handle_resume_vm_command(
         // A new VMM process to watch. A snapshot from elsewhere goes into
         // a VM that never booted.
         (VmState::Suspended, false) | (VmState::Created, true) => {
-            tokio::spawn(worker::handle_restore_vm(
-                req,
-                responder,
-                hypervisor,
-                event_bus_tx,
-                healthcheck_cancel_bus_tx.subscribe(),
-                guests,
-            ));
+            let cancel_bus = healthcheck_cancel_bus_tx.subscribe();
+            batch.then_for(vm_id, move |kept| match kept {
+                Ok(()) => {
+                    tokio::spawn(worker::handle_restore_vm(
+                        req,
+                        responder,
+                        hypervisor,
+                        event_bus_tx,
+                        cancel_bus,
+                        guests,
+                    ));
+                }
+                Err(e) => {
+                    let _ = responder.send(Err(e.into()));
+                }
+            });
         }
         (current_state, remote) => {
             let wanted = if remote { "Created" } else { "Suspended" };
-            let _ = responder.send(Err(VmServiceError::InvalidState(format!(
-                "Cannot resume VM in {current_state:?} state. Must be in {wanted}."
-            ))));
+            answer(
+                batch,
+                vm_id,
+                responder,
+                Err(VmServiceError::InvalidState(format!(
+                    "Cannot resume VM in {current_state:?} state. Must be in {wanted}."
+                ))),
+            );
         }
     }
 }
 
 pub(crate) async fn handle_suspend_vm_command(
-    repository: &VmRepository,
+    batch: &mut Batch,
     req: SuspendVmRequest,
     responder: oneshot::Sender<Result<SuspendVmResponse, VmServiceError>>,
     hypervisor: Arc<dyn Hypervisor>,
     event_bus_tx: mpsc::Sender<VmEventWrapper>,
     guests: Arc<Guests>,
 ) {
-    let (_vm_id, record) = match parse_vm_id_and_get_record(&req.vm_id, repository).await {
+    let vm_id = PodId::parse(&req.vm_id).ok();
+    let (_vm_id, record) = match parse_vm_id_and_get_record(&req.vm_id, batch).await {
         Ok(result) => result,
         Err(e) => {
-            let _ = responder.send(Err(e));
+            answer(batch, vm_id, responder, Err(e));
             return;
         }
     };
 
     let current_state = record.status.state;
     if current_state != VmState::Running {
-        let _ = responder.send(Err(VmServiceError::InvalidState(format!(
-            "Cannot suspend VM in {current_state:?} state. Must be in Running."
-        ))));
+        answer(
+            batch,
+            vm_id,
+            responder,
+            Err(VmServiceError::InvalidState(format!(
+                "Cannot suspend VM in {current_state:?} state. Must be in Running."
+            ))),
+        );
         return;
     }
     let memory = record.config.memory.unwrap_or_default();
@@ -600,15 +667,22 @@ pub(crate) async fn handle_suspend_vm_command(
         .is_some_and(|balloon| balloon.free_page_reporting);
 
     let snapshot_timeout = crate::vmm::budget::snapshot_timeout(memory.size_mib);
-    tokio::spawn(worker::handle_suspend_vm(
-        req,
-        responder,
-        hypervisor,
-        event_bus_tx,
-        guests,
-        free_page_reporting,
-        snapshot_timeout,
-    ));
+    batch.then_for(vm_id, move |kept| match kept {
+        Ok(()) => {
+            tokio::spawn(worker::handle_suspend_vm(
+                req,
+                responder,
+                hypervisor,
+                event_bus_tx,
+                guests,
+                free_page_reporting,
+                snapshot_timeout,
+            ));
+        }
+        Err(e) => {
+            let _ = responder.send(Err(e.into()));
+        }
+    });
 }
 
 /// Gives the VM's guest another network configuration: the VM's record
@@ -616,31 +690,33 @@ pub(crate) async fn handle_suspend_vm_command(
 /// beside the dispatcher. A guest that is not attached gets it when it
 /// attaches or resumes.
 pub(crate) async fn handle_set_guest_network_command(
-    repository: &VmRepository,
+    batch: &mut Batch,
     vm_id: String,
     network: GuestNetworkConfig,
     responder: oneshot::Sender<Result<bool, VmServiceError>>,
     guests: Arc<Guests>,
 ) {
-    let kept = async {
-        let (_, mut record) = parse_vm_id_and_get_record(&vm_id, repository).await?;
+    let saved = async {
+        let (_, mut record) = parse_vm_id_and_get_record(&vm_id, batch).await?;
         record.config.guest_network = Some(network.clone());
         crate::vmm::validate_config(&record.config)?;
-        repository.save_vm(&record).await?;
+        batch.save_vm(&record).await?;
         Ok(())
     }
     .await;
-    if let Err(e) = kept {
-        let _ = responder.send(Err(e));
-        return;
-    }
-    tokio::spawn(async move {
-        let pushed = guests.reconfigure(&vm_id, network).await.map_err(|e| {
-            VmServiceError::InvalidState(format!(
-                "the guest did not take its network: {e}; it gets it when it attaches again"
-            ))
+    batch.then_for(PodId::parse(&vm_id).ok(), move |kept| {
+        if let Err(e) = once_kept(kept, saved) {
+            let _ = responder.send(Err(e));
+            return;
+        }
+        tokio::spawn(async move {
+            let pushed = guests.reconfigure(&vm_id, network).await.map_err(|e| {
+                VmServiceError::InvalidState(format!(
+                    "the guest did not take its network: {e}; it gets it when it attaches again"
+                ))
+            });
+            let _ = responder.send(pushed);
         });
-        let _ = responder.send(pushed);
     });
 }
 
