@@ -10,7 +10,7 @@ use feos_proto::microvm::{
     SuspendVmRequest, SuspendVmResponse, VmEvent, VmInfo,
 };
 use feos_utils::dispatch::dispatch_and_wait;
-use log::info;
+use log::{debug, info};
 use std::pin::Pin;
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, Stream};
@@ -109,7 +109,7 @@ impl MicroVmService for VmApiHandler {
     }
 
     async fn get_vm(&self, request: Request<GetVmRequest>) -> Result<Response<VmInfo>, Status> {
-        info!("VmApi: Received GetVm request.");
+        debug!("VmApi: Received GetVm request.");
         dispatch_and_wait(&self.dispatcher_tx, |resp_tx| {
             Command::GetVm(request.into_inner(), resp_tx)
         })
@@ -155,7 +155,7 @@ impl MicroVmService for VmApiHandler {
         &self,
         request: Request<PingVmRequest>,
     ) -> Result<Response<PingVmResponse>, Status> {
-        info!("VmApi: Received PingVm request.");
+        debug!("VmApi: Received PingVm request.");
         dispatch_and_wait(&self.dispatcher_tx, |resp_tx| {
             Command::PingVm(request.into_inner(), resp_tx)
         })
