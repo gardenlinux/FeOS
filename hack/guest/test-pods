@@ -21,6 +21,10 @@
 # AWS_*) from the environment or from FEOS_S3_ENV, by default
 # ~/.config/feos/diskd/s3.env. The tests use a key prefix of their own and
 # sweep it at the end; without an object store, they skip hibernation.
+#
+# FEOS_TEST_PLACES=N gives the node N places (ADR 0074), directories in
+# its /var/lib/feos/local, listed in /var/lib/feos/places before diskd and
+# feosd start; without, the node has root alone.
 set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -36,6 +40,7 @@ RUNNER_IMAGE="debian:13"
 FILTERS=("$@")
 [ ${#FILTERS[@]} -gt 0 ] || FILTERS=(pod_tests pod_disk_tests pod_volume_tests image_tests::test_image_lifecycle)
 S3_ENV="${FEOS_S3_ENV:-${HOME}/.config/feos/diskd/s3.env}"
+PLACES="${FEOS_TEST_PLACES:-0}"
 
 log() { printf '[test-pods] %s\n' "$*"; }
 
@@ -52,6 +57,9 @@ DISKD_BIN="${REPO_ROOT}/target/${TARGET}/release"
 # The object store's variables, by name: docker takes their values from
 # here, and nothing prints them.
 S3_VARS=(S3_BUCKET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ENDPOINT_URL AWS_REGION)
+# And the CA of a store whose certificate a private CA issued: a file the
+# container sees, in the repository or its target.
+[ -z "${SSL_CERT_FILE:-}" ] || S3_VARS+=(SSL_CERT_FILE)
 if [ -z "${S3_BUCKET:-}" ] && [ -r "${S3_ENV}" ]; then
   set -a
   # shellcheck disable=SC1090
@@ -119,6 +127,7 @@ docker run --rm --privileged --init \
   "${S3_ARGS[@]}" \
   -e DISKD_BIN="${DISKD_BIN}" \
   -e TEST_IMAGE_REF="${TEST_IMAGE_REF}" \
+  -e PLACES="${PLACES}" \
   -e PATH="${REPO_ROOT}/target/firecracker:/usr/sbin:/usr/bin:/sbin:/bin" \
   -e RUST_LOG=info \
   "${RUNNER_IMAGE}" \
@@ -129,6 +138,12 @@ docker run --rm --privileged --init \
     xargs -rn1 < /sys/fs/cgroup/cgroup.procs > /sys/fs/cgroup/init/cgroup.procs || :
     sed -e "s/ / +/g" -e "s/^/+/" /sys/fs/cgroup/cgroup.controllers \
       > /sys/fs/cgroup/cgroup.subtree_control
+    i=0
+    while [ "${i}" -lt "${PLACES}" ]; do
+      mkdir -p "/var/lib/feos/local/feos-${i}"
+      echo "feos-${i} /var/lib/feos/local/feos-${i}" >> /var/lib/feos/places
+      i=$((i + 1))
+    done
     state=/var/lib/feos/disk
     "${DISKD_BIN}/diskd" --state-dir "${state}" >/var/lib/feos/diskd.log 2>&1 &
     diskd=$!
@@ -142,7 +157,15 @@ docker run --rm --privileged --init \
     if [ -n "${S3_BUCKET:-}" ]; then
       $ctl sweep --no-grace >/dev/null || echo "the sweep of ${DISKD_S3_PREFIX} failed"
     fi
-    for pod in $(ls "${state}/live" 2>/dev/null); do $ctl stop "${pod}" >/dev/null 2>&1; done
+    for pod in $(ls "${state}/live" /var/lib/feos/local/*/disk/live 2>/dev/null | grep -v :); do
+      $ctl stop "${pod}" >/dev/null 2>&1
+    done
+    if [ "${PLACES}" -gt 0 ]; then
+      echo "pods per place:"
+      for place in /var/lib/feos/local/*; do
+        echo "  ${place}: $(ls "${place}/disk/live" 2>/dev/null | wc -l) disks, $(find "${place}/disk/cache" -type f 2>/dev/null | wc -l) chunks"
+      done
+    fi
     kill "${diskd}"
     [ "${status}" = 0 ] || tail -40 /var/lib/feos/diskd.log
     exit "${status}"' sh "${TEST_BIN}" --nocapture "${FILTERS[@]}"

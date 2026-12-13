@@ -1309,7 +1309,13 @@ type PodInfo struct {
 	// The values its shipped log lines are redacted of, as its create named
 	// them (CreatePodRequest.log_redact): kept in the record, and empty in
 	// every answer of the API.
-	LogRedact     []string `protobuf:"bytes,15,rep,name=log_redact,json=logRedact,proto3" json:"log_redact,omitempty"`
+	LogRedact []string `protobuf:"bytes,15,rep,name=log_redact,json=logRedact,proto3" json:"log_redact,omitempty"`
+	// The place on the node the pod lives on (ADR 0074), by its name in the
+	// node's places file: its disk's top, its volumes' new disks and its
+	// microVM's directory, with the memory a suspend writes. feosd picks it
+	// when the pod is created or restored, and the pod keeps it until then.
+	// "root" is /var/lib/feos; empty, a pod of before places, is on root.
+	Place         string `protobuf:"bytes,16,opt,name=place,proto3" json:"place,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1447,6 +1453,13 @@ func (x *PodInfo) GetLogRedact() []string {
 		return x.LogRedact
 	}
 	return nil
+}
+
+func (x *PodInfo) GetPlace() string {
+	if x != nil {
+		return x.Place
+	}
+	return ""
 }
 
 // A hibernation in flight.
@@ -3334,7 +3347,7 @@ const file_feos_pod_v1_pod_proto_rawDesc = "" +
 	"nameTables\x122\n" +
 	"\x15restrict_egress_names\x18\n" +
 	" \x01(\bR\x13restrictEgressNames\x12%\n" +
-	"\x0eegress_domains\x18\v \x03(\tR\regressDomainsJ\x04\b\x01\x10\x06R\btap_nameR\vmac_addressR\tipv4_cidrR\agatewayR\x03dns\"\xf2\x05\n" +
+	"\x0eegress_domains\x18\v \x03(\tR\regressDomainsJ\x04\b\x01\x10\x06R\btap_nameR\vmac_addressR\tipv4_cidrR\agatewayR\x03dns\"\x88\x06\n" +
 	"\aPodInfo\x12\x15\n" +
 	"\x06pod_id\x18\x01 \x01(\tR\x05podId\x12(\n" +
 	"\x04spec\x18\x02 \x01(\v2\x14.feos.pod.v1.PodSpecR\x04spec\x12+\n" +
@@ -3357,7 +3370,8 @@ const file_feos_pod_v1_pod_proto_rawDesc = "" +
 	"\n" +
 	"log_labels\x18\x0e \x03(\v2#.feos.pod.v1.PodInfo.LogLabelsEntryR\tlogLabels\x12\x1d\n" +
 	"\n" +
-	"log_redact\x18\x0f \x03(\tR\tlogRedact\x1a<\n" +
+	"log_redact\x18\x0f \x03(\tR\tlogRedact\x12\x14\n" +
+	"\x05place\x18\x10 \x01(\tR\x05place\x1a<\n" +
 	"\x0eLogLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9b\x01\n" +

@@ -19,6 +19,7 @@ use feos_utils::pod_id::PodId;
 use log::{error, info, warn};
 use prost::Message;
 use prost_types::Any;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_stream::StreamExt;
@@ -74,6 +75,14 @@ async fn prepare_vm_creation(
     if let Some(config) = &req.config {
         crate::vmm::validate_config(config)
             .map_err(|e| VmServiceError::InvalidArgument(e.to_string()))?;
+        // Its place's directory is there (ADR 0074): nothing is made
+        // where a place's disk is not mounted.
+        if !config.place_dir.is_empty() && !Path::new(&config.place_dir).is_dir() {
+            return Err(VmServiceError::InvalidArgument(format!(
+                "the place's directory {} is not there",
+                config.place_dir
+            )));
+        }
     }
 
     if crate::vmm::installed::newest_guest().is_none() {
@@ -104,6 +113,8 @@ async fn prepare_vm_creation(
         config: vm_config,
     };
 
+    // Its jail goes on its place from here on.
+    crate::set_vm_place(&vm_id.to_string(), &record.config.place_dir);
     repository.save_vm(&record).await?;
     info!("VmDispatcher: Saved initial record for VM {vm_id}");
     Ok(vm_id)

@@ -105,20 +105,24 @@ impl Disks {
     /// data volume's, which a smaller size is too), on a layer baked of
     /// the pod's `image` or on the blank data volume (ADR 0025). For a new
     /// disk of a pod with an image, it also returns what the disk was made
-    /// on. A disk the node or the checkpoint has keeps its size.
+    /// on. A disk the node or the checkpoint has keeps its size. A new
+    /// disk, or one from the checkpoint, goes on `place` (ADR 0074); the
+    /// disk the node has is on the place it is on, and one that diskd lost
+    /// fails with DATA_LOSS, never made anew.
     pub async fn open(
         &self,
         pod_id: &str,
         head_key: Option<&str>,
         image: Option<(&str, &[BakedLayer])>,
         size: u64,
+        place: &str,
     ) -> Result<(String, Option<BakedLayer>), Status> {
         if let Some(device) = self.open_existing(pod_id).await? {
             return Ok((device, None));
         }
         match head_key {
-            Some(head_key) => Ok((self.open_checkpoint(pod_id, head_key).await?, None)),
-            None => self.create(pod_id, image, size).await,
+            Some(head_key) => Ok((self.open_checkpoint(pod_id, head_key, place).await?, None)),
+            None => self.create(pod_id, image, size, place).await,
         }
     }
 
@@ -148,8 +152,15 @@ impl Disks {
     /// volume the one of its checkpoint; for a volume without its
     /// filesystem a blank one of its size, on the empty L0 of the image in
     /// `scratch`. A volume that has its filesystem gets no blank disk: one
-    /// whose disk the node lost fails.
-    pub async fn open_volume(&self, volume: &Volume, scratch: &Path) -> Result<String, Status> {
+    /// whose disk the node lost fails. A new disk, or one from a
+    /// checkpoint, goes on `place`, its pod's; the disk the node has stays
+    /// on the place it is on.
+    pub async fn open_volume(
+        &self,
+        volume: &Volume,
+        scratch: &Path,
+        place: &str,
+    ) -> Result<String, Status> {
         let disk = volume_disk(&volume.volume_id);
         if let Some(device) = self.open_existing(&disk).await? {
             return Ok(device);
@@ -161,25 +172,34 @@ impl Disks {
             .filter(|key| !key.is_empty());
         match checkpoint {
             Some(head_key) if volume.state() == VolumeState::Checkpointed => {
-                self.open_checkpoint(&disk, head_key).await
+                self.open_checkpoint(&disk, head_key, place).await
             }
             _ if volume.formatted => Err(Status::failed_precondition(format!(
                 "diskd has no disk of volume {}, which has its filesystem",
                 volume.volume_id
             ))),
-            _ => self.create_volume(&disk, volume.size_bytes, scratch).await,
+            _ => {
+                self.create_volume(&disk, volume.size_bytes, scratch, place)
+                    .await
+            }
         }
     }
 
     /// A new, blank disk of `size` bytes for a volume.
-    async fn create_volume(&self, disk: &str, size: u64, scratch: &Path) -> Result<String, Status> {
+    async fn create_volume(
+        &self,
+        disk: &str,
+        size: u64,
+        scratch: &Path,
+        place: &str,
+    ) -> Result<String, Status> {
         let create = |chain: String| {
             let mut client = self.client();
             let request = CreateDiskRequest {
                 pod_id: disk.to_string(),
                 chain: vec![chain],
                 logical_size: size,
-                place: String::new(),
+                place: place.to_string(),
             };
             async move { client.create_disk(request).await }
         };
@@ -229,13 +249,18 @@ impl Disks {
         Ok(layer.layer_id)
     }
 
-    /// Starts the pod's disk from its checkpoint, the head `head_key`. The
-    /// node must have no disk of the pod.
-    pub async fn open_checkpoint(&self, pod_id: &str, head_key: &str) -> Result<String, Status> {
+    /// Starts the pod's disk from its checkpoint, the head `head_key`, on
+    /// `place`. The node must have no disk of the pod.
+    pub async fn open_checkpoint(
+        &self,
+        pod_id: &str,
+        head_key: &str,
+        place: &str,
+    ) -> Result<String, Status> {
         let request = OpenDiskRequest {
             pod_id: pod_id.to_string(),
             head_key: head_key.to_string(),
-            place: String::new(),
+            place: place.to_string(),
         };
         let device = self.client().open_disk(request).await.map_err(diskd)?;
         info!("Disks: {pod_id}'s disk comes from {head_key}");
@@ -257,6 +282,7 @@ impl Disks {
         pod_id: &str,
         image: Option<(&str, &[BakedLayer])>,
         size: u64,
+        place: &str,
     ) -> Result<(String, Option<BakedLayer>), Status> {
         let (blank, guest_version) = self.blank().await?;
         let made = |layer_id: &str| {
@@ -273,7 +299,7 @@ impl Disks {
                 .filter(|layer| bake::fits(layer, image_ref, &blank))
             {
                 match self
-                    .create_on_layer(pod_id, &blank, &layer.layer_id, size)
+                    .create_on_layer(pod_id, &blank, &layer.layer_id, size, place)
                     .await
                 {
                     Ok(device) => {
@@ -291,7 +317,7 @@ impl Disks {
                 }
             }
         }
-        let device = self.create_blank(pod_id, size).await?;
+        let device = self.create_blank(pod_id, size, place).await?;
         Ok((device, made("")))
     }
 
@@ -304,6 +330,7 @@ impl Disks {
         blank: &str,
         layer: &str,
         size: u64,
+        place: &str,
     ) -> Result<String, Status> {
         let pull = LayerRef {
             layer_id: layer.to_string(),
@@ -314,21 +341,21 @@ impl Disks {
             pod_id: pod_id.to_string(),
             chain: vec![blank.to_string(), layer.to_string()],
             logical_size: size,
-            place: String::new(),
+            place: place.to_string(),
         };
         let device = self.client().create_disk(request).await.map_err(diskd)?;
         Ok(device.into_inner().link_path)
     }
 
     /// A new disk of `size` bytes on the blank data volume.
-    async fn create_blank(&self, pod_id: &str, size: u64) -> Result<String, Status> {
+    async fn create_blank(&self, pod_id: &str, size: u64, place: &str) -> Result<String, Status> {
         let create = |chain: String| {
             let mut client = self.client();
             let request = CreateDiskRequest {
                 pod_id: pod_id.to_string(),
                 chain: vec![chain],
                 logical_size: size,
-                place: String::new(),
+                place: place.to_string(),
             };
             async move { client.create_disk(request).await }
         };

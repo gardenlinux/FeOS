@@ -400,6 +400,12 @@ message PodInfo {
   // them (CreatePodRequest.log_redact): kept in the record, and empty in
   // every answer of the API.
   repeated string log_redact = 15;
+  // The place on the node the pod lives on (ADR 0074), by its name in the
+  // node's places file: its disk's top, its volumes' new disks and its
+  // microVM's directory, with the memory a suspend writes. feosd picks it
+  // when the pod is created or restored, and the pod keeps it until then.
+  // "root" is /var/lib/feos; empty, a pod of before places, is on root.
+  string place = 16;
 }
 
 // A hibernation in flight.

@@ -149,6 +149,11 @@ message VmConfig {
   // hold it: the VM service puts it in again after every load. Empty: no
   // metadata service.
   string metadata_json = 10;
+  // The directory of the place the microVM lives on (ADR 0074), a local
+  // disk of the node's: its jail, with its snapshot and the memory a
+  // suspend writes, is <place_dir>/vms/firecracker/<id>/. Empty: on
+  // /var/lib/feos, as before places.
+  string place_dir = 11;
 }
 
 message DataDiskConfig {

@@ -39,10 +39,30 @@ use tokio::fs::File;
 use tokio::sync::mpsc;
 
 #[cfg(feature = "host")]
-pub(crate) async fn initialize_vm_service(db_url: &str) -> Result<VmApiHandler> {
+pub(crate) async fn initialize_vm_service(
+    db_url: &str,
+    places: &feos_utils::places::Places,
+) -> Result<VmApiHandler> {
     info!("Main: Ensuring VM directory '{VM_DIR}' exists...");
     fs::create_dir_all(VM_DIR).await?;
     info!("Main: Directory check complete. Path '{VM_DIR}' is ready.");
+    // The microVMs of a place's pods live on it (ADR 0074). A place whose
+    // directory is not there gets none: feosd never makes a place.
+    let mut bases = Vec::new();
+    for place in places.list().iter().filter(|place| !place.is_root()) {
+        let base = microvm_service::chroot_base(&place.dir.to_string_lossy());
+        if fs::metadata(&place.dir).await.is_ok_and(|m| m.is_dir())
+            && let Err(e) = fs::create_dir_all(&base).await
+        {
+            error!(
+                "Main: Failed to make the VM directory of place {} at {}: {e}",
+                place.name,
+                base.display()
+            );
+        }
+        bases.push(base);
+    }
+    microvm_service::set_place_bases(bases);
 
     let (vm_tx, vm_rx) = mpsc::channel::<VmCommand>(32);
     let vm_dispatcher = VmServiceDispatcher::new(vm_rx, db_url).await?;
@@ -65,6 +85,7 @@ pub(crate) async fn initialize_pod_service(
     dns_sockets: Vec<(std::os::fd::OwnedFd, String)>,
     diskd_socket: Option<std::path::PathBuf>,
     authn: pod_service::authn::Config,
+    places: pod_service::places::PodPlaces,
 ) -> Result<(
     pod_service::Pods,
     pod_service::Volumes,
@@ -95,7 +116,8 @@ pub(crate) async fn initialize_pod_service(
         disks.socket().display()
     );
     let volumes = pod_service::Volumes::open(pod_service::volumes::VOLUME_DIR, disks.clone())?;
-    let pods = pod_service::Pods::new(vms, dir, network, disks, volumes.clone(), authn).await?;
+    let pods =
+        pod_service::Pods::new(vms, dir, network, disks, volumes.clone(), authn, places).await?;
     info!("Main: Pod Service is configured.");
     Ok((
         pods,

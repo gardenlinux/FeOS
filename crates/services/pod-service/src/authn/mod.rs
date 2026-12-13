@@ -982,20 +982,20 @@ async fn read(
 /// process said it holds: none yet, or another, as after the microVM was
 /// made anew. Ends once the control connection is not the run's any more.
 async fn hand_vsock(inner: Arc<Inner>, run: Arc<Run>, control: Arc<Control>, held: Arc<AtomicU64>) {
-    let path = {
-        let f = inner
-            .vsock_path
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        f(&run.pod_id)
-    };
+    let vsock_path = inner
+        .vsock_path
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     // The hello's answer says what the process holds already.
     sleep(Duration::from_millis(200)).await;
     loop {
         if !run.control().is_some_and(|c| Arc::ptr_eq(&c, &control)) {
             return;
         }
+        // Looked up anew each time: the microVM's directory is on its
+        // place (ADR 0074), which a microVM made anew may have changed.
+        let path = vsock_path(&run.pod_id);
         let jail_there = path.parent().is_some_and(Path::is_dir);
         let in_place = std::fs::symlink_metadata(&path).ok().map(|m| m.ino());
         let holds = held.load(Ordering::Relaxed);

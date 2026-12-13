@@ -20,6 +20,7 @@ const USAGE: &str = "usage: feosd [--tcp ADDRESS] [--self-upgrade] [--pod-prefix
              [--pod-ipv4-range PREFIX] [--dns-address ADDRESS]
              [--otlp-address ADDRESS] [--dns-upstream ADDRESS]... [--deny-prefix PREFIX]...
              [--diskd-socket PATH] [--authn-binary PATH] [--vms-cgroup PATH]
+             [--places-file PATH] [--place-free-percent PERCENT]
              [--suspend-on-stop]
              [--stop-grace SECONDS]
              [--control-plane HOST:PORT [--control-plane-name NAME]
@@ -49,6 +50,15 @@ const USAGE: &str = "usage: feosd [--tcp ADDRESS] [--self-upgrade] [--pod-prefix
                            (repeatable)
   --diskd-socket PATH      diskd's socket, which the pods' disks come from;
                            /var/lib/feos/disk/diskd.sock by default
+  --places-file PATH       the node's places (ADR 0074), the local disks pods
+                           live on, one per line, \"<name> <directory>\";
+                           /var/lib/feos/places by default. Without it, or
+                           with one that names none, pods live on
+                           /var/lib/feos
+  --place-free-percent PERCENT
+                           the share of a place's filesystem that must be
+                           free for it to take a new pod; 10 by default, 0
+                           takes pods until a place is full
   --authn-binary PATH      feos-authn, which feosd starts for every running pod
                            with HTTP bindings (ADR 0028); next to feosd's own
                            binary by default
@@ -106,6 +116,12 @@ struct Args {
     self_upgrade: bool,
     network: network::Config,
     diskd_socket: Option<std::path::PathBuf>,
+    /// The node's places file; `feos_utils::places::PLACES_FILE` by
+    /// default.
+    places_file: Option<std::path::PathBuf>,
+    /// The free share a place keeps; `pod_service::places::FREE_PERCENT`
+    /// by default.
+    place_free_percent: Option<u8>,
     /// feos-authn's binary; next to feosd's by default.
     authn_binary: Option<std::path::PathBuf>,
     /// The cgroup the VMs' cgroups go below; the one feosd is given by
@@ -187,6 +203,19 @@ impl Args {
                     network.deny_prefixes.push(prefix);
                 }
                 "--diskd-socket" => parsed.diskd_socket = Some(value("a path")?.into()),
+                "--places-file" => parsed.places_file = Some(value("a path")?.into()),
+                "--place-free-percent" => {
+                    let percent = value("a percentage")?;
+                    parsed.place_free_percent = Some(
+                        percent
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|p| *p <= 100)
+                            .ok_or_else(|| {
+                                anyhow!("--place-free-percent {percent}: 0 to 100\n{USAGE}")
+                            })?,
+                    );
+                }
                 "--authn-binary" => parsed.authn_binary = Some(value("a path")?.into()),
                 "--vms-cgroup" => {
                     let path = value("a cgroup")?;
@@ -377,6 +406,12 @@ async fn serve(dns_sockets: Vec<(std::os::fd::OwnedFd, String)>) -> Result<()> {
         dns_sockets,
         http_sockets,
         diskd_socket: args.diskd_socket,
+        places_file: args
+            .places_file
+            .unwrap_or_else(|| feos_utils::places::PLACES_FILE.into()),
+        place_free_percent: args
+            .place_free_percent
+            .unwrap_or(pod_service::places::FREE_PERCENT),
         fleet,
         suspend_on_stop: args.suspend_on_stop,
         stop_grace: args.stop_grace.unwrap_or(main_server::STOP_GRACE),
@@ -433,6 +468,11 @@ mod tests {
         assert!(args.self_upgrade && !args.task_service);
         let args = parse(&["--diskd-socket", "/run/diskd.sock"]).unwrap();
         assert_eq!(args.diskd_socket, Some("/run/diskd.sock".into()));
+        let args = parse(&["--places-file", "/p", "--place-free-percent", "5"]).unwrap();
+        assert_eq!(args.places_file, Some("/p".into()));
+        assert_eq!(args.place_free_percent, Some(5));
+        assert!(parse(&["--place-free-percent", "101"]).is_err());
+        assert!(parse(&["--place-free-percent", "ten"]).is_err());
         let authn = parse(&["--authn-binary", "/opt/feos-authn"]).unwrap();
         assert_eq!(authn.authn_binary, Some("/opt/feos-authn".into()));
         assert!(!args.suspend_on_stop);
