@@ -48,6 +48,7 @@ fn vm_info(record: VmRecord, guests: &Guests) -> VmInfo {
 async fn prepare_vm_creation(
     repository: &VmRepository,
     req: &CreateVmRequest,
+    hypervisor: &dyn Hypervisor,
 ) -> Result<PodId, VmServiceError> {
     let vm_id_res: Result<(PodId, bool), VmServiceError> =
         if let Some(id_str) = req.vm_id.as_deref().filter(|s| !s.is_empty()) {
@@ -85,7 +86,7 @@ async fn prepare_vm_creation(
         }
     }
 
-    if crate::vmm::installed::newest_guest().is_none() {
+    if hypervisor.guest().is_none() {
         return Err(VmServiceError::InvalidArgument(format!(
             "no guest is installed in {}",
             crate::vmm::installed::GUEST_DIR
@@ -159,7 +160,7 @@ pub(crate) async fn handle_create_vm_command(
     event_bus_tx: mpsc::Sender<VmEventWrapper>,
     guests: Arc<Guests>,
 ) {
-    let result = prepare_vm_creation(repository, &req).await;
+    let result = prepare_vm_creation(repository, &req, &*hypervisor).await;
 
     match result {
         Ok(vm_id) => {

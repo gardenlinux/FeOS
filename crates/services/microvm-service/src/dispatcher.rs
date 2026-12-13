@@ -247,9 +247,17 @@ impl VmServiceDispatcher {
 mod tests {
     use super::*;
     use crate::persistence::{VmRecord, VmStatus};
-    use feos_proto::microvm::{GetVmRequest, VmConfig, VmInfo};
+    use crate::vmm::VmmError;
+    use feos_proto::microvm::{
+        CpuConfig, CreateVmRequest, DataDiskConfig, DeleteVmRequest, DeleteVmResponse,
+        GetVmRequest, GuestNetworkConfig, GuestRoute, MemoryConfig, NetConfig, PingVmRequest,
+        PingVmResponse, ShutdownVmRequest, ShutdownVmResponse, StartVmRequest,
+        StreamVmEventsRequest, TapConfig, VmConfig, VmEvent, VmInfo,
+    };
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+    use tokio::io::DuplexStream;
     use tokio::sync::oneshot;
     use uuid::Uuid;
 
@@ -388,5 +396,299 @@ mod tests {
             waited.is_ok(),
             "{recorded} of {VMS} VMs created within 10 s of their events, with {gets} gets"
         );
+    }
+
+    /// A hypervisor whose VMs are made, booted and deleted at once, so
+    /// that what is timed is the dispatcher: its records and its loop.
+    struct AtOnce;
+
+    #[tonic::async_trait]
+    impl Hypervisor for AtOnce {
+        fn guest(&self) -> Option<PathBuf> {
+            Some(PathBuf::from("/nonexistent/guest"))
+        }
+        async fn create_vm(
+            &self,
+            _vm_id: &str,
+            _req: CreateVmRequest,
+            _image_dir: PathBuf,
+        ) -> Result<Option<i64>, VmmError> {
+            Ok(None)
+        }
+        async fn start_vm(&self, _req: StartVmRequest) -> Result<i64, VmmError> {
+            Ok(i64::from(i32::MAX))
+        }
+        async fn suspend_vm(&self, _: &str, _: bool, _: Duration) -> Result<u64, VmmError> {
+            Err(VmmError::Internal("not here".to_string()))
+        }
+        async fn restore_vm(
+            &self,
+            _: &str,
+            _: Option<crate::vmm::snapshot::Remote>,
+        ) -> Result<i64, VmmError> {
+            Err(VmmError::Internal("not here".to_string()))
+        }
+        async fn healthcheck_vm(
+            &self,
+            vm_id: String,
+            _events: mpsc::Sender<VmEventWrapper>,
+            mut cancel_bus: broadcast::Receiver<PodId>,
+        ) {
+            let Ok(id) = PodId::parse(&vm_id) else { return };
+            loop {
+                match cancel_bus.recv().await {
+                    Ok(cancelled) if cancelled == id => return,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                    _ => {}
+                }
+            }
+        }
+        fn is_vmm_process(&self, _: &str, _: i64) -> bool {
+            false
+        }
+        async fn delete_vm(
+            &self,
+            _req: DeleteVmRequest,
+            _process_id: Option<i64>,
+        ) -> Result<DeleteVmResponse, VmmError> {
+            Ok(DeleteVmResponse {})
+        }
+        async fn open_console(&self, _: &str) -> Result<DuplexStream, VmmError> {
+            Err(VmmError::Internal("not here".to_string()))
+        }
+        async fn ping_vm(&self, _: PingVmRequest) -> Result<PingVmResponse, VmmError> {
+            Err(VmmError::Internal("not here".to_string()))
+        }
+        async fn shutdown_vm(&self, _: ShutdownVmRequest) -> Result<ShutdownVmResponse, VmmError> {
+            Err(VmmError::Internal("not here".to_string()))
+        }
+    }
+
+    /// A pod's microVM as the pods' service asks for one: a network
+    /// interface, its guest's network, a disk and metadata.
+    fn pod_config(vm_id: PodId) -> VmConfig {
+        let tap = format!("t{}", &vm_id.to_string()[..8]);
+        VmConfig {
+            cpus: Some(CpuConfig { vcpu_count: 1 }),
+            memory: Some(MemoryConfig {
+                size_mib: 256,
+                ..Default::default()
+            }),
+            net: vec![NetConfig {
+                device_id: tap.clone(),
+                tap: Some(TapConfig { tap_name: tap }),
+                mac_address: "02:fe:05:00:00:01".to_string(),
+            }],
+            guest_network: Some(GuestNetworkConfig {
+                interface: "eth0".to_string(),
+                dns: vec!["fd00:fe05:ffff::53".to_string()],
+                hostname: vm_id.to_string(),
+                ipv6_cidr: "fd00:fe05:1:2:3::17/128".to_string(),
+                ipv6_gateway: "fe80::1".to_string(),
+                routes: vec![GuestRoute {
+                    destination: "::/0".to_string(),
+                    gateway: "fe80::1".to_string(),
+                    mtu: 1500,
+                }],
+                ..Default::default()
+            }),
+            data_disk: Some(DataDiskConfig {
+                path: format!("/var/lib/feos/diskd/live/{vm_id}/disk"),
+            }),
+            metadata_json: serde_json::json!({
+                "pod": vm_id.to_string(),
+                "labels": {"app": "loadgen", "tier": "small"},
+                "identity": "x".repeat(600),
+            })
+            .to_string(),
+            ..Default::default()
+        }
+    }
+
+    async fn ask<T>(
+        tx: &mpsc::Sender<Command>,
+        command: impl FnOnce(oneshot::Sender<Result<T, VmServiceError>>) -> Command,
+    ) -> T {
+        let (answer, answered) = oneshot::channel();
+        tx.send(command(answer)).await.unwrap();
+        answered.await.unwrap().unwrap()
+    }
+
+    /// Waits for an event of `vm_id`, a second at most, as a waiting
+    /// bring-up of the pods' service does.
+    async fn vm_event(changed: &mut broadcast::Receiver<String>, vm_id: &str) {
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match changed.recv().await {
+                    Ok(id) if id == vm_id => return,
+                    Err(broadcast::error::RecvError::Lagged(_)) => return,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+    }
+
+    /// The steps of a pod through the dispatcher, as the pods' service
+    /// takes them: the create, its Created, the start, its guest's attach
+    /// and the delete. How long each took.
+    async fn pod(
+        tx: mpsc::Sender<Command>,
+        events: mpsc::Sender<VmEventWrapper>,
+        changed: broadcast::Sender<String>,
+    ) -> [Duration; 5] {
+        let vm_id = PodId::mint();
+        let id = vm_id.to_string();
+        let mut changed = changed.subscribe();
+        let mut steps = [Duration::ZERO; 5];
+        let mut at = Instant::now();
+        let mut step = |i: usize| {
+            steps[i] = at.elapsed();
+            at = Instant::now();
+        };
+        let get = |tx: &mpsc::Sender<Command>| {
+            let request = GetVmRequest { vm_id: id.clone() };
+            let tx = tx.clone();
+            async move { ask(&tx, |answer| Command::GetVm(request, answer)).await }
+        };
+        let request = CreateVmRequest {
+            config: Some(pod_config(vm_id)),
+            vm_id: Some(id.clone()),
+        };
+        ask(&tx, |answer| Command::CreateVm(request, answer)).await;
+        step(0);
+        while get(&tx).await.state() != VmState::Created {
+            vm_event(&mut changed, &id).await;
+        }
+        step(1);
+        let request = StartVmRequest { vm_id: id.clone() };
+        ask(&tx, |answer| Command::StartVm(request, answer)).await;
+        step(2);
+        // The guest attaches: an event of its uplink, which changes no
+        // record, and its waiter asks again.
+        assert_eq!(get(&tx).await.state(), VmState::Running);
+        let attached = VmEvent {
+            vm_id: id.clone(),
+            id: Uuid::new_v4().to_string(),
+            component_id: "guest-uplink".to_string(),
+            data: Some(prost_types::Any {
+                type_url: "type.googleapis.com/feos.microvm.v1.GuestAttachedEvent".to_string(),
+                value: Vec::new(),
+            }),
+        };
+        events
+            .send(VmEventWrapper {
+                event: attached,
+                process_id: None,
+            })
+            .await
+            .unwrap();
+        vm_event(&mut changed, &id).await;
+        get(&tx).await;
+        step(3);
+        let request = DeleteVmRequest { vm_id: id.clone() };
+        ask(&tx, |answer| Command::DeleteVm(request, answer)).await;
+        step(4);
+        steps
+    }
+
+    fn percentile(sorted: &[Duration], p: usize) -> u128 {
+        sorted[(sorted.len() * p / 100).min(sorted.len() - 1)].as_millis()
+    }
+
+    /// Times pods through the dispatcher on a file-backed `vms.db`, in the
+    /// directory `VMDB_BENCH_DIR` (the temporary one by default, which may
+    /// be in memory): `VMDB_BENCH_PODS` of them (400), offered at
+    /// `VMDB_BENCH_RATE` a second (0: all at once).
+    ///
+    ///   VMDB_BENCH_DIR=/data/x cargo test -p microvm-service --release \
+    ///     --lib dispatcher::tests::pods_through_the_dispatcher_are_timed \
+    ///     -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a benchmark: run by hand, on the disk to measure"]
+    async fn pods_through_the_dispatcher_are_timed() {
+        let env = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let pods = env("VMDB_BENCH_PODS", 400) as usize;
+        let rate = env("VMDB_BENCH_RATE", 0);
+        let dir = match std::env::var("VMDB_BENCH_DIR") {
+            Ok(dir) => tempfile::tempdir_in(dir).unwrap(),
+            Err(_) => tempfile::tempdir().unwrap(),
+        };
+        let path = dir.path().join("vms.db");
+        std::fs::File::create(&path).unwrap();
+        let (tx, rx) = mpsc::channel(32);
+        let mut dispatcher = VmServiceDispatcher::new(rx, &format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        dispatcher.hypervisor = Arc::new(AtOnce);
+        let events = dispatcher.event_bus_tx.clone();
+        tokio::spawn(dispatcher.run());
+
+        // The events of all VMs, as the pods' service follows them: each
+        // wakes the waiters of its VM.
+        let (changed, _) = broadcast::channel::<String>(1024);
+        let (stream_tx, mut stream) = mpsc::channel(128);
+        tx.send(Command::StreamVmEvents(
+            StreamVmEventsRequest::default(),
+            stream_tx,
+        ))
+        .await
+        .unwrap();
+        let router = changed.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(event)) = stream.recv().await {
+                let _ = router.send(event.vm_id);
+            }
+        });
+
+        let start = Instant::now();
+        let mut running = Vec::with_capacity(pods);
+        for i in 0..pods {
+            if rate > 0 {
+                let due = start + Duration::from_secs_f64(i as f64 / rate as f64);
+                tokio::time::sleep_until(due.into()).await;
+            }
+            let (tx, events, changed) = (tx.clone(), events.clone(), changed.clone());
+            running.push(tokio::spawn(pod(tx, events, changed)));
+        }
+        let mut steps: Vec<[Duration; 5]> = Vec::with_capacity(pods);
+        for pod in running {
+            steps.push(pod.await.unwrap());
+        }
+        let took = start.elapsed();
+
+        let offered = match rate {
+            0 => "all at once".to_string(),
+            rate => format!("{rate}/s"),
+        };
+        eprintln!(
+            "{pods} pods, {offered}, on {}: {:.1} s, {:.1} pods/s",
+            dir.path().display(),
+            took.as_secs_f64(),
+            pods as f64 / took.as_secs_f64()
+        );
+        let names = ["create", "Created", "start", "attach", "delete", "all"];
+        eprintln!("| step | median ms | p95 ms | max ms |");
+        for (i, name) in names.iter().enumerate() {
+            let mut times: Vec<Duration> = steps
+                .iter()
+                .map(|s| match i {
+                    5 => s.iter().sum(),
+                    i => s[i],
+                })
+                .collect();
+            times.sort();
+            eprintln!(
+                "| {name} | {} | {} | {} |",
+                percentile(&times, 50),
+                percentile(&times, 95),
+                times.last().unwrap().as_millis()
+            );
+        }
     }
 }

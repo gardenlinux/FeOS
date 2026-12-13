@@ -23,8 +23,8 @@ use tonic::Status;
 
 /// The newest installed guest: the microVM links its files and keeps that
 /// version.
-fn guest_dir(vm_id: &str) -> Result<PathBuf, VmServiceError> {
-    let guest = crate::vmm::installed::newest_guest().ok_or_else(|| {
+fn guest_dir(vm_id: &str, hypervisor: &dyn Hypervisor) -> Result<PathBuf, VmServiceError> {
+    let guest = hypervisor.guest().ok_or_else(|| {
         VmServiceError::InvalidArgument(format!(
             "no guest is installed in {}",
             crate::vmm::installed::GUEST_DIR
@@ -59,7 +59,7 @@ pub async fn handle_create_vm(
     // it would be another write of the record, which Created's waits for.
     info!("VmWorker ({vm_id}): Starting creation process.");
 
-    let image_dir = match guest_dir(&vm_id) {
+    let image_dir = match guest_dir(&vm_id, &*hypervisor) {
         Ok(dir) => dir,
         Err(e) => {
             let error_msg = e.to_string();

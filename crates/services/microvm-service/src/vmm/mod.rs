@@ -140,6 +140,12 @@ impl From<VmmError> for Status {
 
 #[tonic::async_trait]
 pub trait Hypervisor: Send + Sync {
+    /// The directory of the guest a VM made now boots: the newest
+    /// installed one.
+    fn guest(&self) -> Option<PathBuf> {
+        installed::newest_guest()
+    }
+
     /// Prepares a VM from its request and its image's directory: a pulled
     /// image, or an installed guest. Returns the pid of a VMM process if
     /// creating the VM started one.
