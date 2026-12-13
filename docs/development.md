@@ -130,7 +130,9 @@ Each binary is named after where it runs ([ADR 0003](adr/0003-programs.md)):
   userfaultfd, on `<state-dir>/diskd.sock`
   ([ADR 0011](adr/0011-disk-daemon.md), [architecture/disk.md](architecture/disk.md)).
   Every pod's disk is diskd's: `feosd` is its client, and pods do not come
-  up without it.
+  up without it. `diskd prepare`, run before both, mounts the node's
+  local disks as places ([ADR 0074](adr/0074-a-node-keeps-its-pods-on-its-local-disks.md),
+  [architecture/node.md](architecture/node.md#local-disks)).
 - **`diskctl`** (`crates/diskctl`): diskd's client, for development and
   the lab tests. diskd's API is internal to the node, so it is not part
   of `feosctl`.
@@ -213,6 +215,10 @@ use) and `protoc` with its well-known types (Debian: `protobuf-compiler`,
     make diskd                 # static diskd and diskctl
     make diskd-lab             # diskd's lab tests: ublk, recovery, writes,
                                # flatten, S3; needs sudo and fio, S3 from the env
+    hack/diskd/vm-local-disks image   # diskd prepare on emulated NVMe disks
+                                      # in a throwaway VM: its image, then
+    hack/diskd/vm-local-disks run target/x86_64-unknown-linux-musl/release/diskd
+                                      # needs qemu, /dev/kvm and sudo
 
     make kernel                # the host kernel: target/kernel/;
                                # REBUILD_KERNEL=1 builds it again
@@ -395,9 +401,12 @@ Its Go code follows FeRun's rules where they apply, and these:
 - **Syscalls first.** Talk to the kernel through syscalls, using
   [`nix`](https://docs.rs/nix) (or `libc` where nix has no wrapper). Do not
   shell out to userspace tools such as `ip` or `mount`, and do not depend on
-  glibc-specific behaviour. The one exception: the guest runs its static
-  `mke2fs` to format a new volume ([ADR 0016](adr/0016-volumes.md));
-  nothing else runs a tool, and nothing else runs `mke2fs`.
+  glibc-specific behaviour. Two exceptions, each a formatter with fixed
+  arguments: the guest runs its static `mke2fs` to format a new volume
+  ([ADR 0016](adr/0016-volumes.md)), and the node runs `mkfs.xfs` of the
+  system's xfsprogs to format an empty local disk
+  ([ADR 0074](adr/0074-a-node-keeps-its-pods-on-its-local-disks.md),
+  `feos_utils::local_disks`); nothing else runs a tool.
 - **PID 1 must not die.** When PID 1 exits, the kernel panics. Code on the
   PID 1 path returns errors instead of panicking, and `main` idles rather
   than exit. It must keep working when filesystems are read-only.

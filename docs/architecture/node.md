@@ -10,7 +10,9 @@ and packages), [ADR 0010](../adr/0010-pod-network.md) (the pods' network),
 [ADR 0011](../adr/0011-disk-daemon.md) (the disk daemon),
 [ADR 0012](../adr/0012-reachability-from-declarations.md) (security groups),
 [ADR 0013](../adr/0013-traffic-records.md) (traffic records),
-[ADR 0016](../adr/0016-volumes.md) (volumes).
+[ADR 0016](../adr/0016-volumes.md) (volumes),
+[ADR 0074](../adr/0074-a-node-keeps-its-pods-on-its-local-disks.md)
+(local disks).
 
 Parts that are decided but not built are marked as such.
 
@@ -56,7 +58,10 @@ names, then those DHCPv4 names, then `pool.ntp.org` by IPv6, else by
 IPv4, each given five seconds to answer.
 It takes Ctrl-Alt-Del over (a SIGINT makes it
 sync and reboot), reboots on `SIGRTMIN+5` and powers off on `SIGRTMIN+4`,
-reaps orphans, runs `/usr/sbin/diskd --state-dir /var/lib/feos/disk`
+reaps orphans, mounts the node's local disks as places
+([Local disks](#local-disks); `feos.local-disks=` on the kernel's
+command line, `auto` by default), runs
+`/usr/sbin/diskd --state-dir /var/lib/feos/disk`
 without an object store, and `/usr/sbin/feosd --self-upgrade --tcp [::]:1337`,
 with `--pod-prefix` and the pods' prefix if it has one: the one the
 kernel's command line names (`feos.pod-prefix=PREFIX/LEN`, for a prefix
@@ -153,12 +158,93 @@ nothing of the machine up but the pods' network ([below](#the-pods-network)).
 | `/var/lib/feos/upgrade/` | a downloaded binary before an upgrade |
 | `/var/lib/feos/node/` | the node's identity for the control plane ([below](#the-control-plane)) |
 | `/var/lib/feos/node/mesh/` | the mesh's private key `key` and `mesh.pb`, what the control plane gave and sent the node (a `feos.network.v1.Mesh`) ([the mesh](#the-mesh)) |
+| `/var/lib/feos/places` | the node's places, a `<name> <directory>` per line, empty for one place, `/var/lib/feos` itself ([Local disks](#local-disks)); `places.lock`, held while the step runs |
+| `/var/lib/feos/local/feos-<n>/` | a local disk's XFS, labelled `feos-<n>`, mounted ([Local disks](#local-disks)) |
 | `/run/feos/` | the API sockets, the task service's pid, the runtime state of containers |
 | `/usr/lib/feos/firecracker/<version>/` | Firecracker and its jailer, a version each, side by side |
 | `/usr/lib/feos/guest/<version>/` | the guest's `vmlinuz`, `initramfs` and blank data volume `data.img.zst`, a version each, side by side |
 
 `/var/lib/feos` is a tmpfs when FeOS is the node's operating system and a
-directory on disk on a distribution.
+directory on disk on a distribution; the node's local disks are mounted
+in it, under `local/`.
+
+## Local disks
+
+A node's local disks are places for its pods' disks
+([ADR 0074](../adr/0074-a-node-keeps-its-pods-on-its-local-disks.md)).
+Before `diskd` and `feosd` start, one step finds them, formats the empty
+ones, mounts each under `/var/lib/feos/local/`, and writes the places
+there are to `/var/lib/feos/places`, which `diskd` and `feosd` read when
+they start. It is one function, `feos_utils::local_disks::prepare`, run
+as `diskd prepare [--local-disks auto|off|DEVICE,...]` (or `LOCAL_DISKS`
+in its environment) under systemd (`diskd-prepare.service`,
+[Packages](#packages)) and in the feos-node pod's init container
+(`run prepare`, [On Kubernetes](#on-kubernetes)), and called by
+`feos-host-init` at boot (`feos.local-disks=`). `auto` is the default.
+
+- **Which disks.** With `auto`, the whole NVMe namespaces of
+  `/sys/block` (`nvme<c>n<n>`, not the hidden paths of a multipath
+  namespace) attached over PCIe, not removable, and by their model not a
+  network volume (Amazon EBS, Google's persistent disks), whose blank
+  volumes, such as one a CSI driver is about to format, are never taken.
+  Named devices (`/dev/nvme3n1`, `/dev/disk/by-id/...`) may be any whole
+  disk. Either way a disk is taken only when it is not read-only, has
+  1 GiB at least, holds neither `/` nor `/var/lib/feos` (by their
+  `st_dev`, through partitions and device mappers), has no holders and no
+  partitions, and opens with `O_EXCL`, which the kernel refuses while the
+  disk is mounted, in any mount namespace, or held by a device mapper, md
+  or swap.
+- **FeOS's or empty.** A disk is FeOS's when its XFS superblock (`XFSB`
+  at 0) has the label `feos-<n>` (12 bytes at 108): it is mounted. It is
+  empty when its first and last MiB read as zeros: it is formatted.
+  Anything else, a partition table, another filesystem, an LVM or LUKS
+  header, a byte that is not zero, is left alone, and the log says what
+  it found. An XFS labelled `feos-<n>` whose `mkfs.xfs` did not finish
+  (`sb_inprogress` at 126) is left alone too; `wipefs -a` lets the step
+  format it again. Of two disks with one label, the first by its name is
+  taken.
+- **Formatting.** `mkfs.xfs -q -K -L feos-<n> DEVICE`, from xfsprogs,
+  the node's one userspace tool, as `mke2fs` is the guest's
+  ([ADR 0016](../adr/0016-volumes.md)): `n` is the smallest number that
+  no disk the step sees has. Without `-f`, `mkfs.xfs` refuses what it
+  recognises itself, a second guard; `-K` skips the discard of the whole
+  disk, which takes minutes on terabytes and gains nothing on a disk
+  that reads as zeros. The step reads the superblock back before it
+  mounts.
+- **Mounting.** mount(2), XFS with `noatime`, at
+  `/var/lib/feos/local/feos-<n>`, checked by the directory's `st_dev`
+  afterwards. A place mounted already, a directory `feos-<n>` there that
+  is a mount point of XFS labelled `feos-<n>` (`FS_IOC_GETFSLABEL`),
+  stays: the step runs at every start and neither formats nor mounts a
+  disk twice. Nothing unmounts a place.
+- **Only where the mounts are seen.** In PID 1's mount namespace
+  (systemd's, `feos-host-init`'s), `diskd` and `feosd` see every mount.
+  Elsewhere, as in a container, the step mounts only when the mount
+  that holds `/var/lib/feos/local` is shared (`shared:` in
+  `/proc/self/mountinfo`), as `mountPropagation: Bidirectional` makes
+  it: a mount in a namespace of its own would leave `diskd` and `feosd`
+  an empty directory of the root disk. Without that, or without device
+  nodes for the disks (no host `/dev`), it says so once and takes no
+  disk; the places mounted already are kept.
+- **The places file**, written whole at every run (a temporary file,
+  synced, renamed over it): a line `<name> <directory>` per place, by
+  label number, such as `feos-0 /var/lib/feos/local/feos-0`. It is
+  empty with `off`, without local disks, or when none could be taken:
+  the node has one place then, `/var/lib/feos` itself. With named
+  devices it lists their places only.
+- **Nothing fails the node.** A disk that does not read, a `mkfs.xfs`
+  that fails or is missing, a mount that fails: logged, and the next disk
+  taken. `diskd prepare` exits 0 unless `--local-disks` is none of the
+  three. `feos-host-init`'s initramfs carries no `mkfs.xfs` unless one
+  that is static is given (`make initramfs MKFS_XFS_STATIC=<path>`; none
+  is built yet): without, the step there mounts the disks that are
+  FeOS's and leaves the empty ones, logged.
+
+A disk keeps its label: a boot that names the disks anew finds each at
+its place. `/var/lib/feos` may be a symlink, as on nodes whose own setup
+puts it on a disk: the places are named through it and mounted where it
+leads. A cloud instance's local disks (its instance store) outlive a
+reboot, not a stop; a node whose disks are new formats them again.
 
 ## The control plane
 
@@ -1247,6 +1333,17 @@ container. What the pod needs:
   node's store under `/var/lib/feos`, where those of earlier images
   stay; `/run/feos` may be the pod's own. `$NOTIFY_SOCKET` is not
   set, and nothing waits for it.
+- **Local disks**: the init container (`run prepare`) runs `diskd
+  prepare` ([Local disks](#local-disks)) with `LOCAL_DISKS` from the
+  ConfigMap, the host's `/dev`, and `/var/lib/feos` mounted with
+  `mountPropagation: Bidirectional`, so that its mounts are the host's;
+  `diskd`'s and `feosd`'s containers mount `/var/lib/feos` with
+  `HostToContainer` and see them. The mounts stay on the host when the
+  pod ends, and the next pod's step finds them mounted. Without the
+  host's `/dev` or the propagation, the step takes no disk and the pod
+  starts all the same. Bidirectional needs the host's `/var/lib/feos` on
+  a shared mount, as systemd makes the host's mounts; the container
+  runtime refuses to start the container otherwise.
 - **diskd stops after `feosd`**: the pods' disks and the memory of pods
   restored from a checkpoint are `diskd`'s, and a suspend writes through
   them. `diskd --stop-after-lock /var/lib/feos/feosd.lock` serves on after
@@ -1340,12 +1437,13 @@ packages from https://apt.fecode.dev
 |---|---|
 | `feosd` | `/usr/sbin/feosd`, `feosd.service`, `feos-vms.service`, `feosd.socket`, `feosd-http.socket`, the group `feos` (sysusers), `/etc/default/feosd`, `/etc/apt/apt.conf.d/50feosd` |
 | `feosctl` | `/usr/bin/feosctl` |
-| `diskd` | `/usr/sbin/diskd`, `/usr/sbin/diskctl`, `diskd.service`, `/etc/default/diskd`, `/usr/lib/modules-load.d/diskd.conf` |
+| `diskd` | `/usr/sbin/diskd`, `/usr/sbin/diskctl`, `diskd.service`, `diskd-prepare.service`, `/etc/default/diskd`, `/usr/lib/modules-load.d/diskd.conf` |
 | `feos-firecracker-<version>` | `/usr/lib/feos/firecracker/<version>/{firecracker,jailer}` |
 | `feos-guest-<version>` | `/usr/lib/feos/guest/<version>/{vmlinuz,initramfs,data.img.zst}` |
 | `feos-firecracker`, `feos-guest` | nothing; they depend on the newest versioned package |
 
-`feosd` depends on `diskd`, `feos-firecracker` and `feos-guest`; the last two depend on the
+`feosd` depends on `diskd`, `feos-firecracker` and `feos-guest`, and
+`diskd` on `ca-certificates` and `xfsprogs`; the last two of `feosd`'s depend on the
 newest versioned packages, as `linux-image-amd64` does on the newest
 kernel: an upgrade installs a new Firecracker or guest beside the old
 ones, which the pods booted with them keep using. `50feosd` keeps every
@@ -1391,6 +1489,13 @@ holds `DISKD_ARGS` and the object store's `S3_BUCKET` and `AWS_*`; without
 them pods do not hibernate. The package loads `ublk_drv` when it is
 installed and at every boot, and behaves like `feosd`'s on install,
 removal and purge; `/var/lib/feos/disk` stays.
+
+`diskd-prepare.service` is a oneshot unit with `RemainAfterExit=yes`
+that runs `diskd prepare` ([Local disks](#local-disks)) once per boot,
+before `diskd.service`, which wants it, and `feosd.service`; `LOCAL_DISKS`
+in `/etc/default/diskd` says which disks (`auto` when unset). A restart
+of `diskd` or `feosd` does not run it again. It has no namespacing of its
+own: its mounts are the host's.
 
 The repository has one suite, `stable`, with the component `main`, and is
 signed by its own key:

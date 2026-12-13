@@ -22,6 +22,11 @@ so does every volume. The decisions behind it:
   (`/var/lib/feos/disk/diskd.sock`); see [below](#the-pods-disks).
 - **`diskctl`** (`crates/diskctl`): its client for development, the lab
   scripts, tests and operators. It prints JSON.
+- **`diskd prepare`**: the node's setup before `diskd` and `feosd` start,
+  run once per boot or pod start: the local disks as places, formatted
+  when empty, mounted under `/var/lib/feos/local`, and listed in
+  `/var/lib/feos/places` ([node.md](node.md#local-disks),
+  [ADR 0074](../adr/0074-a-node-keeps-its-pods-on-its-local-disks.md)).
 
 `diskd [--state-dir DIR] [--socket PATH] [--budget-bytes N]
 [--s3-concurrency N] [--mem-readahead N] [--s3-prefix P]
@@ -370,6 +375,8 @@ pod is `RestorePod` with its own checkpoint:
 | `zero.bin` | zeroes to serve reads from |
 
 The state directory belongs on a filesystem of its own, preferably XFS.
+The node's local disks are places of their own, an XFS each
+([node.md](node.md#local-disks)).
 
 | Key (in the bucket) | Holds |
 |---|---|
@@ -403,6 +410,7 @@ chunk whose marker a push still trusts ([the cache](#the-cache)):
     make diskd-lab           # the lab tests against it, as root
     make diskd-lab-drill     # SIGKILL diskd under fio; it must recover
     hack/diskd/vm-drill      # the same, many times, in a throwaway VM
+    hack/diskd/vm-local-disks  # diskd prepare on emulated NVMe disks, in a VM
     make diskd-lab-down      # LAB_FLAGS=--clean also stops its devices
     make diskd-mkscratch     # an XFS volume for the benchmarks
     make diskd-bench-store   # the chunk store's benchmark
@@ -416,6 +424,19 @@ depth 1 and 32 n times, booting a fresh copy after each wedge. A wedge's
 report holds the hung tasks' stacks and the ublk device's state per tag
 (`hack/diskd/ublk-state.py`, drgn), and with `DRILL_TRACE=1` an ftrace
 of who aborted the requests and who ran their task work.
+
+`diskd prepare` formats and mounts disks, so it is tried in a VM too:
+`hack/diskd/vm-local-disks image` builds a Debian cloud image with
+xfsprogs, and `hack/diskd/vm-local-disks run <diskd>` boots it with NVMe
+disks told apart by their serials, two empty, one with a partition
+table, one with ext4, one with bytes in its last MiB, and checks that
+the empty ones become `feos-0` and `feos-1` and the others stay as they
+were; that a second run changes nothing; that a reboot with the disks
+in another order and a new empty disk finds the same labels at the same
+places and adds `feos-2`; that named disks that are not empty, and the
+root disk, are refused; that it takes nothing in a mount namespace whose
+mounts do not propagate or without device nodes, and mounts for the
+VM from one whose mounts do; and that a symlinked `/var/lib/feos` works.
 
 The lab tests are `#[ignore]`d in `cargo test`. Those that need S3 skip
 without `S3_BUCKET` and `AWS_*` in the environment, and use a key prefix

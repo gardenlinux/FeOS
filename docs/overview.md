@@ -144,7 +144,8 @@ The guest's API is internal between `feosd` and `feos-guest`.
 - **PID 1 stays small.** `feos-host-init` and `feos-guest` must not die;
   work that can fail runs in processes that can be restarted.
 - **Static musl, syscalls first** on the node: no shared libraries, no
-  shelling out to userspace tools.
+  shelling out to userspace tools but two formatters, the guest's
+  `mke2fs` and the node's `mkfs.xfs`.
 
 ## Non-goals
 
