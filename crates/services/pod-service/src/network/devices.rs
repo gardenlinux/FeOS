@@ -18,10 +18,28 @@ use rtnetlink::{Handle, LinkDummy, LinkUnspec, RouteMessageBuilder};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+const IPV4_CONF: &str = "/proc/sys/net/ipv4/conf";
 const IPV6_CONF: &str = "/proc/sys/net/ipv6/conf";
 
 pub async fn connect() -> io::Result<Handle> {
     let (connection, handle, _) = rtnetlink::new_connection()?;
+    tokio::spawn(connection);
+    Ok(handle)
+}
+
+/// A connection whose dumps the kernel filters by what their request's
+/// header names (`NETLINK_GET_STRICT_CHK`, Linux 4.20), for [`addresses`]:
+/// a dump of all the node's addresses grows with its pods' TAP devices.
+/// Not for other dumps: one of routes, for one, would be filtered by its
+/// header's table, protocol and type. A kernel without it dumps all,
+/// which [`addresses`] sorts out itself.
+pub(super) async fn connect_strict() -> io::Result<Handle> {
+    use rtnetlink::sys::AsyncSocket;
+    let (mut connection, handle, _) = rtnetlink::new_connection()?;
+    let _ = connection
+        .socket_mut()
+        .socket_mut()
+        .set_netlink_get_strict_chk(true);
     tokio::spawn(connection);
     Ok(handle)
 }
@@ -139,16 +157,21 @@ async fn add_address(handle: &Handle, index: u32, address: IpAddr, len: u8) -> i
     }
 }
 
-/// The addresses of a device.
-async fn addresses(handle: &Handle, index: u32) -> io::Result<Vec<AddressMessage>> {
-    handle
-        .address()
-        .get()
-        .set_link_index_filter(index)
-        .execute()
-        .try_collect()
+/// The addresses of a device, over a connection of [`connect_strict`]:
+/// the kernel lists the device's alone.
+pub(super) async fn addresses(strict: &Handle, index: u32) -> io::Result<Vec<AddressMessage>> {
+    list_addresses(strict, index)
         .await
         .map_err(netlink_error("list addresses"))
+}
+
+async fn list_addresses(
+    strict: &Handle,
+    index: u32,
+) -> Result<Vec<AddressMessage>, rtnetlink::Error> {
+    let mut request = strict.address().get().set_link_index_filter(index);
+    request.message_mut().header.index = index;
+    request.execute().try_collect().await
 }
 
 /// The address of an address message: the local one, on a link that is
@@ -233,7 +256,7 @@ pub async fn dummy_with_addresses(
     up(handle, index, name).await?;
     let host = |address: &IpAddr| (*address, if address.is_ipv4() { 32 } else { 128 });
     let wanted: Vec<(IpAddr, u8)> = addresses.iter().map(host).collect();
-    let held = self::addresses(handle, index).await?;
+    let held = self::addresses(&connect_strict().await?, index).await?;
     let stale = held
         .iter()
         .filter(|message| {
@@ -289,7 +312,7 @@ pub async fn tap(handle: &Handle, name: &str, pod: &PodLink) -> io::Result<()> {
     up(handle, index, name).await?;
     let node4 = IpAddr::V4(pod.node4);
     let otlp4 = IpAddr::V4(pod.otlp4);
-    let ipv4 = addresses(handle, index)
+    let ipv4 = addresses(&connect_strict().await?, index)
         .await?
         .into_iter()
         .filter(|message| message.header.family == AddressFamily::Inet)
@@ -355,37 +378,46 @@ async fn route_to(handle: &Handle, index: u32, name: &str, address: IpAddr) -> i
         .map_err(netlink_error(&format!("route {address} to {name}")))
 }
 
-/// The node's addresses, of every device but loopback, link-local ones
-/// left out.
-pub async fn node_addresses(handle: &Handle) -> io::Result<Vec<IpAddr>> {
-    let mut messages = handle.address().get().execute();
+/// The node's global addresses, of its devices but the pods' TAP devices:
+/// each of those holds the node's `fe80::1`, link-local, and the
+/// resolver's and OTLP's addresses, which the resolver's device holds too.
+/// Each device's are listed alone ([`addresses`]): a listing of all would
+/// grow with the pods. The devices are those with IPv4 settings, which
+/// every device that may hold an address has.
+pub async fn node_addresses() -> io::Result<Vec<IpAddr>> {
+    let strict = connect_strict().await?;
     let mut addresses = Vec::new();
-    while let Some(message) = messages
-        .try_next()
-        .await
-        .map_err(netlink_error("list the node's addresses"))?
-    {
-        if message.header.scope != AddressScope::Universe {
+    let devices = std::fs::read_dir(IPV4_CONF)
+        .map_err(|e| io::Error::new(e.kind(), format!("{IPV4_CONF}: {e}")))?;
+    for entry in devices {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        if ["all", "default"].contains(&name.as_ref()) || name.starts_with("pod-") {
             continue;
         }
-        let local = message
-            .attributes
-            .iter()
-            .find_map(|attribute| match attribute {
-                AddressAttribute::Local(address) => Some(*address),
-                _ => None,
-            })
-            .or_else(|| {
-                message
-                    .attributes
-                    .iter()
-                    .find_map(|attribute| match attribute {
-                        AddressAttribute::Address(address) => Some(*address),
-                        _ => None,
-                    })
-            });
-        if let Some(address) = local {
-            addresses.push(address);
+        // A device that is gone meanwhile holds none.
+        let Ok(index) = nix::net::if_::if_nametoindex(name.as_ref()) else {
+            continue;
+        };
+        let messages = match list_addresses(&strict, index).await {
+            Err(e) if errno(&e) == Some(libc::ENODEV) => continue,
+            listed => listed.map_err(netlink_error("list the node's addresses"))?,
+        };
+        for message in messages {
+            if message.header.scope != AddressScope::Universe {
+                continue;
+            }
+            let local = message
+                .attributes
+                .iter()
+                .find_map(|attribute| match attribute {
+                    AddressAttribute::Local(address) => Some(*address),
+                    _ => None,
+                })
+                .or_else(|| address_of(&message));
+            if let Some(address) = local {
+                addresses.push(address);
+            }
         }
     }
     addresses.sort();
@@ -759,7 +791,7 @@ mod tests {
         assert!(took < Duration::from_millis(100), "ARP took {took:?}");
         println!("The node answered ARP for {} in {took:?}", POD.gateway4);
         // The node holds no address of the guest's link.
-        let node = node_addresses(&handle).await.unwrap();
+        let node = node_addresses().await.unwrap();
         assert!(!node.contains(&IpAddr::V4(POD.gateway4)), "{node:?}");
 
         // Its routes and its proxy entry go with the device.

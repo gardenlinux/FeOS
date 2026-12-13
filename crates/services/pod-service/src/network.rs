@@ -1365,11 +1365,7 @@ impl Network {
         }
         let covers = self.requested.load(Ordering::SeqCst);
         let whole = self.resync.swap(false, Ordering::SeqCst);
-        let node = match devices::connect().await {
-            Ok(handle) => devices::node_addresses(&handle).await,
-            Err(e) => Err(e),
-        };
-        let node = match node {
+        let node = match devices::node_addresses().await {
             Ok(node) => {
                 *lock(&self.node_addresses) = Some(node.clone());
                 node
@@ -2781,6 +2777,109 @@ mod tests {
                 both(creates),
                 both(deletes)
             );
+        }
+        nft::delete(Family::Inet, TABLE).unwrap();
+    }
+
+    /// Times what a create does on the network with so many pods attached
+    /// on the node: a new pod's address (`allocate`) and its attach, of
+    /// which its netlink socket and the listing of its TAP device's
+    /// addresses; an attach again, as a resume does; a write's reading of
+    /// the node's addresses, and the write. Needs CAP_NET_ADMIN, in a
+    /// network namespace of its own: `sudo unshare -n <the test binary>
+    /// --ignored --nocapture attaches_are_timed`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn attaches_are_timed() {
+        assert!(namespaced(), "run this in a network namespace of its own");
+        const ATTACHES: usize = 21;
+        let dir = tempfile::tempdir().unwrap();
+        let network = set_up_in(dir.path(), lab());
+        let handle = devices::connect().await.unwrap();
+        // The node's own devices: an uplink with an address of each
+        // family, and the resolver's.
+        handle
+            .link()
+            .add(rtnetlink::LinkDummy::new("uplink").build())
+            .execute()
+            .await
+            .unwrap();
+        let uplink = devices::index(&handle, "uplink").await.unwrap();
+        devices::up(&handle, uplink, "uplink").await.unwrap();
+        for (address, len) in [("192.0.2.7", 24), ("2001:db8::7", 64)] {
+            handle
+                .address()
+                .add(uplink, address.parse().unwrap(), len)
+                .execute()
+                .await
+                .unwrap();
+        }
+        let config = &network.config;
+        devices::dummy_with_addresses(
+            &handle,
+            DNS_DEVICE,
+            &[config.dns_address.into(), config.otlp_address.into()],
+        )
+        .await
+        .unwrap();
+        let ms = |times: &[Duration]| median(times.to_vec());
+        let mut attached = 0;
+        for n in [0, 300, 900, 1800] {
+            while attached < n {
+                network.attach(&numbered(attached)).await.unwrap();
+                attached += 1;
+            }
+            let pods: Vec<PodInfo> = (0..n).map(numbered).collect();
+            let mut times: [Vec<Duration>; 7] = Default::default();
+            for k in 0..ATTACHES {
+                let mut info = pod(&numbered(n + k).pod_id, "", "");
+                let start = Instant::now();
+                network.allocate(pods.iter(), &mut info).unwrap();
+                times[0].push(start.elapsed());
+                let start = Instant::now();
+                network.attach(&info).await.unwrap().unwrap();
+                times[1].push(start.elapsed());
+                let start = Instant::now();
+                let own = devices::connect_strict().await.unwrap();
+                times[2].push(start.elapsed());
+                let tap = tap_name(&info.pod_id);
+                let index = devices::index(&own, &tap).await.unwrap();
+                let start = Instant::now();
+                let listed = devices::addresses(&own, index).await.unwrap();
+                times[3].push(start.elapsed());
+                assert_eq!(listed.len(), 3, "{listed:?}");
+                let start = Instant::now();
+                network.attach(&info).await.unwrap().unwrap();
+                times[4].push(start.elapsed());
+                let start = Instant::now();
+                let node = devices::node_addresses().await.unwrap();
+                times[5].push(start.elapsed());
+                assert_eq!(node.len(), 4, "{node:?}");
+                let mut with = pods.clone();
+                with.push(info.clone());
+                let start = Instant::now();
+                network.apply(|| with).await.unwrap();
+                times[6].push(start.elapsed());
+            }
+            for k in 0..ATTACHES {
+                microvm_service::vmm::jail::tap::delete(&tap_name(&numbered(n + k).pod_id))
+                    .unwrap();
+            }
+            println!(
+                "{n} pods: allocate {:.2} ms, attach {:.2} ms (netlink socket {:.2} ms, \
+                 its TAP's addresses {:.2} ms), again {:.2} ms, the node's addresses {:.2} ms, \
+                 the rules {:.2} ms (medians of {ATTACHES})",
+                ms(&times[0]),
+                ms(&times[1]),
+                ms(&times[2]),
+                ms(&times[3]),
+                ms(&times[4]),
+                ms(&times[5]),
+                ms(&times[6]),
+            );
+        }
+        for k in 0..attached {
+            microvm_service::vmm::jail::tap::delete(&tap_name(&numbered(k).pod_id)).unwrap();
         }
         nft::delete(Family::Inet, TABLE).unwrap();
     }
