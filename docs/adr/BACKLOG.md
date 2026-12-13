@@ -29,7 +29,6 @@ names; a line that is given up is deleted. Nothing here is a decision.
 ## ADR 0011
 
 - ADR 0011: a disk size per pod, by a filesystem the guest grows online or one it formats with `mke2fs` as it does volumes.
-- ADR 0011: where diskd keeps its state on a node whose operating system is FeOS, whose `/var/lib/feos` is a tmpfs without an object store.
 - ADR 0011: how long a pod's I/O may wait for a recovering diskd before the pod is given up.
 - ADR 0011: whether the host's page cache stays in front of the ublk devices, or what was served is dropped.
 - ADR 0011: whether the chunk pool stays global, which is deduplication across projects.

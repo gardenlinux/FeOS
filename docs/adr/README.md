@@ -79,6 +79,7 @@ want is in [BACKLOG.md](BACKLOG.md).
 | [0071](0071-a-sandbox-has-an-identity-and-a-mesh-admits-it.md) | A sandbox has an identity of its namespace, and a service mesh admits it by an exchange of roots | Accepted |
 | [0072](0072-a-sandboxs-output-goes-to-a-sink-the-installation-runs.md) | A sandbox's output goes to a sink the installation runs, which the sandbox API gives its certificate | Accepted |
 | [0073](0073-a-new-pod-restores-a-guest-booted-ahead.md) | A new pod restores a guest booted ahead, instead of booting one | Proposed |
+| [0074](0074-a-node-keeps-its-pods-on-its-local-disks.md) | A node keeps its pods on its local disks, a filesystem on each, a pod on one | Proposed |
 
 ## Rules
 
