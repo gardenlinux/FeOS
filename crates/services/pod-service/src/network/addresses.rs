@@ -4,14 +4,20 @@
 //! The pods' addresses (ADR 0010): IPv6 ones of the node's prefix, never
 //! handed out twice, and IPv4 ones of the node's range, which come round
 //! again.
+//!
+//! Both are handed out in memory and kept in a file of the pods' directory
+//! each, which their caller writes before the pod has its addresses: as a
+//! change of the record writer (`kept`), with the pod's record, so that
+//! pods created at once keep theirs together.
 
+use feos_utils::writer::Change;
 use log::warn;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The first address of the prefix a pod gets: `::0` is the subnet's
@@ -22,20 +28,30 @@ const FIRST: u128 = 2;
 const FIRST_IPV4: u32 = 1;
 
 /// Hands out the addresses of the pod prefix in turn, from `::2` on. The
-/// next one is kept in a file, written before an address is handed out,
-/// so that none is handed out twice, across restarts too.
+/// next one is kept in a file, written before an address is handed out
+/// ([`Ipv6Addresses::kept`]), so that none is handed out twice, across
+/// restarts too.
 pub struct Ipv6Addresses {
     counter: PathBuf,
     prefix: Ipv6Addr,
     len: u8,
+    /// The next offset: past every one handed out.
+    next: Arc<Mutex<u128>>,
 }
 
 impl Ipv6Addresses {
     pub fn new(dir: &Path, prefix: Ipv6Addr, len: u8) -> Self {
+        let counter = dir.join("next-ipv6-address");
+        let next = fs::read_to_string(&counter)
+            .ok()
+            .and_then(|next| next.trim().parse::<u128>().ok())
+            .unwrap_or(FIRST)
+            .max(FIRST);
         Self {
-            counter: dir.join("next-ipv6-address"),
+            counter,
             prefix,
             len,
+            next: Arc::new(Mutex::new(next)),
         }
     }
 
@@ -44,14 +60,17 @@ impl Ipv6Addresses {
         self.offset(address).is_some()
     }
 
-    /// The next address, and none that a pod in `used` holds.
+    /// The next address, and none that a pod in `used` holds. It is
+    /// handed out in memory: the caller keeps [`Ipv6Addresses::kept`]
+    /// before a pod has it.
     pub fn allocate(&self, used: &HashSet<Ipv6Addr>) -> io::Result<Ipv6Addr> {
+        let mut next = lock(&self.next);
         // Past every address a pod holds, should the counter have been
         // lost while the pods were not.
         let held = used.iter().filter_map(|address| self.offset(*address));
         let offset = held
             .map(|offset| offset.saturating_add(1))
-            .fold(self.next(), u128::max);
+            .fold(*next, u128::max);
         let last = self.last();
         if offset > last {
             return Err(io::Error::other(format!(
@@ -59,18 +78,24 @@ impl Ipv6Addresses {
                 self.prefix, self.len
             )));
         }
-        let address = Ipv6Addr::from(u128::from(self.prefix) | offset);
-        write_atomically(&self.counter, &offset.saturating_add(1).to_string())?;
-        Ok(address)
+        *next = offset.saturating_add(1);
+        Ok(Ipv6Addr::from(u128::from(self.prefix) | offset))
     }
 
-    /// The next offset, as the counter keeps it.
-    fn next(&self) -> u128 {
-        fs::read_to_string(&self.counter)
-            .ok()
-            .and_then(|next| next.trim().parse::<u128>().ok())
-            .unwrap_or(FIRST)
-            .max(FIRST)
+    /// The counter's file, for the record writer: as it is when it is
+    /// written.
+    pub fn kept(&self) -> Change {
+        let next = self.next.clone();
+        Change::latest(
+            self.counter.clone(),
+            Arc::new(move || lock(&next).to_string().into_bytes()),
+        )
+    }
+
+    /// Writes the counter's file now.
+    pub fn save(&self) -> io::Result<()> {
+        let next = lock(&self.next).to_string();
+        write_atomically(&self.counter, &next)
     }
 
     fn last(&self) -> u128 {
@@ -89,12 +114,13 @@ impl Ipv6Addresses {
 /// none, the one that has been free the longest. The range's first and
 /// last address are left out. Which addresses were handed out, and those
 /// freed since in the order they were freed, are kept in a file, written
-/// before an address is handed out, so that a restart keeps the order.
+/// before an address is handed out ([`Ipv4Addresses::kept`]), so that a
+/// restart keeps the order.
 pub struct Ipv4Addresses {
     path: PathBuf,
     base: Ipv4Addr,
     len: u8,
-    state: Mutex<Ipv4State>,
+    state: Arc<Mutex<Ipv4State>>,
 }
 
 /// What [`Ipv4Addresses`] keeps, as offsets into the range.
@@ -114,7 +140,7 @@ impl Ipv4Addresses {
             path: dir.join("ipv4-addresses"),
             base,
             len,
-            state: Mutex::default(),
+            state: Arc::default(),
         };
         let state = match fs::read_to_string(&addresses.path) {
             Ok(content) => addresses.parse(&content),
@@ -138,24 +164,24 @@ impl Ipv4Addresses {
     }
 
     /// An address no pod in `used` holds: the lowest never handed out, or
-    /// else the one free longest.
+    /// else the one free longest. It is handed out in memory: the caller
+    /// keeps [`Ipv4Addresses::kept`] before a pod has it.
     pub fn allocate(&self, used: &HashSet<Ipv4Addr>) -> io::Result<Ipv4Addr> {
         let mut state = self.lock();
-        let mut next = state.clone();
         let is_used = |offset: u32| used.contains(&self.address(offset));
-        let freed: HashSet<u32> = next.freed.iter().map(|(offset, _)| *offset).collect();
+        let freed: HashSet<u32> = state.freed.iter().map(|(offset, _)| *offset).collect();
         // A pod or the freed may hold one above `next`, should the file
         // have been lost while the pods were not: it was handed out.
-        let mut offset = next.next.max(FIRST_IPV4);
+        let mut offset = state.next.max(FIRST_IPV4);
         while offset <= self.last() && (is_used(offset) || freed.contains(&offset)) {
             offset += 1;
         }
         let offset = if offset <= self.last() {
-            next.next = offset + 1;
+            state.next = offset + 1;
             offset
         } else {
-            let free = next.freed.iter().position(|(offset, _)| !is_used(*offset));
-            let Some((offset, _)) = free.and_then(|position| next.freed.remove(position)) else {
+            let free = state.freed.iter().position(|(offset, _)| !is_used(*offset));
+            let Some((offset, _)) = free.and_then(|position| state.freed.remove(position)) else {
                 return Err(io::Error::other(format!(
                     "the pods' IPv4 range {}/{} is used up",
                     self.base, self.len
@@ -163,24 +189,35 @@ impl Ipv4Addresses {
             };
             offset
         };
-        self.save(&next)?;
-        *state = next;
         Ok(self.address(offset))
     }
 
-    /// Frees an address a pod held, at `when`: it comes round again after
-    /// the others free now.
-    pub fn free(&self, address: Ipv4Addr, when: SystemTime) -> io::Result<()> {
+    /// Frees an address a pod held, at `when`, in memory: it comes round
+    /// again after the others free now. The caller keeps
+    /// [`Ipv4Addresses::kept`].
+    pub fn free(&self, address: Ipv4Addr, when: SystemTime) {
         let Some(offset) = self.offset(address) else {
-            return Ok(());
+            return;
         };
         let mut state = self.lock();
-        let mut next = state.clone();
-        next.freed.retain(|(freed, _)| *freed != offset);
-        next.freed.push_back((offset, seconds(when)));
-        self.save(&next)?;
-        *state = next;
-        Ok(())
+        state.freed.retain(|(freed, _)| *freed != offset);
+        state.freed.push_back((offset, seconds(when)));
+    }
+
+    /// The file, for the record writer: as it is when it is written.
+    pub fn kept(&self) -> Change {
+        let (state, base) = (self.state.clone(), self.base);
+        Change::latest(
+            self.path.clone(),
+            Arc::new(move || render(base, &lock(&state)).into_bytes()),
+        )
+    }
+
+    /// Writes the file now.
+    pub fn save(&self) -> io::Result<()> {
+        let content = render(self.base, &self.lock());
+        write_atomically(&self.path, &content)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())))
     }
 
     /// Brings what is kept in line with the addresses that pods hold, at
@@ -204,14 +241,16 @@ impl Ipv4Addresses {
             next.freed.push_back((offset, seconds(when)));
         }
         if next != *state {
-            self.save(&next)?;
+            let content = render(self.base, &next);
+            write_atomically(&self.path, &content)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())))?;
             *state = next;
         }
         Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, Ipv4State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
 
     /// The last offset a pod may have: the one before the last address.
@@ -271,15 +310,21 @@ impl Ipv4Addresses {
         }
         state
     }
+}
 
-    fn save(&self, state: &Ipv4State) -> io::Result<()> {
-        let mut content = format!("next {}\n", self.address(state.next));
-        for (offset, when) in &state.freed {
-            content.push_str(&format!("freed {} {when}\n", self.address(*offset)));
-        }
-        write_atomically(&self.path, &content)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())))
+/// What [`Ipv4Addresses`] keeps of `state` in its file, of the range at
+/// `base`.
+fn render(base: Ipv4Addr, state: &Ipv4State) -> String {
+    let address = |offset: u32| Ipv4Addr::from(u32::from(base) | offset);
+    let mut content = format!("next {}\n", address(state.next));
+    for (offset, when) in &state.freed {
+        content.push_str(&format!("freed {} {when}\n", address(*offset)));
     }
+    content
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn seconds(when: SystemTime) -> u64 {
@@ -299,9 +344,18 @@ fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use feos_utils::writer::Content;
 
     fn a(s: &str) -> Ipv6Addr {
         s.parse().unwrap()
+    }
+
+    /// What the record writer would write of `change` now.
+    fn written(change: Change) -> String {
+        match change.content {
+            Content::Latest(state) => String::from_utf8(state()).unwrap(),
+            _ => panic!("not a state"),
+        }
     }
 
     #[test]
@@ -316,8 +370,13 @@ mod tests {
         // ::2 is free again, but never comes back: not after a restart
         // either.
         used.remove(&first);
+        let kept = addresses.kept();
+        assert_eq!(kept.path, dir.path().join("next-ipv6-address"));
+        assert_eq!(written(kept), "4");
+        addresses.save().unwrap();
         let again = Ipv6Addresses::new(dir.path(), a("fd00:fe05:1::"), 64);
         assert_eq!(again.allocate(&used).unwrap(), a("fd00:fe05:1::4"));
+        again.save().unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("next-ipv6-address")).unwrap(),
             "5"
@@ -370,8 +429,12 @@ mod tests {
         assert_eq!(take(&addresses, &mut used), v4("169.254.16.2"));
         // .1 is free, but one never used comes first.
         used.remove(&v4("169.254.16.1"));
-        addresses.free(v4("169.254.16.1"), at(100)).unwrap();
+        addresses.free(v4("169.254.16.1"), at(100));
         assert_eq!(take(&addresses, &mut used), v4("169.254.16.3"));
+        let kept = addresses.kept();
+        assert_eq!(kept.path, dir.path().join("ipv4-addresses"));
+        assert_eq!(written(kept), "next 169.254.16.4\nfreed 169.254.16.1 100\n");
+        addresses.save().unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("ipv4-addresses")).unwrap(),
             "next 169.254.16.4\nfreed 169.254.16.1 100\n"
@@ -392,19 +455,19 @@ mod tests {
         // Freed in the order .5, .2, .4: they come round in that order.
         for (address, when) in [("10.77.0.5", 10), ("10.77.0.2", 20), ("10.77.0.4", 30)] {
             used.remove(&v4(address));
-            addresses.free(v4(address), at(when)).unwrap();
+            addresses.free(v4(address), at(when));
         }
         assert_eq!(take(&addresses, &mut used), v4("10.77.0.5"));
         // One freed again goes to the end.
         used.remove(&v4("10.77.0.5"));
-        addresses.free(v4("10.77.0.5"), at(40)).unwrap();
+        addresses.free(v4("10.77.0.5"), at(40));
         assert_eq!(take(&addresses, &mut used), v4("10.77.0.2"));
         assert_eq!(take(&addresses, &mut used), v4("10.77.0.4"));
         assert_eq!(take(&addresses, &mut used), v4("10.77.0.5"));
         assert!(addresses.allocate(&used).is_err());
         // An address outside the range is no pod's: freeing it does nothing.
-        addresses.free(v4("10.77.0.7"), at(50)).unwrap();
-        addresses.free(v4("192.0.2.1"), at(50)).unwrap();
+        addresses.free(v4("10.77.0.7"), at(50));
+        addresses.free(v4("192.0.2.1"), at(50));
         assert!(addresses.allocate(&used).is_err());
     }
 
@@ -418,8 +481,9 @@ mod tests {
             assert_eq!(take(&addresses, &mut used), v4("10.77.0.2"));
             for address in ["10.77.0.2", "10.77.0.1"] {
                 used.remove(&v4(address));
-                addresses.free(v4(address), at(7)).unwrap();
+                addresses.free(v4(address), at(7));
             }
+            addresses.save().unwrap();
         }
         let again = Ipv4Addresses::new(dir.path(), v4("10.77.0.0"), 30);
         assert_eq!(take(&again, &mut used), v4("10.77.0.2"));

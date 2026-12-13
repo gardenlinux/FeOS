@@ -3,22 +3,24 @@
 
 //! Where the pods are kept across restarts of feosd: a file per pod,
 //! `<id>.pb`, its PodInfo without the containers' status, replaced by a
-//! rename after it is synced.
+//! rename after it is synced, and the rename synced too.
 //!
 //! The writes run on a thread of their own, in the order they were asked
 //! for (`feos_utils::writer`): a save is asked for under the pods' lock,
 //! which `ListPods`, `GetPod` and every call to a guest take too, and
 //! returns at once; its caller awaits it once it let go of the lock. An
 //! fsync that takes seconds, as while a snapshot's memory is written to the
-//! same disk, holds neither that lock nor a thread of the runtime.
+//! same disk, holds neither that lock nor a thread of the runtime. The
+//! writes asked for while the thread is busy are kept together, their
+//! fsyncs at once: pods created at once share the filesystem's commits.
 
 use feos_proto::pod_service::PodInfo;
-use feos_utils::writer::{Done, Writer};
+use feos_utils::writer::{Change, Done, Writer};
 use log::warn;
 use prost::Message;
 use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 
 pub struct Store {
     dir: PathBuf,
@@ -53,34 +55,35 @@ impl Store {
     /// Keeps the pod as it is now, behind the writes asked for before;
     /// returns at once.
     pub fn save(&self, pod: &PodInfo) -> Done<()> {
+        self.save_with(pod, Vec::new())
+    }
+
+    /// Keeps the pod as `save` does, with `first`, files that must be kept
+    /// before its record, such as the addresses it was given: they are
+    /// renamed before it, and it is not renamed unless they were written.
+    pub fn save_with(&self, pod: &PodInfo, first: Vec<Change>) -> Done<()> {
         let mut kept = pod.clone();
         kept.containers.clear();
-        let bytes = kept.encode_to_vec();
-        let path = self.path(&pod.pod_id);
-        self.writer.run(move || write(&path, &bytes))
+        let mut changes = first;
+        changes.push(Change::bytes(self.path(&pod.pod_id), kept.encode_to_vec()));
+        self.writer.keep(changes)
+    }
+
+    /// Keeps `changes` of other files in the pods' directory, behind the
+    /// writes asked for before; returns at once.
+    pub fn keep(&self, changes: Vec<Change>) -> Done<()> {
+        self.writer.keep(changes)
     }
 
     /// Forgets the pod, behind the writes asked for before; returns at
     /// once.
     pub fn remove(&self, pod_id: &str) -> Done<()> {
-        let path = self.path(pod_id);
-        self.writer.run(move || match fs::remove_file(path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        })
+        self.writer.keep(vec![Change::removed(self.path(pod_id))])
     }
 
     fn path(&self, pod_id: &str) -> PathBuf {
         self.dir.join(format!("{pod_id}.pb"))
     }
-}
-
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = path.with_extension("pb.new");
-    let mut file = fs::File::create(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ use feos_proto::network_service::{
 use feos_proto::pod_service::{PodInfo, PodNetwork, PodSpec};
 use feos_utils::listen_fds;
 use feos_utils::nft::{self, Edit, ElementOp, Family, Table};
+use feos_utils::writer::Change;
 use log::{debug, error, info, warn};
 use mesh::Mesh;
 use network_service::{
@@ -1075,7 +1076,9 @@ impl Network {
     }
 
     /// Gives a new pod its addresses: an IPv6 address of the prefix and an
-    /// IPv4 address of the range. `pods` are the others.
+    /// IPv4 address of the range. `pods` are the others. They are handed
+    /// out in memory: the caller keeps [`Network::address_files`] before
+    /// the pod has them, with its record.
     pub fn allocate<'a>(
         &self,
         pods: impl Iterator<Item = &'a PodInfo>,
@@ -1099,6 +1102,16 @@ impl Network {
         info.ipv6_address = parts.ipv6.allocate(&ipv6).map_err(exhausted)?.to_string();
         info.ipv4_address = parts.ipv4.allocate(&ipv4).map_err(exhausted)?.to_string();
         Ok(())
+    }
+
+    /// The files that keep which addresses were handed out and freed, for
+    /// the record writer: each as it is when it is written. None without
+    /// the network.
+    pub fn address_files(&self) -> Vec<Change> {
+        match self.parts.get() {
+            Some(parts) => vec![parts.ipv6.kept(), parts.ipv4.kept()],
+            None => Vec::new(),
+        }
     }
 
     /// Gives pods kept from before what this network needs: an IPv6
@@ -1134,7 +1147,10 @@ impl Network {
             }
             let before = (pod.ipv6_address.clone(), pod.ipv4_address.clone());
             if v6.is_none() {
-                match parts.ipv6.allocate(&ipv6) {
+                match parts.ipv6.allocate(&ipv6).and_then(|address| {
+                    parts.ipv6.save()?;
+                    Ok(address)
+                }) {
                     Ok(address) => {
                         ipv6.insert(address);
                         pod.ipv6_address = address.to_string();
@@ -1143,7 +1159,13 @@ impl Network {
                 }
             }
             if v4.is_none() {
-                pod.ipv4_address = match parts.ipv4.allocate(&ipv4) {
+                let kept = parts.ipv4.allocate(&ipv4).and_then(|address| {
+                    parts.ipv4.save().inspect_err(|_| {
+                        parts.ipv4.free(address, SystemTime::now());
+                    })?;
+                    Ok(address)
+                });
+                pod.ipv4_address = match kept {
                     Ok(address) => {
                         ipv4.insert(address);
                         address.to_string()
@@ -1358,15 +1380,17 @@ impl Network {
 
     /// Frees a deleted pod's IPv4 address, once the pod is off the network
     /// and out of the rules: it comes round again after the others free.
-    pub fn release(&self, info: &PodInfo) {
+    /// Freed in memory: returns the file to keep, if it changed.
+    pub fn release(&self, info: &PodInfo) -> Vec<Change> {
         if !has_network(info) {
-            return;
+            return Vec::new();
         }
-        if let (Some(parts), Ok(address)) =
-            (self.parts.get(), info.ipv4_address.parse::<Ipv4Addr>())
-            && let Err(e) = parts.ipv4.free(address, SystemTime::now())
-        {
-            warn!("Network: Failed to free {address}: {e}");
+        match (self.parts.get(), info.ipv4_address.parse::<Ipv4Addr>()) {
+            (Some(parts), Ok(address)) => {
+                parts.ipv4.free(address, SystemTime::now());
+                vec![parts.ipv4.kept()]
+            }
+            _ => Vec::new(),
         }
     }
 

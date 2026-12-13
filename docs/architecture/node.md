@@ -132,15 +132,21 @@ nothing of the machine up but the pods' network ([below](#the-pods-network)).
   which can take seconds while the disk writes back much else, as a
   snapshot's memory. A pod's record is written on a thread of its own,
   `pod-records`, in the order of the pod's changes: a change is seen at
-  once, and its call answered and its event sent once it is kept. The
-  volumes, the security groups, the name tables and the mesh are written
-  on the blocking pool, one change at a time, and a change is seen once it
-  is kept: `ListPods`, `GetPod`, a call to a guest and the resolver's
-  lookups never wait for a write. The pods' addresses are handed out and
-  kept on the blocking pool, one pod at a time, before the pod is
-  recorded; so is the record of a stop. Removing a snapshot or a
-  container's directory, clearing a layer a pull unpacked before, and the
-  image store's syncfs(2) run there too.
+  once, and its call answered and its event sent once it is kept, its
+  rename synced too. The records asked for while that thread is busy
+  are kept together, their fsyncs at once on threads of their own, so
+  that the filesystem commits them in one go: pods created at once do
+  not wait for each other's fsyncs. The volumes, the security groups,
+  the name tables and the mesh are written on the blocking pool, one
+  change at a time, and a change is seen once it is kept: `ListPods`,
+  `GetPod`, a call to a guest and the resolver's lookups never wait for
+  a write. A new pod's place and addresses are picked one pod at a time,
+  in memory, each counting the pods picked before it; the files of the
+  addresses are kept with its record, renamed before it, and the pod is
+  added once both are kept. The record of a stop is kept on the blocking
+  pool. Removing a snapshot or a container's directory, clearing a
+  layer a pull unpacked before, and the image store's syncfs(2) run
+  there too.
 
 ## Directories
 
@@ -732,17 +738,19 @@ range when it is created, and keeps them in its record
 
 - **IPv6**: the next address comes from a counter in
   `/var/lib/feos/pods/next-ipv6-address`, from `::2` on, written before
-  an address is handed out: no address is handed out twice, not after a
-  restart either. The counter goes past any address a kept pod holds.
+  a pod has an address, with its record: no address is handed out
+  twice, not after a restart either. The counter goes past any address
+  a kept pod holds.
 - **IPv4**: a /32 of the range, unique on the node; the range's first and
   last address are left out. An address never handed out comes first,
   the lowest; once there is none, the one that has been free the longest.
   `/var/lib/feos/pods/ipv4-addresses` keeps the lowest address never
   handed out and the addresses freed since, in the order they were freed
-  and with when, and is written before an address is handed out. At its
-  start `feosd` counts an address that was handed out, that no kept pod
-  holds and that is not recorded as free, such as one whose pod was
-  deleted while `feosd` could not record it, as free from then on.
+  and with when, and is written before a pod has an address, with its
+  record, and after one is freed. At its start `feosd` counts an
+  address that was handed out, that no kept pod holds and that is not
+  recorded as free, such as one whose pod was deleted while `feosd`
+  could not record it, as free from then on.
 
 Deleting a pod takes it off the network (the resolver, the TAP device),
 then deletes the connection tracking entries whose original source is

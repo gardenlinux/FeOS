@@ -222,10 +222,15 @@ struct Inner {
     stopping: AtomicBool,
     /// Held while the record of a stop is written or removed.
     stop_record: tokio::sync::Mutex<()>,
-    /// Held while a pod is added or given addresses, which are handed out
-    /// and kept on the blocking pool, off the pods' lock, one pod at a
-    /// time.
+    /// Held while a pod's place and addresses are picked, one pod at a
+    /// time, off the pods' lock: each counts the pods picked before it,
+    /// those still being kept too (`adding`). What was picked is kept
+    /// after it is let go of, with what was picked meanwhile.
     records: tokio::sync::Mutex<()>,
+    /// The pods whose place or addresses were picked under `records` and
+    /// are being kept, by ID: new ones, not yet among `pods`, and those
+    /// being given addresses (`place`). Taken after `pods` where both are.
+    adding: Mutex<HashMap<String, Adding>>,
     /// What sends a pod's logs before it pauses (ADR 0026).
     log_drain: OnceLock<LogDrain>,
     /// The pods' feos-authn processes (ADR 0014, ADR 0028).
@@ -241,6 +246,14 @@ struct Inner {
 /// the pod is suspended, hibernates or is deleted (ADR 0026): feosd's log
 /// shipper. It is given [`LOG_DRAIN`] at most.
 pub type LogDrain = Arc<dyn Fn(String) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// A pod being kept with what was picked for it: what the picks after it
+/// count, its network's view (`network::view`) with its place and state.
+struct Adding {
+    picked: PodInfo,
+    /// Closed once its add ended, kept or not.
+    ended: watch::Receiver<()>,
+}
 
 struct Pod {
     info: PodInfo,
@@ -524,6 +537,7 @@ impl Pods {
                 stopping: AtomicBool::new(false),
                 stop_record: tokio::sync::Mutex::new(()),
                 records: tokio::sync::Mutex::new(()),
+                adding: Mutex::new(HashMap::new()),
                 log_drain: OnceLock::new(),
                 authn,
                 vm_changed: tokio::sync::Notify::new(),
@@ -699,10 +713,12 @@ impl Pods {
     /// Adds the pod `info`, unless one with its ID is there, which comes
     /// back as `Err`: gives it its addresses if `addresses`, and its place
     /// if `place` (ADR 0074), keeps it, and adds it then, off the pods'
-    /// lock. It runs in a task of its own under `records`: a caller that
-    /// goes away leaves no pod kept that the pods do not have, and the
-    /// places of pods created at once are picked one after another, each
-    /// counting the ones before.
+    /// lock. It runs in a task of its own: a caller that goes away leaves
+    /// no pod kept that the pods do not have. The places and addresses of
+    /// pods created at once are picked one after another under `records`,
+    /// each counting the ones before, those still being kept too; each
+    /// record is kept after, with the files of the addresses before it
+    /// and the records of the pods picked meanwhile (`Store`).
     async fn add(
         &self,
         mut info: PodInfo,
@@ -711,44 +727,84 @@ impl Pods {
     ) -> Result<Result<PodInfo, PodInfo>, Status> {
         let pods = self.clone();
         tokio::spawn(async move {
-            let _records = pods.inner.records.lock().await;
             let pod_id = info.pod_id.clone();
-            // A delete that came after the create's wait for the last one.
-            if pods.deleting().contains_key(&pod_id) {
-                return Err(Status::unavailable(format!(
-                    "pod {pod_id} is being deleted: create it again once it is gone"
-                )));
-            }
-            if let Some(existing) = pods.pods().get(&pod_id).map(|pod| pod.info.clone()) {
-                return Ok(Err(existing));
-            }
+            let records = loop {
+                let records = pods.inner.records.lock().await;
+                // A delete that came after the create's wait for the last one.
+                if pods.deleting().contains_key(&pod_id) {
+                    return Err(Status::unavailable(format!(
+                        "pod {pod_id} is being deleted: create it again once it is gone"
+                    )));
+                }
+                // Another create of the pod that is being kept ends first.
+                let ended = {
+                    let all = pods.pods();
+                    if let Some(existing) = all.get(&pod_id) {
+                        return Ok(Err(existing.info.clone()));
+                    }
+                    pods.adding()
+                        .get(&pod_id)
+                        .map(|adding| adding.ended.clone())
+                };
+                let Some(mut ended) = ended else {
+                    break records;
+                };
+                drop(records);
+                let _ = ended.changed().await;
+            };
             if place {
                 info.place = pods.pick_place(&info).await?;
             }
-            let info = match addresses {
-                true => pods.allocate(info).await?,
-                false => info,
+            let first = match addresses {
+                true => {
+                    info = pods.allocate(info).await?;
+                    pods.inner.network.address_files()
+                }
+                false => Vec::new(),
             };
-            if let Err(e) = pods.inner.store.save(&info).await {
+            let ended = pods.picked(&info);
+            let kept = pods.inner.store.save_with(&info, first);
+            drop(records);
+            let kept = kept.await;
+            if let Err(e) = kept {
+                // Renamed, maybe, without the rename synced: it goes again,
+                // before another create of the pod is kept.
+                let forgotten = pods.inner.store.remove(&pod_id);
+                pods.adding().remove(&pod_id);
+                if let Err(e) = forgotten.await {
+                    warn!("Pods: Failed to forget {pod_id}, which was not kept: {e}");
+                }
                 pods.release_addresses(&info).await;
                 return Err(Status::internal(format!("keep pod {pod_id}: {e}")));
             }
-            pods.pods().insert(pod_id, Pod::new(info.clone()));
+            {
+                let mut all = pods.pods();
+                all.insert(pod_id.clone(), Pod::new(info.clone()));
+                pods.adding().remove(&pod_id);
+            }
+            drop(ended);
             Ok(Ok(info))
         })
         .await
         .unwrap_or_else(|e| Err(Status::internal(format!("the pod's adding ended: {e}"))))
     }
 
-    /// Hands out the pod's addresses, on the blocking pool: they are kept
-    /// before they are handed out. The caller holds `records`.
+    /// Hands out the pod's addresses, on the blocking pool, in memory: the
+    /// caller keeps them with its record. The caller holds `records`.
     async fn allocate(&self, mut info: PodInfo) -> Result<PodInfo, Status> {
-        let others: Vec<PodInfo> = self
-            .pods()
-            .values()
-            .filter(|pod| pod.info.pod_id != info.pod_id)
-            .map(|pod| crate::network::view(&pod.info))
-            .collect();
+        let others: Vec<PodInfo> = {
+            let all = self.pods();
+            let adding = self.adding();
+            let pods = all
+                .values()
+                .filter(|pod| pod.info.pod_id != info.pod_id)
+                .map(|pod| crate::network::view(&pod.info));
+            let added = adding
+                .iter()
+                .filter(|(pod_id, _)| **pod_id != info.pod_id)
+                .map(|(_, adding)| adding.picked.clone());
+            pods.chain(added).collect()
+        };
         let pods = self.clone();
         tokio::task::spawn_blocking(move || {
             pods.inner
@@ -760,10 +816,42 @@ impl Pods {
         .unwrap_or_else(|e| Err(Status::internal(format!("hand out addresses: {e}"))))
     }
 
-    /// Frees the pod's IPv4 address, on the blocking pool.
+    /// Frees the pod's IPv4 address, and keeps that.
     async fn release_addresses(&self, info: &PodInfo) {
-        let (pods, info) = (self.clone(), info.clone());
-        let _ = tokio::task::spawn_blocking(move || pods.inner.network.release(&info)).await;
+        let freed = self.inner.network.release(info);
+        if freed.is_empty() {
+            return;
+        }
+        if let Err(e) = self.inner.store.keep(freed).await {
+            warn!(
+                "Pods: Failed to keep the address {} of {} free: {e}",
+                info.ipv4_address, info.pod_id
+            );
+        }
+    }
+
+    fn adding(&self) -> MutexGuard<'_, HashMap<String, Adding>> {
+        self.inner.adding.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Counts what was picked for the pod `info` until it is kept and the
+    /// pod has it: its caller then takes it out of `adding` and drops what
+    /// this returns. The caller holds `records`.
+    fn picked(&self, info: &PodInfo) -> watch::Sender<()> {
+        let (ended, waits) = watch::channel(());
+        let picked = PodInfo {
+            place: info.place.clone(),
+            state: info.state,
+            ..crate::network::view(info)
+        };
+        self.adding().insert(
+            info.pod_id.clone(),
+            Adding {
+                picked,
+                ended: waits,
+            },
+        );
+        ended
     }
 
     /// Runs a change of a pod in a task of its own, and waits for it: a
@@ -2006,9 +2094,9 @@ impl Pods {
     /// Gives a pod that is to come back onto the node what it gave up when
     /// it hibernated: its addresses.
     /// The caller holds the pod's lock: nothing else changes its record.
-    /// A pod that lacks them gets them in a task of its own under
-    /// `records`, as `add` does; one that has them, as every new pod,
-    /// does not wait for `records` behind the creates.
+    /// A pod that lacks them gets them in a task of its own, picked under
+    /// `records` and kept after, as `add` does; one that has them, as
+    /// every new pod, does not wait for `records` behind the creates.
     async fn place(&self, pod_id: &str) -> Result<(), Status> {
         let unplaced = |info: &PodInfo| {
             info.spec.as_ref().is_some_and(spec::has_network) && info.ipv6_address.is_empty()
@@ -2018,20 +2106,32 @@ impl Pods {
         }
         let (pods, pod_id) = (self.clone(), pod_id.to_string());
         tokio::spawn(async move {
-            let _records = pods.inner.records.lock().await;
+            let records = pods.inner.records.lock().await;
             let info = pods.info(&pod_id)?;
             if !unplaced(&info) {
                 return Ok(());
             }
             let info = pods.allocate(info).await?;
-            if let Err(e) = pods.inner.store.save(&info).await {
+            let ended = pods.picked(&info);
+            let kept = pods
+                .inner
+                .store
+                .save_with(&info, pods.inner.network.address_files());
+            drop(records);
+            if let Err(e) = kept.await {
+                pods.adding().remove(&pod_id);
                 pods.release_addresses(&info).await;
                 return Err(Status::internal(format!("keep pod {pod_id}: {e}")));
             }
-            if let Some(pod) = pods.pods().get_mut(&pod_id) {
-                pod.info.ipv6_address = info.ipv6_address;
-                pod.info.ipv4_address = info.ipv4_address;
+            {
+                let mut all = pods.pods();
+                if let Some(pod) = all.get_mut(&pod_id) {
+                    pod.info.ipv6_address = info.ipv6_address;
+                    pod.info.ipv4_address = info.ipv4_address;
+                }
+                pods.adding().remove(&pod_id);
             }
+            drop(ended);
             Ok(())
         })
         .await
@@ -2980,21 +3080,33 @@ impl Pods {
     /// for without it (`Store`).
     /// The pods on each place, by its name, that hold something there: all
     /// but the hibernated ones, whose disks are in the object store.
+    /// Those being added count where they go.
     fn pods_per_place(&self) -> HashMap<String, usize> {
         let mut counts = HashMap::new();
-        for pod in self.pods().values() {
-            if pod.info.state() != PodState::Hibernated {
-                *counts
-                    .entry(feos_utils::places::name_of(&pod.info.place).to_string())
-                    .or_default() += 1;
-            }
+        let pods = self.pods();
+        let held = pods
+            .values()
+            .map(|pod| &pod.info)
+            .filter(|info| info.state() != PodState::Hibernated)
+            .map(|info| info.place.as_str());
+        let adding = self.adding();
+        let coming = adding
+            .iter()
+            .filter(|(pod_id, adding)| {
+                !pods.contains_key(pod_id.as_str()) && adding.picked.state() != PodState::Hibernated
+            })
+            .map(|(_, adding)| adding.picked.place.as_str());
+        for place in held.chain(coming) {
+            *counts
+                .entry(feos_utils::places::name_of(place).to_string())
+                .or_default() += 1;
         }
         counts
     }
 
     /// Picks the place of a pod that comes onto the node (ADR 0074), on the
     /// blocking pool. The caller holds `records`, so that the pods it
-    /// counts are the ones the picks before it added.
+    /// counts are the ones the picks before it added, kept or being kept.
     async fn pick_place(&self, info: &PodInfo) -> Result<String, Status> {
         let counts = self.pods_per_place();
         let places = self.inner.places.clone();
@@ -3614,6 +3726,16 @@ impl Pods {
             // The addresses are handed out and kept on the blocking pool,
             // off the pods' lock; the pods take them then.
             let _records = self.inner.records.lock().await;
+            // What was picked before is kept first: its pods hold their
+            // addresses then. Nothing is picked meanwhile.
+            let picked: Vec<_> = self
+                .adding()
+                .values()
+                .map(|adding| adding.ended.clone())
+                .collect();
+            for mut ended in picked {
+                let _ = ended.changed().await;
+            }
             // A hibernated pod has no addresses on the node.
             let kept: Vec<PodInfo> = self
                 .pods()
@@ -4994,6 +5116,7 @@ mod tests {
                 stopping: AtomicBool::new(false),
                 stop_record: tokio::sync::Mutex::new(()),
                 records: tokio::sync::Mutex::new(()),
+                adding: Mutex::new(HashMap::new()),
                 log_drain: OnceLock::new(),
                 authn: Authn::new(
                     authn::Config {
@@ -5064,6 +5187,109 @@ mod tests {
         let kept = pods.inner.store.load().unwrap();
         let kept = kept.iter().find(|info| info.pod_id == **on_b).unwrap();
         assert_eq!(kept.place, "a");
+    }
+
+    /// Pods created at once whose records wait for the writer, as behind
+    /// a slow fsync, are picked meanwhile and kept together: their places
+    /// count each other and their addresses differ, none is a pod before
+    /// it is kept, and a create of one of them again waits for the first
+    /// and finds its pod.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn creates_at_once_are_picked_while_their_records_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let (places, _) =
+            feos_utils::places::Places::parse(&format!("a {}\nb {}\n", a.display(), b.display()));
+        let kept = dir.path().join("pods");
+        std::fs::create_dir_all(&kept).unwrap();
+        let network = Network::addresses_only(&kept);
+        let pods = bare_pods_with(dir.path(), PodPlaces::new(places, 0), network);
+        let hung = hold_the_writer(&pods, dir.path());
+        let ids = ["pa", "pb", "pc", "pd", "pa"];
+        let adds: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let pods = pods.clone();
+                let info = PodInfo {
+                    pod_id: id.to_string(),
+                    spec: Some(PodSpec::default()),
+                    ..Default::default()
+                };
+                tokio::spawn(async move { pods.add(info, true, true).await.unwrap() })
+            })
+            .collect();
+        sleep(Duration::from_millis(200)).await;
+        assert!(pods.pods().is_empty(), "a pod before it is kept");
+        assert_eq!(pods.adding().len(), 4, "all picked while the first waits");
+        assert_eq!(pods.places().iter().map(|r| r.pods).sum::<usize>(), 4);
+        hung.open();
+        let mut added = Vec::new();
+        let mut found = Vec::new();
+        for add in adds {
+            match add.await.unwrap() {
+                Ok(info) => added.push(info),
+                Err(existing) => found.push(existing),
+            }
+        }
+        assert_eq!((added.len(), found.len()), (4, 1));
+        assert_eq!(
+            found[0],
+            *added.iter().find(|i| i.pod_id == "pa").unwrap(),
+            "the second create of pa finds the first's pod"
+        );
+        let mut placed: Vec<&str> = added.iter().map(|i| i.place.as_str()).collect();
+        placed.sort();
+        assert_eq!(placed, ["a", "a", "b", "b"]);
+        let ipv6: std::collections::HashSet<String> =
+            added.iter().map(|i| i.ipv6_address.clone()).collect();
+        let ipv4: std::collections::HashSet<String> =
+            added.iter().map(|i| i.ipv4_address.clone()).collect();
+        assert_eq!((ipv6.len(), ipv4.len()), (4, 4));
+        assert!(pods.adding().is_empty());
+        let mut records = pods.inner.store.load().unwrap();
+        records.sort_by(|x, y| x.pod_id.cmp(&y.pod_id));
+        added.sort_by(|x, y| x.pod_id.cmp(&y.pod_id));
+        assert_eq!(records, added, "each kept as it was added");
+        // A feosd that starts again hands out none of their addresses.
+        let again = Network::addresses_only(&kept);
+        let mut next = PodInfo {
+            pod_id: "pe".to_string(),
+            spec: Some(PodSpec::default()),
+            ..Default::default()
+        };
+        again.allocate(std::iter::empty(), &mut next).unwrap();
+        assert!(!ipv6.contains(&next.ipv6_address));
+        assert!(!ipv4.contains(&next.ipv4_address));
+    }
+
+    /// A create whose record is not kept leaves no pod and no record, and
+    /// its IPv4 address is free again, kept as free.
+    #[tokio::test]
+    async fn a_create_not_kept_leaves_no_pod_and_frees_its_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("pods");
+        std::fs::create_dir_all(&kept).unwrap();
+        let network = Network::addresses_only(&kept);
+        let pods = bare_pods_with(dir.path(), PodPlaces::root_only(), network);
+        // Its record cannot be written beside its file.
+        std::fs::create_dir(kept.join(format!("{POD}.pb.new"))).unwrap();
+        let info = PodInfo {
+            pod_id: POD.to_string(),
+            spec: Some(PodSpec::default()),
+            ..Default::default()
+        };
+        let e = pods.add(info.clone(), true, true).await.unwrap_err();
+        assert!(e.message().contains("keep pod"), "{}", e.message());
+        assert!(pods.pods().is_empty() && pods.adding().is_empty());
+        assert!(!kept.join(format!("{POD}.pb")).exists());
+        let addresses = std::fs::read_to_string(kept.join("ipv4-addresses")).unwrap();
+        assert!(addresses.contains("freed 169.254.16.1 "), "{addresses}");
+        // Once it can be, the create again is kept.
+        std::fs::remove_dir(kept.join(format!("{POD}.pb.new"))).unwrap();
+        let added = pods.add(info, true, true).await.unwrap().unwrap();
+        assert_eq!(pods.inner.store.load().unwrap(), [added]);
     }
 
     /// A pod as a sandbox is, the `n`th: a container with its
