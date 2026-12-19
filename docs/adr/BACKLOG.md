@@ -377,3 +377,11 @@ names; a line that is given up is deleted. Nothing here is a decision.
 
 - ADR 0073: one boot snapshot for several memory sizes, the memory hot-plugged with virtio-mem once the installed Firecracker offers it.
 - ADR 0073: boot snapshots made ahead for the shapes a node will be asked for, from what its control plane creates most, instead of at the first create of a shape.
+
+## ADR 0075
+
+- ADR 0075: a default in the guest against a runtime's buffered stdout (`PYTHONUNBUFFERED`, line buffering for pipes), or a word in the skill and FeCode's agent guide, so that a crashed program's last lines reach its log at all.
+- ADR 0075: a node that sends a quiet stream's line at once and batches only under load, so that a pod lost with its node had shipped all but its last milliseconds.
+- ADR 0075: field indexes for JSON lines (a field's top values, filters such as `status >= 500`) on Tantivy's JSON fields and aggregations.
+- ADR 0075: moving a live installation's streams, positions and splits out of Quickwit and PostgreSQL, the longer-kept build logs first, or reading the old indexes beside the new until their retention has emptied them.
+- ADR 0075: a search spread over the three instances, each reading a share of the splits, once one instance answers too slowly.
