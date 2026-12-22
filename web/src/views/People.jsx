@@ -205,7 +205,8 @@ export function Members({ project, navigate }) {
   const envs = useEnvironments(true);
   // An admin of the project grants on it and on every environment; an
   // admin of an environment on that one (ADR 0031, admin by scope).
-  const adminEnvs = envs.filter((e) => c.adminProject || envCan(access, e.id).admin);
+  const envAdmin = (id) => c.adminProject || envCan(access, id).admin;
+  const adminEnvs = envs.filter((e) => envAdmin(e.id));
   useNow(10000);
 
   const refresh = useCallback(async () => {
@@ -278,16 +279,13 @@ export function Members({ project, navigate }) {
                     </td>
                     <td className="small">
                       {(m.environments || []).map((e) => (
-                        <span key={e.id} className="grantchip" title={e.madeBy ? `given by ${madeByText(e.madeBy, e.madeByName)}` : undefined}>
-                          {e.name} · {e.role}
-                          {c.adminProject && !self && (
-                            <button className="iconbtn mini" title={`remove the grant on ${e.name}`}
-                              onClick={() => act(() => api.deleteGrant(m.person, e.id))}><Icon name="x" size={11} /></button>)}
-                        </span>
+                        <EnvGrantChip key={e.id} grant={e} who={personLabel(m)}
+                          onRole={envAdmin(e.id) && !self ? (role) => act(() => api.putGrant(m.person, { role, environment: e.id })) : null}
+                          onRemove={envAdmin(e.id) && !self ? () => act(() => api.deleteGrant(m.person, e.id)) : null} />
                       ))}
                       {(m.environments || []).length === 0 && <span className="muted">—</span>}
-                      {c.adminProject && !self && envs.length > 0 && (
-                        <EnvGrantForm envs={envs} onGrant={(environment, role) => act(() => api.putGrant(m.person, { role, environment }))} />
+                      {!self && adminEnvs.length > 0 && (
+                        <EnvGrantForm envs={adminEnvs} onGrant={(environment, role) => act(() => api.putGrant(m.person, { role, environment }))} />
                       )}
                     </td>
                     <td className="col-quick">
@@ -385,12 +383,9 @@ export function IntegrationsPane({ list, access, envs, adminEnvs, act, preselect
                 </td>
                 <td className="small">
                   {(g.environments || []).map((e) => (
-                    <span key={e.id} className="grantchip" title={e.madeBy ? `given by ${madeByText(e.madeBy, e.madeByName)}` : undefined}>
-                      {e.name} · {e.role}
-                      {envAdmin(e.id) && (
-                        <button className="iconbtn mini" title={`remove the grant on ${e.name}`}
-                          onClick={() => act(() => api.deleteIntegrationGrant(g.integration, e.id))}><Icon name="x" size={11} /></button>)}
-                    </span>
+                    <EnvGrantChip key={e.id} grant={e} who={g.title || g.integration}
+                      onRole={envAdmin(e.id) ? (role) => act(() => api.putIntegrationGrant(g.integration, { role, environment: e.id })) : null}
+                      onRemove={envAdmin(e.id) ? () => act(() => api.deleteIntegrationGrant(g.integration, e.id)) : null} />
                   ))}
                   {(g.environments || []).length === 0 && <span className="muted">—</span>}
                   {adminEnvs.length > 0 && (
@@ -545,6 +540,23 @@ export function TokenRows({ tokens, envs = [], actions = null }) {
         ))}
       </tbody>
     </table></div>
+  );
+}
+
+// EnvGrantChip is a member's or an integration's grant on an environment:
+// its role, which an admin of the environment changes in place (onRole)
+// and takes away (onRemove).
+export function EnvGrantChip({ grant: g, who, onRole = null, onRemove = null }) {
+  return (
+    <span className="grantchip" title={g.madeBy ? `given by ${madeByText(g.madeBy, g.madeByName)}` : undefined}>
+      {g.name} · {onRole ? (
+        <select value={g.role} aria-label={`${who}'s role on ${g.name}`} onChange={(e) => onRole(e.target.value)}>
+          {ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
+        </select>
+      ) : g.role}
+      {onRemove && (
+        <button className="iconbtn mini" title={`remove the grant on ${g.name}`} onClick={onRemove}><Icon name="x" size={11} /></button>)}
+    </span>
   );
 }
 

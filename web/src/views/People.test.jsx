@@ -6,7 +6,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MeContext, projectAccess, can, quotaRows } from '../people.js';
 import { answerWith, answers, wire } from '../testing/wire.js';
-import { AccountList, IntegrationGrantForm, IntegrationsPane, MyProjects, TokenRows, TokenScope, grantScope } from './People.jsx';
+import { AccountList, EnvGrantChip, IntegrationGrantForm, IntegrationsPane, MyProjects, TokenRows, TokenScope, grantScope } from './People.jsx';
 import { Accounts, accountFacts, ACCOUNT_NAME } from './Accounts.jsx';
 import { QuotaBars, accountPageFacts } from './Account.jsx';
 import { INTEGRATION_NAME, integrationForm, integrationProblem } from './Integrations.jsx';
@@ -93,6 +93,29 @@ describe('the accounts', () => {
       .projects.find((x) => x.limits.sandboxes != null);
     expect(text(<QuotaBars q={{ limits: p.limits, use: p.use }} />)).toContain('sandboxes');
     expect(text(<QuotaBars q={{ limits: {}, use: {} }} />)).toContain('nothing in use');
+  });
+});
+
+describe('a grant on an environment', () => {
+  const grant = { id: 'e1', name: 'stage', role: 'read' };
+
+  it('shows its role, and offers no change to one who may not', () => {
+    const out = html(<EnvGrantChip grant={grant} who="Bob" />);
+    expect(out).toContain('stage · read');
+    expect(out).not.toContain('<select');
+    expect(out).not.toContain('<button');
+  });
+
+  it('an admin of the environment changes the role in place and removes the grant', () => {
+    const onRole = vi.fn();
+    const out = html(<EnvGrantChip grant={grant} who="Bob" onRole={onRole} onRemove={nav} />);
+    expect(out).toContain('aria-label="Bob&#x27;s role on stage"');
+    for (const r of ['read', 'write', 'admin']) expect(out).toContain(`<option value="${r}"`);
+    expect(out).toContain('<option value="read" selected="">');
+    expect(out).toContain('title="remove the grant on stage"');
+    const select = EnvGrantChip({ grant, who: 'Bob', onRole }).props.children.find((x) => x && x.type === 'select');
+    select.props.onChange({ target: { value: 'write' } });
+    expect(onRole).toHaveBeenCalledWith('write');
   });
 });
 

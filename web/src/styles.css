@@ -1215,6 +1215,8 @@ button.labelchip:hover { border-color: var(--accent); color: var(--text); }
   display: inline-flex; align-items: center; gap: 2px; margin: 0 6px 4px 0; padding: 1px 4px 1px 8px;
   border: 1px solid var(--border); border-radius: 999px; white-space: nowrap;
 }
+.grantchip select { padding: 1px 0; border-color: transparent; background: none; }
+.grantchip option { background: var(--bg1); }
 .inlineform { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 4px; }
 .tbl.members td { vertical-align: top; }
 .quota { margin: 14px 0; }

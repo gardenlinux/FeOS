@@ -3173,7 +3173,9 @@ person accepts it with a click, a project's or an account's.
 The People page of a project (`/projects/<t>/members`) lists the
 integrations beside the people, with their roles and who granted them,
 and grants one from `GET /api/v1/integrations` (`PUT
-/api/v1/project/integrations/{integration}/grants`); an admin of one
+/api/v1/project/integrations/{integration}/grants`). The role of a member
+or an integration, on the project or on an environment, is changed in
+place, a member's own not; an admin of one
 environment grants on that environment alone. FeCode links to it as
 `/projects/<t>/members?integration=<name>`, which opens the grant with
 that integration chosen, and to `/projects?new`, which makes a project,
