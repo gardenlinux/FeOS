@@ -5066,12 +5066,15 @@ visit`), never 403.
 | Route | Body | Answer |
 |---|---|---|
 | `POST /api/v1/challenges/open` | `{"challenge": "<sealed>"}` | 200 `{environment: {id, name, project, labels}, host, path, expiresAt, expired, answered, restart, provider: {name, kind}, oidc?}`; `oidc` (`{issuer, clientId, clientSecret, rule}`) only for `ferun-auth` and a provider of kind `oidc`. 404 `no such challenge` when it does not open, is longer than 4096, its environment is gone, being deleted, not public, not `visitors`, names another provider now, its host is not one of the environment's hosts, or the caller may not |
-| `POST /api/v1/challenges/accept` | `{"challenge", "subject", "email"?, "name"?, "session"?, "endsAt"?}` | 200 `{"redirect": "https://<host>/.ferun/auth?code=<code>", "admitted": true, "visit": "<uuid>"}`; for kind `ferun` without a grant `{"redirect", "admitted": false}`. 400 `invalid_accept`; 404 as for open; 409 `challenge_expired` "the challenge has expired: send the browser to its restart address"; 409 `challenge_answered` |
+| `POST /api/v1/challenges/accept` | `{"challenge", "subject", "email"?, "name"?, "session"?, "groups"?, "endsAt"?}` | 200 `{"redirect": "https://<host>/.ferun/auth?code=<code>", "admitted": true, "visit": "<uuid>"}`; for kind `ferun` without a grant `{"redirect", "admitted": false}`. 400 `invalid_accept`; 404 as for open; 409 `challenge_expired` "the challenge has expired: send the browser to its restart address"; 409 `challenge_answered` |
 | `POST /api/v1/challenges/reject` | `{"challenge": "<sealed>"}` | 200 `{"redirect": "https://<host>/.ferun/auth?code=<rejected code>", "admitted": false}`; the same refusals |
-| `GET /api/v1/visits/{visit}` | | 200 `{id, environment, host, provider: {name, kind}, subject, email, name, session, createdAt, endsAt, endedAt, endReason}`, an ended visit too until it is swept; 404 `no such visit` unless the caller may. The visit's binding is never answered |
+| `GET /api/v1/visits/{visit}` | | 200 `{id, environment, host, provider: {name, kind}, subject, email, name, session, groups, createdAt, endsAt, endedAt, endReason}`, an ended visit too until it is swept; 404 `no such visit` unless the caller may. The visit's binding is never answered |
 
 - **Accept.** `subject` 1 to 255 bytes, `email` at most 254, `name` at
-  most 200, `session` at most 255, none with control characters;
+  most 200, `session` at most 255, `groups` a list of at most 1024
+  bytes as JSON, each of 1 to 255, none with control characters;
+  `ferun-auth` sends of a visitor's groups those of the provider's rule,
+  in its order, leaves out what does not fit and logs that it did;
   `endsAt` RFC 3339 after now. The visit ends at `least(endsAt, now() +
   12 h)`. Kind `ferun`: the subject is the `sub` of `--oidc-issuer`'s
   person; a person of that issuer and sub who is not disabled, with a
@@ -5118,7 +5121,7 @@ visit`), never 403.
   kept. Its refusal is no answer here, which keeps the visit.
 - **A token** is a JWT of 15 minutes (`typ` `ferun-visit+jwt`, `iss`
   `ferun`, `aud` the environment's ID, `vid`, `sub`, `hst`, `prv`,
-  `email`, `name`, `vbnd`, `vend`), at most to the visit's end. `vbnd` is
+  `email`, `name`, `groups`, `vbnd`, `vend`), at most to the visit's end. `vbnd` is
   the hash of a secret only the browser's cookie holds (`visits.binding`,
   set at the redeem): a renewal and a sign-out need the secret, so the
   token an application receives renews nothing.

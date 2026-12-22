@@ -836,15 +836,21 @@ answer, 503 "Signing in is not available right now." with `Retry-After:
   application's `Set-Cookie` of either name (a 1xx's too) is dropped.
   Every answer of the ingress that sets or clears one is `no-store`.
 - The headers `FeRun-Visitor` (the subject), `FeRun-Visitor-Email`
-  (where the provider gave one) and `FeRun-Visit-Token` (the token alone)
-  are dropped from every forwarded request, on every host, in every
-  spelling a server could read as one (case, and any byte outside
-  `[A-Za-z0-9]` as `-`, every name starting with `ferun-visit`); only on
-  a guarded environment, after its check passed, the ingress sets them.
-  The route door drops them too, and sets none.
+  (where the provider gave one), `FeRun-Visitor-Groups` (where it gave
+  some) and `FeRun-Visit-Token` (the token alone) are dropped from every
+  forwarded request, on every host, in every spelling a server could
+  read as one (case, and any byte outside `[A-Za-z0-9]` as `-`, every
+  name starting with `ferun-visit`); only on a guarded environment,
+  after its check passed, the ingress sets them. The route door drops
+  them too, and sets none.
 
 ### For applications
 
+- `FeRun-Visitor-Groups` is a JSON list of strings in ASCII, other
+  characters escaped (`["staff","K\u00f6che, EG"]`): a group's name may
+  hold commas and blanks. With an `oidc` provider it holds the groups of
+  its rule that the visitor is in, as of the sign-in, in the rule's order;
+  under a rule without groups there is no such header.
 - An application called only through the ingress may take the headers as
   they are. One that other workloads of its environment reach, or that
   passes the identity on, verifies `FeRun-Visit-Token`: an EdDSA JWT

@@ -12,10 +12,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 const (
@@ -34,9 +37,12 @@ const (
 	MaxPath           = 1024
 	MaxSealed         = 4096
 	MaxJWT            = 4096
-	Issuer            = "ferun"
-	TypToken          = "ferun-visit+jwt"
-	TypCode           = "ferun-code+jwt"
+	// MaxGroups bounds a visitor's groups, as GroupsSize counts them: the
+	// token that holds them has to fit into a cookie.
+	MaxGroups = 1024
+	Issuer    = "ferun"
+	TypToken  = "ferun-visit+jwt"
+	TypCode   = "ferun-code+jwt"
 )
 
 // The cookies the ingress sets on a host (always Secure, HttpOnly,
@@ -51,8 +57,9 @@ const (
 // names, on every host.
 const (
 	HeaderSubject = "FeRun-Visitor"
-	HeaderEmail   = "FeRun-Visitor-Email" // only where the provider gave one
-	HeaderToken   = "FeRun-Visit-Token"   // the token alone, never the cookie's secret
+	HeaderEmail   = "FeRun-Visitor-Email"  // only where the provider gave one
+	HeaderGroups  = "FeRun-Visitor-Groups" // GroupsHeader; only where the provider gave some
+	HeaderToken   = "FeRun-Visit-Token"    // the token alone, never the cookie's secret
 )
 
 // Outcomes of a code.
@@ -92,6 +99,40 @@ func ParseVisitCookie(v string) (token, secret string, ok bool) {
 		return "", "", false
 	}
 	return token, secret, true
+}
+
+// GroupsSize is how many bytes groups take in the token.
+func GroupsSize(groups []string) int {
+	return len(groupsJSON(groups))
+}
+
+// GroupsHeader is HeaderGroups' value: a JSON list of strings, for a
+// group's name may hold commas and blanks, with everything outside
+// printable ASCII escaped, for servers read a header's bytes in different
+// encodings.
+func GroupsHeader(groups []string) string {
+	var b strings.Builder
+	for _, r := range groupsJSON(groups) {
+		switch {
+		case r < 0x7f:
+			b.WriteRune(r)
+		case r > 0xffff:
+			hi, lo := utf16.EncodeRune(r)
+			fmt.Fprintf(&b, `\u%04x\u%04x`, hi, lo)
+		default:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		}
+	}
+	return b.String()
+}
+
+// groupsJSON is groups' JSON as the token holds it.
+func groupsJSON(groups []string) string {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(groups) // a list of strings always encodes
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 // visitorPrefix is what a header name folded by IsVisitorHeader starts

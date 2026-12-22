@@ -355,7 +355,9 @@ type Accept struct {
 	Email     string `json:"email,omitempty"`
 	Name      string `json:"name,omitempty"`
 	Session   string `json:"session,omitempty"`
-	EndsAt    string `json:"endsAt,omitempty"`
+	// Groups are groups the visitor is in that the application is to know.
+	Groups []string `json:"groups,omitempty"`
+	EndsAt string   `json:"endsAt,omitempty"`
 }
 
 // Answer is where a provider sends the browser after its answer.
@@ -375,6 +377,7 @@ type Visit struct {
 	Email       string      `json:"email"`
 	Name        string      `json:"name"`
 	Session     string      `json:"session"`
+	Groups      []string    `json:"groups"`
 	CreatedAt   string      `json:"createdAt"`
 	EndsAt      string      `json:"endsAt"`
 	EndedAt     string      `json:"endedAt"`

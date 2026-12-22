@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -219,6 +220,10 @@ func TestAcceptChallenge(t *testing.T) {
 		{Challenge: sealed, Subject: "u", Name: strings.Repeat("n", 201)},
 		{Challenge: sealed, Subject: "u", Session: strings.Repeat("s", 256)},
 		{Challenge: sealed, Subject: "u", Name: "a\x00"},
+		{Challenge: sealed, Subject: "u", Groups: []string{""}},
+		{Challenge: sealed, Subject: "u", Groups: []string{"a\nb"}},
+		{Challenge: sealed, Subject: "u", Groups: []string{strings.Repeat("g", 256)}},
+		{Challenge: sealed, Subject: "u", Groups: slices.Repeat([]string{strings.Repeat("g", 100)}, 10)},
 		{Challenge: sealed, Subject: "u", EndsAt: "tomorrow"},
 		{Challenge: sealed, Subject: "u", EndsAt: time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)},
 	} {
@@ -227,7 +232,7 @@ func TestAcceptChallenge(t *testing.T) {
 	}
 	ends := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
 	a, err := f.s.AcceptChallenge(f.ctx, projectCaller, Accept{Challenge: sealed, Subject: "u-123",
-		Email: "a@example.com", Name: "Ada", Session: "s-1", EndsAt: ends.Format(time.RFC3339)})
+		Email: "a@example.com", Name: "Ada", Session: "s-1", Groups: []string{"staff", "a, b"}, EndsAt: ends.Format(time.RFC3339)})
 	if err != nil || !a.Admitted || a.Visit == "" {
 		t.Fatalf("accept %+v %v", a, err)
 	}
@@ -240,7 +245,7 @@ func TestAcceptChallenge(t *testing.T) {
 	v := f.row(uuid.MustParse(a.Visit))
 	if v.Subject != "u-123" || v.Email != "a@example.com" || v.Name != "Ada" || v.Session != "s-1" ||
 		!v.EndsAt.Equal(ends) || v.Provider != "fecode" || v.ProviderKind != "project" || v.Host != host ||
-		v.Binding != "" || !v.Open() {
+		v.Binding != "" || !v.Open() || !slices.Equal(v.Groups, []string{"staff", "a, b"}) {
 		t.Fatalf("visit %+v", v)
 	}
 	var by string
@@ -726,11 +731,11 @@ func TestRenewOIDC(t *testing.T) {
 	f.oidcProvider("sso", "s")
 	e, host := f.env("stage", "sso")
 	tok, secret, vid := f.visitIn(e, host, authCaller, "u-1")
-	f.exec("UPDATE visits SET asked_at = now() - interval '1 hour' WHERE id = $1", vid)
+	f.exec("UPDATE visits SET asked_at = now() - interval '1 hour', groups = '{staff}' WHERE id = $1", vid)
 	r := f.renew(tok, secret)
 	next, err := f.keys().VerifyToken(r.Token)
 	if r.Outcome != wire.OutcomeRenewed || err != nil || next.Expires-next.IssuedAt != int64(visit.TokenLifetime/time.Second) ||
-		f.prov.count() != 0 {
+		f.prov.count() != 0 || !slices.Equal(next.Groups, []string{"staff"}) {
 		t.Fatalf("oidc %+v %v", r, err)
 	}
 	// Its session's back-channel logout ends it.

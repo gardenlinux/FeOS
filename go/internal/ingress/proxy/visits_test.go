@@ -512,7 +512,7 @@ func TestVisitForwarded(t *testing.T) {
 	c := fetch("/x").with(visit.CookieVisit, visit.VisitCookie(token, secret)).with("app", "1").
 		with(visit.CookieChallenge, newSecret(t)).with("theme", "dark")
 	c = c.header2("FeRun-Visitor", "admin").header2("ferun_visitor", "admin").header2("FeRun.Visitor", "admin").
-		header2("FERUN-VISIT-TOKEN", "forged")
+		header2("FERUN-VISIT-TOKEN", "forged").header2("FeRun-Visitor-Groups", `["admins"]`)
 	e := echoOf(t, serveCall(p, c))
 	if e.Headers["Ferun-Visitor"] != "u-1" || e.Headers["Ferun-Visitor-Email"] != "a@example.com" ||
 		e.Headers["Ferun-Visit-Token"] != token {
@@ -540,6 +540,13 @@ func TestVisitForwarded(t *testing.T) {
 	token2 := mint(t, k, secret, func(tk *visit.Token) { tk.Email = "" })
 	if e := echoOf(t, serveCall(p, fetch("/").with(visit.CookieVisit, visit.VisitCookie(token2, secret)))); e.Headers["Ferun-Visitor-Email"] != "" {
 		t.Fatalf("email %q", e.Headers["Ferun-Visitor-Email"])
+	}
+	al.next(t)
+	// The groups of the token, never the client's.
+	token3 := mint(t, k, secret, func(tk *visit.Token) { tk.Groups = []string{"staff", "Köche, EG"} })
+	c = fetch("/").with(visit.CookieVisit, visit.VisitCookie(token3, secret)).header2("FeRun-Visitor-Groups", `["admins"]`)
+	if e := echoOf(t, serveCall(p, c)); e.Headers["Ferun-Visitor-Groups"] != `["staff","K\u00f6che, EG"]` {
+		t.Fatalf("groups %q", e.Headers["Ferun-Visitor-Groups"])
 	}
 	al.next(t)
 	if _, n, _ := fv.counts(); n != 0 {

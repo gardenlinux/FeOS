@@ -64,6 +64,8 @@ type acceptBody struct {
 	Email     string `json:"email,omitempty"`
 	Name      string `json:"name,omitempty"`
 	Session   string `json:"session,omitempty"`
+	// Groups are the rule's groups the visitor is in.
+	Groups []string `json:"groups,omitempty"`
 }
 
 // answer is ferund's answer to an accept or a reject.

@@ -121,7 +121,7 @@ projects name.
   on no other, host-only and unreadable to scripts, and takes it out of
   the request before the application sees it. The cookie holds a token
   `ferund` signed for 15 minutes, a JSON Web Token naming the visit, the
-  subject, the email and name the provider gave, the provider, the host
+  subject, the email, name and groups the provider gave, the provider, the host
   and the visit's end, with the environment as its audience, which the
   ingress checks with keys from the table, without a call.
 - When a token has less than 5 minutes left, the ingress asks `ferund`
@@ -254,7 +254,7 @@ projects name.
 ### What the application receives
 
 - On a request of a visit the ingress sets the visitor's subject, their
-  email where the provider gave one, and the visit's token in headers of
+  email and groups where the provider gave them, and the visit's token in headers of
   FeRun's own, and drops those headers from every client's request, on
   every host, whatever the environment's access. The route door drops
   them too.
@@ -263,6 +263,11 @@ projects name.
   called only through the ingress may take the headers as they are; one
   that other workloads of its environment reach, or that passes the
   identity on, checks the token.
+- Of an `oidc` provider's visitor the application learns the groups its
+  rule names, and no others: an issuer may send hundreds, which fit into
+  no cookie and are not the application's business. They are those of the
+  sign-in; a group taken from a person at the issuer is gone from the
+  application with their next visit, after 12 hours at most.
 - The issuer's tokens stay in `ferun-auth`. FeRun tells an application
   who is there; it gives it nothing to act for them elsewhere.
 
@@ -388,4 +393,6 @@ ae54fe77 (migration 0034), ferun-auth at `https://auth.fecore.dev`, and
 FeCode as the first provider of kind `project` (FeCode ADR 0035).
 
 Refined on 2026-12-22: an `oidc` provider's rule names the claim that
-holds the groups, and the provider its further scopes (migration 0050).
+holds the groups, and the provider its further scopes (migration 0050);
+the application receives the rule's groups the visitor is in (migration
+0051).

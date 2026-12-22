@@ -13,18 +13,21 @@ import (
 
 // Token is the visit's token's claims (a JWT, alg EdDSA, typ TypToken).
 type Token struct {
-	Issuer    string `json:"iss"` // Issuer; set by SignToken
-	Subject   string `json:"sub"`
-	Env       string `json:"aud"` // the environment's ID
-	Visit     string `json:"vid"`
-	Host      string `json:"hst"`
-	Provider  string `json:"prv"` // the provider's name
-	Email     string `json:"email,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Binding   string `json:"vbnd"` // BindingHash of the visit cookie's secret (S12)
-	IssuedAt  int64  `json:"iat"`
-	Expires   int64  `json:"exp"`
-	VisitEnds int64  `json:"vend"`
+	Issuer   string `json:"iss"` // Issuer; set by SignToken
+	Subject  string `json:"sub"`
+	Env      string `json:"aud"` // the environment's ID
+	Visit    string `json:"vid"`
+	Host     string `json:"hst"`
+	Provider string `json:"prv"` // the provider's name
+	Email    string `json:"email,omitempty"`
+	Name     string `json:"name,omitempty"`
+	// Groups are the groups of the provider's the visitor is in, at most
+	// MaxGroups.
+	Groups    []string `json:"groups,omitempty"`
+	Binding   string   `json:"vbnd"` // BindingHash of the visit cookie's secret (S12)
+	IssuedAt  int64    `json:"iat"`
+	Expires   int64    `json:"exp"`
+	VisitEnds int64    `json:"vend"`
 }
 
 func (t *Token) complete() bool {

@@ -30,6 +30,8 @@ type Visit struct {
 	Host, Subject, Email, Name      string
 	// Session is the provider's session the visit hangs on; "": none.
 	Session string
+	// Groups are the groups the provider said the visitor is in.
+	Groups []string
 	// PersonID is the person whose grant admits a visit of kind ferun;
 	// uuid.Nil otherwise.
 	PersonID                   uuid.UUID
@@ -49,7 +51,7 @@ type Visit struct {
 func (v Visit) Open() bool { return v.EndedAt.IsZero() }
 
 const visitCols = `id, env_id, project, provider, provider_kind, host, subject, email, name, session, person_id,
-	created_at, ends_at, asked_at, binding, ended_at, end_reason, now()`
+	created_at, ends_at, asked_at, binding, ended_at, end_reason, groups, now()`
 
 func scanVisit(row pgx.Row) (Visit, error) {
 	var v Visit
@@ -57,7 +59,7 @@ func scanVisit(row pgx.Row) (Visit, error) {
 	var ended *time.Time
 	if err := row.Scan(&v.ID, &v.EnvID, &v.Project, &v.Provider, &v.ProviderKind, &v.Host, &v.Subject, &v.Email,
 		&v.Name, &v.Session, &person, &v.CreatedAt, &v.EndsAt, &v.AskedAt, &v.Binding, &ended, &v.EndReason,
-		&v.Now); err != nil {
+		&v.Groups, &v.Now); err != nil {
 		return Visit{}, err
 	}
 	v.PersonID, v.EndedAt = uuidOf(person), timeOf(ended)
@@ -69,6 +71,7 @@ type NewVisit struct {
 	ID, EnvID                             uuid.UUID
 	Project, Provider, ProviderKind, Host string
 	Subject, Email, Name, Session         string
+	Groups                                []string
 	PersonID                              uuid.UUID
 	// EndsAt is the provider's end; the visit ends at the earlier of it
 	// and now() + MaxVisit (zero: now() + MaxVisit).
@@ -79,11 +82,11 @@ type NewVisit struct {
 // InsertVisit inserts a visit, open, asked now, without a binding.
 func (s *Store) InsertVisit(ctx context.Context, n NewVisit) (Visit, error) {
 	v, err := scanVisit(s.q.QueryRow(ctx, `INSERT INTO visits (id, env_id, project, provider, provider_kind, host,
-			subject, email, name, session, person_id, ends_at)
+			subject, email, name, session, person_id, ends_at, groups)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-			least(coalesce($12::timestamptz, 'infinity'), now() + $13::interval))
+			least(coalesce($12::timestamptz, 'infinity'), now() + $13::interval), $14)
 		RETURNING `+visitCols, n.ID, n.EnvID, n.Project, n.Provider, n.ProviderKind, n.Host, n.Subject, n.Email, n.Name,
-		n.Session, nullUUID(n.PersonID), nullTime(n.EndsAt), interval(n.MaxVisit)))
+		n.Session, nullUUID(n.PersonID), nullTime(n.EndsAt), interval(n.MaxVisit), textList(n.Groups)))
 	if err != nil {
 		return Visit{}, insertError("insert visit "+n.ID.String(), err)
 	}

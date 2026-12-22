@@ -127,8 +127,8 @@ func validHeaderValue(s string) bool {
 
 // setVisitor drops every visitor header a client sent, on every host
 // (visit.DropVisitorHeaders), and sets the visit's when the request has
-// one: the subject, the email where the provider gave one and the token,
-// never the cookie's secret.
+// one: the subject, the email and the groups where the provider gave
+// them and the token, never the cookie's secret.
 func setVisitor(h http.Header, v *visitReq) {
 	visit.DropVisitorHeaders(h)
 	if v == nil {
@@ -137,6 +137,9 @@ func setVisitor(h http.Header, v *visitReq) {
 	h.Set(visit.HeaderSubject, v.claims.Subject)
 	if v.claims.Email != "" {
 		h.Set(visit.HeaderEmail, v.claims.Email)
+	}
+	if len(v.claims.Groups) > 0 {
+		h.Set(visit.HeaderGroups, visit.GroupsHeader(v.claims.Groups))
 	}
 	h.Set(visit.HeaderToken, v.token)
 }

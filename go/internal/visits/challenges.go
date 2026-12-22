@@ -195,6 +195,14 @@ func checkAccept(in Accept) (time.Time, error) {
 	case len(in.Session) > maxSession || !printable(in.Session):
 		return time.Time{}, invalidAccept("session: at most %d bytes without control characters", maxSession)
 	}
+	for _, g := range in.Groups {
+		if g == "" || len(g) > maxGroup || !printable(g) {
+			return time.Time{}, invalidAccept("groups: each 1 to %d bytes without control characters", maxGroup)
+		}
+	}
+	if len(in.Groups) > 0 && visit.GroupsSize(in.Groups) > visit.MaxGroups {
+		return time.Time{}, invalidAccept("groups: at most %d bytes as a JSON list", visit.MaxGroups)
+	}
 	if in.EndsAt == "" {
 		return time.Time{}, nil
 	}
@@ -262,7 +270,7 @@ func (s *Service) answer(ctx context.Context, c Caller, sealed string, in *Accep
 			}
 			nv := store.NewVisit{ID: visitID, EnvID: g.env.ID, Project: g.env.Owner, Provider: g.provider,
 				ProviderKind: g.kind, Host: ch.Host, Subject: in.Subject, Email: in.Email, Name: in.Name,
-				Session: in.Session, EndsAt: endsAt, MaxVisit: visit.MaxVisit}
+				Session: in.Session, Groups: in.Groups, EndsAt: endsAt, MaxVisit: visit.MaxVisit}
 			admitted := true
 			if g.kind == model.ProviderKindFerun {
 				nv.PersonID, admitted, err = tx.PersonMayVisit(ctx, s.cfg.Issuer, in.Subject, g.env.Owner, g.env.ID)
@@ -334,7 +342,7 @@ func (s *Service) GetVisit(ctx context.Context, c Caller, id string) (Visit, err
 	}
 	return Visit{ID: v.ID.String(), Environment: envView(e), Host: v.Host,
 		Provider: ProviderRef{Name: v.Provider, Kind: v.ProviderKind}, Subject: v.Subject, Email: v.Email, Name: v.Name,
-		Session: v.Session, CreatedAt: rfc3339(v.CreatedAt), EndsAt: rfc3339(v.EndsAt), EndedAt: rfc3339(v.EndedAt),
+		Session: v.Session, Groups: v.Groups, CreatedAt: rfc3339(v.CreatedAt), EndsAt: rfc3339(v.EndsAt), EndedAt: rfc3339(v.EndedAt),
 		EndReason: v.EndReason}, nil
 }
 

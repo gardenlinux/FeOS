@@ -547,6 +547,19 @@ func (s *Server) acceptOf(ch challengeView, challenge string, v visitor) acceptB
 		s.log.Warn("ferun-auth: the issuer's email cannot be a visit's; the visit is made without it",
 			"env", ch.Environment.ID, "provider", ch.Provider.Name, "bytes", len(v.Email))
 	}
+	if ch.Provider.Kind != kindOIDC {
+		return a
+	}
+	all := ch.OIDC.Rule.groupsOf(v)
+	for _, g := range all {
+		if more := append(a.Groups, g); visit.GroupsSize(more) <= visit.MaxGroups {
+			a.Groups = more
+		}
+	}
+	if len(a.Groups) < len(all) {
+		s.log.Warn("ferun-auth: the visitor's groups are more than a visit holds; the application is told of some",
+			"env", ch.Environment.ID, "provider", ch.Provider.Name, "groups", len(all), "told", len(a.Groups))
+	}
 	return a
 }
 

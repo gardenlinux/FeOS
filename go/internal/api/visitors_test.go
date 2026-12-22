@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -361,12 +362,12 @@ func TestVisitorBodiesAndErrors(t *testing.T) {
 	e := newEnv(t, envOptions{visitors: fv})
 	tok := bearerOf(e.projectToken)
 	expect(t, e.do("POST", "/api/v1/challenges/accept", tok, `{"challenge":"sealed-1","subject":"u-1",`+
-		`"email":"a@example.test","name":"Ada","session":"s-1","endsAt":"2026-11-13T08:00:00Z","extra":true}`),
+		`"email":"a@example.test","name":"Ada","session":"s-1","groups":["staff"],"endsAt":"2026-11-13T08:00:00Z","extra":true}`),
 		http.StatusOK, `{"redirect":"https://stage--kino.apps.example.test/.ferun/auth?code=c","admitted":true,`+
 			`"visit":"00000000-0000-4000-8000-0000000000a1"}`+"\n")
 	want := visits.Accept{Challenge: "sealed-1", Subject: "u-1", Email: "a@example.test", Name: "Ada", Session: "s-1",
-		EndsAt: "2026-11-13T08:00:00Z"}
-	if got := fv.last(t).accept; got != want {
+		Groups: []string{"staff"}, EndsAt: "2026-11-13T08:00:00Z"}
+	if got := fv.last(t).accept; !reflect.DeepEqual(got, want) {
 		t.Fatalf("accept %+v", got)
 	}
 	expect(t, e.do("POST", "/api/v1/challenges/reject", tok, `{"challenge":"sealed-2","other":1}`), http.StatusOK,

@@ -73,8 +73,8 @@ func ruleText(r json.RawMessage) string {
 	return string(r)
 }
 
-// scopeList is a provider's scopes as the column takes them: never NULL.
-func scopeList(s []string) []string {
+// textList is a list as a text[] column takes it: never NULL.
+func textList(s []string) []string {
 	if s == nil {
 		return []string{}
 	}
@@ -118,7 +118,7 @@ func (s *Store) InsertAccessProvider(ctx context.Context, p AccessProvider) (Acc
 	out, err := scanAccessProvider(s.q.QueryRow(ctx, `INSERT INTO access_providers (project, name, kind, url, issuer,
 			client_id, client_secret_sealed, rule, scopes, made_by)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10) RETURNING `+accessProviderCols, p.Project, p.Name, p.Kind,
-		p.URL, p.Issuer, p.ClientID, p.ClientSecretSealed, ruleText(p.Rule), scopeList(p.Scopes), p.MadeBy))
+		p.URL, p.Issuer, p.ClientID, p.ClientSecretSealed, ruleText(p.Rule), textList(p.Scopes), p.MadeBy))
 	switch {
 	case isUniqueViolation(err):
 		return AccessProvider{}, fmt.Errorf("insert provider %s of %s: %w", p.Name, p.Project, ErrExists)
@@ -143,7 +143,7 @@ func (s *Store) UpdateAccessProvider(ctx context.Context, p AccessProvider) (Acc
 		out, err = scanAccessProvider(tx.q.QueryRow(ctx, `UPDATE access_providers SET kind = $3, url = $4, issuer = $5,
 				client_id = $6, client_secret_sealed = $7, rule = $8::jsonb, scopes = $9, made_by = $10, updated_at = now()
 			WHERE project = $1 AND name = $2 RETURNING `+accessProviderCols, p.Project, p.Name, p.Kind, p.URL, p.Issuer,
-			p.ClientID, p.ClientSecretSealed, ruleText(p.Rule), scopeList(p.Scopes), p.MadeBy))
+			p.ClientID, p.ClientSecretSealed, ruleText(p.Rule), textList(p.Scopes), p.MadeBy))
 		if err != nil {
 			return noRow(err, ErrNoRow)
 		}

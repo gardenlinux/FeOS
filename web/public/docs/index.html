@@ -1202,7 +1202,7 @@ footer code { font-size: 12px; }
 
   <h3>What the app gets</h3>
   <ul class="facts">
-    <li><b>Who the visitor is</b>, in headers the ingress sets and takes out of every request from outside, in any spelling: <code>FeRun-Visitor</code> with the subject, <code>FeRun-Visitor-Email</code> where the provider gave one, and <code>FeRun-Visit-Token</code>, the visit's token, a JWT of ferund's (<code>typ</code> <code>ferun-visit+jwt</code>, <code>iss</code> <code>ferun</code>) with the environment's ID as its audience.</li>
+    <li><b>Who the visitor is</b>, in headers the ingress sets and takes out of every request from outside, in any spelling: <code>FeRun-Visitor</code> with the subject, <code>FeRun-Visitor-Email</code> where the provider gave one, <code>FeRun-Visitor-Groups</code> with the groups of an <code>oidc</code> provider's rule the visitor is in, a JSON list, and <code>FeRun-Visit-Token</code>, the visit's token, a JWT of ferund's (<code>typ</code> <code>ferun-visit+jwt</code>, <code>iss</code> <code>ferun</code>) with the environment's ID as its audience.</li>
     <li><b>The headers are enough</b> for an app that is called through the ingress alone. One that other workloads of its environment reach by a reference (Fig. 6), or that passes the identity on, checks the token against the keys at <code>/.ferun/keys</code>. The headers are no CSRF protection: an app checks <code>Origin</code> on every request that changes something.</li>
     <li><b>The issuer's tokens go no further than the proxy.</b> FeRun tells the app who is there; it does not hand it an access token to act for them elsewhere.</li>
   </ul>

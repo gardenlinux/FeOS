@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +74,7 @@ func TestSignInOIDC(t *testing.T) {
 	h.ferund.mu.Unlock()
 	want := acceptBody{Challenge: sealed, Subject: claims()["sub"].(string), Email: "bob@example.test", Name: "Ada",
 		Session: testSession}
-	if len(accepts) != 1 || accepts[0] != want {
+	if len(accepts) != 1 || !reflect.DeepEqual(accepts[0], want) {
 		t.Fatalf("accepts %+v, want %+v", accepts, want)
 	}
 	for _, a := range auth {
@@ -180,7 +182,7 @@ func TestRuleRejects(t *testing.T) {
 // scopes are asked for beside ferun-auth's own, each once.
 func TestGroupsClaimAndScopes(t *testing.T) {
 	h := newHarness(t)
-	o := h.oidcOf(rule{Groups: []string{"staff"}, Claim: "roles"})
+	o := h.oidcOf(rule{Groups: []string{"admins", "staff", "guests", "staff"}, Claim: "roles"})
 	o.Scopes = []string{"groups", "email", "roles"}
 	h.ferund.view("s", kindOIDC, o)
 	loc, state := h.toIssuer(h.visit("s"))
@@ -189,12 +191,36 @@ func TestGroupsClaimAndScopes(t *testing.T) {
 		t.Fatalf("scope %q %v", u.Query().Get("scope"), err)
 	}
 	c := claims()
-	c["roles"] = []string{"staff"}
+	c["roles"] = []string{"else", "staff", "admins"}
 	if rec := h.callback(loc, state, c); rec.Code != http.StatusSeeOther {
 		t.Fatalf("callback %d %s", rec.Code, rec.Body)
 	}
 	if len(h.ferund.accepts) != 1 || len(h.ferund.rejects) != 0 {
 		t.Fatalf("accepts %v rejects %v", h.ferund.accepts, h.ferund.rejects)
+	}
+	// Of the visitor's groups ferund is told the rule's alone.
+	if got := h.ferund.accepts[0].Groups; !slices.Equal(got, []string{"admins", "staff"}) {
+		t.Fatalf("groups %q", got)
+	}
+}
+
+// Of more groups than a visit holds, those that fit are told, and the
+// visitor is admitted.
+func TestAcceptManyGroups(t *testing.T) {
+	h := newHarness(t)
+	var many []string
+	for i := range 10 {
+		many = append(many, strings.Repeat(string(rune('a'+i)), 200))
+	}
+	h.ferund.view("s", kindOIDC, h.oidcOf(rule{Groups: many}))
+	loc, state := h.toIssuer(h.visit("s"))
+	c := claims()
+	c["groups"] = many
+	if rec := h.callback(loc, state, c); rec.Code != http.StatusSeeOther {
+		t.Fatalf("callback %d %s", rec.Code, rec.Body)
+	}
+	if got := h.ferund.accepts[0].Groups; !slices.Equal(got, many[:5]) || visit.GroupsSize(got) > visit.MaxGroups {
+		t.Fatalf("%d groups", len(got))
 	}
 }
 

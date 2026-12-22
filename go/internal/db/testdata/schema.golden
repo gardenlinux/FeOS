@@ -1208,6 +1208,7 @@ TABLE visits
   COLUMN binding text NOT NULL DEFAULT ''::text
   COLUMN ended_at timestamp with time zone
   COLUMN end_reason text NOT NULL DEFAULT ''::text
+  COLUMN groups text[] NOT NULL DEFAULT '{}'::text[]
   CONSTRAINT CHECK (((binding = ''::text) OR (binding ~ '^[A-Za-z0-9_-]{43}$'::text)))
   CONSTRAINT CHECK (((ended_at IS NULL) = (end_reason = ''::text)))
   CONSTRAINT CHECK (((length(subject) >= 1) AND (length(subject) <= 255)))

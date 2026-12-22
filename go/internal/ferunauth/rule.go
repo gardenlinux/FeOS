@@ -90,12 +90,7 @@ func (r rule) admits(v visitor) bool {
 	case r.Anyone:
 		return true
 	case len(r.Groups) > 0:
-		for _, g := range v.Groups {
-			if g != "" && slices.Contains(r.Groups, g) {
-				return true
-			}
-		}
-		return false
+		return len(r.groupsOf(v)) > 0
 	}
 	if !v.EmailVerified {
 		return false
@@ -112,6 +107,19 @@ func (r rule) admits(v visitor) bool {
 		return matchesOne(email, r.Emails)
 	}
 	return matchesOne(email[at+1:], r.Domains)
+}
+
+// groupsOf are the rule's groups the visitor is in, each once, in the
+// rule's order: what admits them, and all the application is told of
+// their groups.
+func (r rule) groupsOf(v visitor) []string {
+	var in []string
+	for _, g := range r.Groups {
+		if g != "" && slices.Contains(v.Groups, g) && !slices.Contains(in, g) {
+			in = append(in, g)
+		}
+	}
+	return in
 }
 
 // matchesOne reports whether s, lower-cased already, equals one of list

@@ -78,7 +78,7 @@ func (s *Service) token(ctx context.Context, v store.Visit) (string, error) {
 		exp = asked
 	}
 	return keys.SignToken(visit.Token{Subject: v.Subject, Env: v.EnvID.String(), Visit: v.ID.String(), Host: v.Host,
-		Provider: v.Provider, Email: v.Email, Name: v.Name, Binding: v.Binding, IssuedAt: v.Now.Unix(),
+		Provider: v.Provider, Email: v.Email, Name: v.Name, Groups: v.Groups, Binding: v.Binding, IssuedAt: v.Now.Unix(),
 		Expires: exp.Unix(), VisitEnds: v.EndsAt.Unix()})
 }
 

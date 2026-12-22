@@ -7,11 +7,14 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testKeys(t *testing.T, seedByte, keyByte byte) *Keys {
@@ -46,7 +49,7 @@ func TestJWTRoundTrip(t *testing.T) {
 	got, err := k.VerifyToken(tok)
 	want := testToken()
 	want.Issuer = Issuer
-	if err != nil || got != want {
+	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("token: %+v %v", got, err)
 	}
 	code, err := k.SignCode(testCode())
@@ -490,5 +493,53 @@ func TestSafePath(t *testing.T) {
 		if got := SafePath(in); got != want {
 			t.Errorf("SafePath(%.40q) = %.40q, want %.40q", in, got, want)
 		}
+	}
+}
+
+// The groups' header is ASCII and reads back as the groups, whatever
+// their names hold.
+func TestGroupsHeader(t *testing.T) {
+	in := []string{"Sales, EMEA", `a"b\c`, "Geschäftsführung", "🛠 ops", "a&b", "a\u007fb"}
+	h := GroupsHeader(in)
+	for i := 0; i < len(h); i++ {
+		if h[i] < 0x20 || h[i] > 0x7e {
+			t.Fatalf("byte %#x in %q", h[i], h)
+		}
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(h), &out); err != nil || !slices.Equal(in, out) {
+		t.Fatalf("%q reads as %q, %v", h, out, err)
+	}
+	if h := GroupsHeader([]string{"admins", "readers"}); h != `["admins","readers"]` {
+		t.Fatalf("header %q", h)
+	}
+}
+
+// The longest token with the most groups still fits into a cookie, which
+// a browser keeps up to 4096 bytes of name and value.
+func TestLongestToken(t *testing.T) {
+	k := testKeys(t, 1, 2)
+	groups := []string{strings.Repeat("g", 255), strings.Repeat("h", 255), strings.Repeat("i", 255), ""}
+	groups[3] = strings.Repeat("j", MaxGroups-GroupsSize(groups))
+	if n := GroupsSize(groups); n != MaxGroups {
+		t.Fatalf("groups of %d bytes", n)
+	}
+	secret, err := NewBindingSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "00000000-0000-0000-0000-000000000000"
+	now := time.Now().Unix()
+	raw, err := k.SignToken(Token{Subject: strings.Repeat("s", 255), Env: id, Visit: id, Host: strings.Repeat("h", 253),
+		Provider: strings.Repeat("p", 63), Email: strings.Repeat("e", 254), Name: strings.Repeat("&", 200), Groups: groups,
+		Binding: BindingHash(secret), IssuedAt: now, Expires: now, VisitEnds: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(CookieVisit + "=" + VisitCookie(raw, secret)); n > 4096 {
+		t.Fatalf("a cookie of %d bytes", n)
+	}
+	if got, err := k.VerifyToken(raw); err != nil || !slices.Equal(got.Groups, groups) {
+		t.Fatalf("groups %v, %v", got.Groups, err)
 	}
 }
