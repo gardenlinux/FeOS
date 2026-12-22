@@ -53,6 +53,8 @@ type oidcProvider struct {
 	ClientID     string `json:"clientId"`
 	ClientSecret string `json:"clientSecret"`
 	Rule         rule   `json:"rule"`
+	// Scopes are asked for beside ferun-auth's own.
+	Scopes []string `json:"scopes"`
 }
 
 // acceptBody is POST /api/v1/challenges/accept's body.

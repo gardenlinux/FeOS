@@ -6,6 +6,7 @@ package visits
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -113,6 +114,7 @@ func TestPutProjectProvider(t *testing.T) {
 		{"shop", ProviderIn{Kind: "project", URL: url, ClientID: "c"}, "clientId is not a field of kind project"},
 		{"shop", ProviderIn{Kind: "project", URL: url, ClientSecret: json.RawMessage(`"s"`)}, "clientSecret is not a field"},
 		{"shop", ProviderIn{Kind: "project", URL: url, Rule: &Rule{Anyone: true}}, "rule is not a field"},
+		{"shop", ProviderIn{Kind: "project", URL: url, Scopes: []string{"groups"}}, "scopes is not a field"},
 		{"shop", ProviderIn{Kind: "oidc", URL: url}, "url is not a field of kind oidc"},
 		{"shop", ProviderIn{Kind: "project"}, "url: an absolute https URL"},
 		{"shop", ProviderIn{Kind: "project", URL: "http://fecode.dev/visit"}, "url: an absolute https URL"},
@@ -182,10 +184,30 @@ func TestPutOIDCProvider(t *testing.T) {
 	if o, _ := f.s.OIDCProvider(f.ctx, testProject, "sso"); o.ClientSecret != "other" {
 		t.Fatalf("secret %q", o.ClientSecret)
 	}
+	// Scopes are kept, each once, and a change of them ends no visit.
+	in.Scopes = []string{"groups", "groups", "https://x.example/.default"}
+	p, _, err = f.s.PutProvider(f.ctx, testProject, "sso", in, "t")
+	if err != nil || !slices.Equal(p.Scopes, []string{"groups", "https://x.example/.default"}) || !f.row(vid).Open() {
+		t.Fatalf("scopes %+v %v, open %v", p, err, f.row(vid).Open())
+	}
+	if o, _ := f.s.OIDCProvider(f.ctx, testProject, "sso"); !slices.Equal(o.Scopes, p.Scopes) {
+		t.Fatalf("scopes for ferun-auth %q", o.Scopes)
+	}
 	in.Rule = &Rule{Emails: []string{"Ada@Example.com"}}
 	p, _, err = f.s.PutProvider(f.ctx, testProject, "sso", in, "t")
 	if err != nil || p.Rule.Emails[0] != "ada@example.com" || f.row(vid).EndReason != model.VisitProviderChanged {
 		t.Fatalf("a new rule %+v %v", p, err)
+	}
+	// The groups' claim is the rule's: naming another ends the visits;
+	// groups is the default, kept as none.
+	in.Rule = &Rule{Groups: []string{"staff"}, Claim: "groups"}
+	if p, _, err = f.s.PutProvider(f.ctx, testProject, "sso", in, "t"); err != nil || p.Rule.Claim != "" {
+		t.Fatalf("the default claim %+v %v", p, err)
+	}
+	_, _, vid = f.visitIn(e, host, authCaller, "u")
+	in.Rule = &Rule{Groups: []string{"staff"}, Claim: "roles"}
+	if p, _, err = f.s.PutProvider(f.ctx, testProject, "sso", in, "t"); err != nil || p.Rule.Claim != "roles" || f.row(vid).Open() {
+		t.Fatalf("another claim %+v %v, open %v", p, err, f.row(vid).Open())
 	}
 
 	for _, c := range []struct {
@@ -222,6 +244,14 @@ func TestPutOIDCProvider(t *testing.T) {
 			Rule: &Rule{Groups: []string{""}}}, "group"},
 		{ProviderIn{Kind: "oidc", Issuer: "https://l/", ClientID: "c", ClientSecret: json.RawMessage(`"s"`),
 			Rule: &Rule{Groups: make([]string, 101)}}, "rule"},
+		{ProviderIn{Kind: "oidc", Issuer: "https://l/", ClientID: "c", ClientSecret: json.RawMessage(`"s"`),
+			Rule: &Rule{Domains: []string{"example.com"}, Claim: "roles"}}, "claim"},
+		{ProviderIn{Kind: "oidc", Issuer: "https://l/", ClientID: "c", ClientSecret: json.RawMessage(`"s"`),
+			Rule: &Rule{Groups: []string{"g"}, Claim: "a\x00"}}, "claim"},
+		{ProviderIn{Kind: "oidc", Issuer: "https://l/", ClientID: "c", ClientSecret: json.RawMessage(`"s"`),
+			Rule: &Rule{Anyone: true}, Scopes: []string{"two words"}}, "scopes"},
+		{ProviderIn{Kind: "oidc", Issuer: "https://l/", ClientID: "c", ClientSecret: json.RawMessage(`"s"`),
+			Rule: &Rule{Anyone: true}, Scopes: make([]string, 11)}, "scopes"},
 	} {
 		_, _, err := f.s.PutProvider(f.ctx, testProject, "sso2", c.in, "t")
 		wantAPI(t, err, http.StatusBadRequest, CodeInvalidProvider, c.text)

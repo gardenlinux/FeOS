@@ -5011,7 +5011,7 @@ built-in `ferun`), written only by a publish. `PUT
 | `DELETE /api/v1/providers/{provider}` | admin on the project | 200 `{"deleted": true}`; 404 `no such provider`; 409 `reserved_name` for `ferun`; 409 `provider_in_use` "provider %s is named by %d environments" while an environment names it (the foreign key) |
 
 A provider as answered: `{name, kind, builtIn, url?, issuer?, clientId?,
-clientSecret?: {"set": true}, rule?, redirectUri?, backchannelUri?,
+clientSecret?: {"set": true}, rule?, scopes?, redirectUri?, backchannelUri?,
 environments: [{id, name}], createdAt?, updatedAt?}`, `environments` the
 project's environments with access `visitors` naming it. A provider of
 kind `oidc` names, with `--visitor-auth-url`, the URIs its issuer
@@ -5029,7 +5029,8 @@ answered here. The PUT's body:
   `destination_denied` "the address of %s is not reachable from the
   control plane" for an internal address and for a host that does not
   resolve alike, naming no resolved address.
-- `{"kind": "oidc", "issuer", "clientId", "clientSecret", "rule"}`, only
+- `{"kind": "oidc", "issuer", "clientId", "clientSecret", "rule",
+  "scopes"?}`, only
   where `oidc` is served (else 409 `ferun_auth_required`): the issuer an
   absolute `https` URL of at most 2048 bytes, compared exactly; the
   client ID 1 to 255 printable characters; the secret a string of 1 to
@@ -5037,15 +5038,20 @@ answered here. The PUT's body:
   or `{"set": true}`, which keeps the stored one (400 without one); the
   rule exactly one of `{"anyone": true}`, `{"emails": […]}`,
   `{"domains": […]}`, `{"groups": […]}` (1 to 100 values; addresses and
-  domains kept in lower case).
+  domains kept in lower case). With `groups`, `"claim"` names the claim
+  that holds them (at most 255 characters; none, or `groups`: `groups`),
+  read from userinfo where it has it, else from the ID token, a list or
+  one string; a visitor whose tokens lack it is refused, and
+  `ferun-auth`'s log says `groups_sent=false`. `scopes`, at most 10 scope
+  tokens of RFC 6749, are asked for after `ferun-auth`'s own.
 - The name a DNS label of at most 63 characters (400
   `invalid_provider`); `ferun` is 409 `reserved_name` "ferun is every
   project's provider and cannot be made". An unknown field, or one of the
   other kind, is 400 `invalid_provider` naming it; more than 50
   providers 409 `too_many_providers`.
 - A change of `kind`, `issuer`, `clientId` or `rule` ends the provider's
-  open visits (`provider_changed`); a change of `url` or of the secret
-  alone does not. Every change sends `ferun_ingress` `env:<id>` for each
+  open visits (`provider_changed`); a change of `url`, of the secret or
+  of `scopes` alone does not. Every change sends `ferun_ingress` `env:<id>` for each
   environment that names it (`*` past 256).
 
 **Challenges and visits** (class `provider`: a project principal, or

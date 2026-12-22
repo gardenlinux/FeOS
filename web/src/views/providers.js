@@ -67,6 +67,9 @@ export function newProviderPath(project) {
 export function emptyForm() {
   return {
     name: '', kind: 'project', url: '', issuer: '', clientId: '', clientSecret: '', rule: 'anyone', values: '',
+    // claim is where a rule of groups finds them ('': groups), scopes
+    // what the sign-in asks for beside openid, profile and email.
+    claim: '', scopes: '',
     // secretSet: the stored provider has a client secret, which an
     // empty field keeps.
     secretSet: false,
@@ -88,7 +91,8 @@ export function formOf(p) {
   return {
     ...f,
     name: p.name || '', kind: p.kind === 'oidc' ? 'oidc' : 'project', url: p.url || '', issuer: p.issuer || '',
-    clientId: p.clientId || '', rule: key, values: key === 'anyone' ? '' : (p.rule[key] || []).join(' '),
+    clientId: p.clientId || '', rule: key, values: key === 'anyone' ? '' : (p.rule[key] || []).join(key === 'groups' ? '\n' : ' '),
+    claim: (p.rule && p.rule.claim) || '', scopes: (p.scopes || []).join(' '),
     secretSet: !!(p.clientSecret && p.clientSecret.set),
   };
 }
@@ -96,6 +100,21 @@ export function formOf(p) {
 // valuesOf splits a rule's field at blanks and commas.
 export function valuesOf(s) {
   return String(s || '').split(/[\s,]+/).filter(Boolean);
+}
+
+// groupsOf splits the groups' field at line ends alone: a group's name may
+// hold blanks and commas.
+export function groupsOf(s) {
+  return String(s || '').split(/\r?\n/).map((v) => v.trim()).filter(Boolean);
+}
+
+// scopesOf splits the scopes' field, each scope once.
+export function scopesOf(s) {
+  const list = [...new Set(valuesOf(s))];
+  if (list.length > 10) throw new Error('at most 10 scopes');
+  const bad = list.find((v) => v.length > 255 || !/^[\x21\x23-\x5b\x5d-\x7e]+$/.test(v));
+  if (bad) throw new Error(`${bad} is not a scope`);
+  return list;
 }
 
 // httpsURL tells an absolute https URL with a host.
@@ -114,10 +133,11 @@ const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const domainRe = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
 // ruleOf is the rule's JSON of a form: exactly one of anyone, emails,
-// domains, groups. It throws on a rule no request should carry.
+// domains, groups, the last with the claim that holds them where it is
+// not groups. It throws on a rule no request should carry.
 export function ruleOf(f) {
   if (f.rule === 'anyone') return { anyone: true };
-  const values = valuesOf(f.values);
+  const values = f.rule === 'groups' ? groupsOf(f.values) : valuesOf(f.values);
   const what = { emails: 'address', domains: 'domain', groups: 'group' }[f.rule];
   if (!what) throw new Error('choose who the issuer\'s people must be');
   if (!values.length) throw new Error(`name at least one ${what}`);
@@ -136,7 +156,9 @@ export function ruleOf(f) {
   }
   const bad = values.find((v) => v.length > 255);
   if (bad) throw new Error('a group\'s name is at most 255 characters');
-  return { groups: values };
+  const claim = String(f.claim || '').trim();
+  if (claim.length > 255) throw new Error('the claim\'s name is at most 255 characters');
+  return { groups: values, ...(claim && claim !== 'groups' ? { claim } : {}) };
 }
 
 // providerOf is a form as the provider's JSON (PUT /api/v1/providers/
@@ -161,7 +183,8 @@ export function providerOf(f) {
   if (f.clientSecret) clientSecret = f.clientSecret;
   else if (f.secretSet) clientSecret = { set: true };
   else throw new Error('the client secret is required');
-  return { kind: 'oidc', issuer, clientId, clientSecret, rule: ruleOf(f) };
+  const scopes = scopesOf(f.scopes);
+  return { kind: 'oidc', issuer, clientId, clientSecret, rule: ruleOf(f), ...(scopes.length ? { scopes } : {}) };
 }
 
 // list says up to three values and how many more.
@@ -175,7 +198,7 @@ export function ruleWords(rule) {
   const key = ruleKey(rule);
   if (key === 'emails') return `the addresses ${list(rule.emails)}, verified`;
   if (key === 'domains') return `verified addresses at ${list(rule.domains)}`;
-  if (key === 'groups') return `members of ${list(rule.groups)}`;
+  if (key === 'groups') return `members of ${list(rule.groups)}${rule.claim ? `, by the claim ${rule.claim}` : ''}`;
   return 'everyone the issuer signs in';
 }
 

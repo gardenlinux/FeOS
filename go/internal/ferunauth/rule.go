@@ -12,12 +12,15 @@ import (
 )
 
 // rule is a provider of kind oidc's rule over the ID token's claims, as
-// ferund keeps it: exactly one of its fields is set.
+// ferund keeps it: exactly one of anyone, emails, domains and groups is
+// set.
 type rule struct {
 	Anyone  bool     `json:"anyone,omitempty"`
 	Emails  []string `json:"emails,omitempty"`
 	Domains []string `json:"domains,omitempty"`
 	Groups  []string `json:"groups,omitempty"`
+	// Claim, with groups, is the claim that holds them; "" is groups.
+	Claim string `json:"claim,omitempty"`
 }
 
 // visitor is what an issuer said of who signed in.
@@ -26,21 +29,34 @@ type visitor struct {
 	// EmailVerified is the issuer's email_verified for Email; missing
 	// counts as false.
 	EmailVerified bool
-	Groups        []string
+	// Groups are the values of the claim the rule names; GroupsSent is
+	// whether the issuer sent that claim at all.
+	Groups     []string
+	GroupsSent bool
 }
 
 // visitorOf reads the visitor from the ID token's and userinfo's claims:
 // the person as ferund's own sign-in reads them (oidc.PersonOf), the
 // email's email_verified from the claims the email came from, and the
-// session (sid) from the ID token.
-func visitorOf(id, info oidc.Claims) visitor {
+// session (sid) from the ID token. The groups are claim's ("" is groups):
+// userinfo's where it has the claim, else the ID token's, as PersonOf
+// reads them.
+func visitorOf(id, info oidc.Claims, claim string) visitor {
 	p := oidc.PersonOf(id, info)
 	src := id
 	if info.Str("email") != "" {
 		src = info
 	}
+	if claim == "" {
+		claim = "groups"
+	}
+	from := info
+	if _, ok := info[claim]; !ok {
+		from = id
+	}
+	_, sent := from[claim]
 	return visitor{Sub: p.Sub, Email: p.Email, Name: p.Name, Session: id.Str("sid"),
-		EmailVerified: isTrue(src["email_verified"]), Groups: p.Groups}
+		EmailVerified: isTrue(src["email_verified"]), Groups: from.Strs(claim), GroupsSent: sent}
 }
 
 // isTrue reads a boolean claim: the JSON true, or the string "true" that

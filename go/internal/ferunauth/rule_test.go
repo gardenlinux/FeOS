@@ -5,6 +5,7 @@ package ferunauth
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/gardenlinux/feos/go/internal/oidc"
@@ -70,13 +71,35 @@ func TestVisitorOf(t *testing.T) {
 		// The email of userinfo goes with userinfo's email_verified.
 		{"userinfo's", `{"sub":"u","email":"a@x.com","email_verified":true}`, `{"sub":"u","email":"b@y.com"}`, "b@y.com", false},
 	} {
-		v := visitorOf(claims(tc.id), claims(tc.info))
+		v := visitorOf(claims(tc.id), claims(tc.info), "")
 		if v.Email != tc.email || v.EmailVerified != tc.verified || v.Sub != "u" {
 			t.Errorf("%s: %+v", tc.name, v)
 		}
 	}
-	if v := visitorOf(claims(`{"sub":"u","sid":"s-1"}`), claims(`{"sid":"other"}`)); v.Session != "s-1" {
+	if v := visitorOf(claims(`{"sub":"u","sid":"s-1"}`), claims(`{"sid":"other"}`), ""); v.Session != "s-1" {
 		t.Fatalf("session %q", v.Session)
+	}
+	// The groups are the claim's the rule names, userinfo's first, and no
+	// other claim's.
+	const ns = "https://login.example/roles"
+	for _, tc := range []struct {
+		name, id, info, claim string
+		groups                []string
+		sent                  bool
+	}{
+		{"the default", `{"sub":"u","groups":["staff"],"roles":["r"]}`, `{}`, "", []string{"staff"}, true},
+		{"another claim", `{"sub":"u","groups":["staff"],"roles":["r"]}`, `{}`, "roles", []string{"r"}, true},
+		{"a URL", `{"sub":"u","` + ns + `":["r"]}`, `{}`, ns, []string{"r"}, true},
+		{"one string", `{"sub":"u","roles":"r"}`, `{}`, "roles", []string{"r"}, true},
+		{"userinfo's first", `{"sub":"u","roles":["old"]}`, `{"sub":"u","roles":["new"]}`, "roles", []string{"new"}, true},
+		{"userinfo's empty", `{"sub":"u","roles":["old"]}`, `{"sub":"u","roles":[]}`, "roles", nil, true},
+		// Entra leaves the groups out when there are too many.
+		{"not sent", `{"sub":"u","_claim_names":{"groups":"src1"}}`, `{}`, "", nil, false},
+	} {
+		v := visitorOf(claims(tc.id), claims(tc.info), tc.claim)
+		if !slices.Equal(v.Groups, tc.groups) || v.GroupsSent != tc.sent {
+			t.Errorf("%s: %+v", tc.name, v)
+		}
 	}
 }
 

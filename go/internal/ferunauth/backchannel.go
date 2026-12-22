@@ -65,7 +65,7 @@ func (s *Server) backchannelFerun(w http.ResponseWriter, r *http.Request) {
 		invalidRequest(w)
 		return
 	}
-	rp := relyingParty{s.issuers.get(s.cfg.Issuer, s.cfg.ClientID, s.sec.clientSecret), s.cfg.Issuer, s.cfg.ClientID}
+	rp := relyingParty{p: s.issuers.get(s.cfg.Issuer, s.cfg.ClientID, s.sec.clientSecret), issuer: s.cfg.Issuer, clientID: s.cfg.ClientID}
 	s.backchannel(w, r, rp, raw, endBody{Provider: kindFerun})
 }
 
@@ -98,7 +98,7 @@ func (s *Server) backchannelProject(w http.ResponseWriter, r *http.Request, rest
 		jsonAnswer(w, http.StatusServiceUnavailable, map[string]string{"error": "temporarily_unavailable"})
 		return
 	}
-	rp := relyingParty{s.issuers.get(prov.Issuer, prov.ClientID, prov.ClientSecret), prov.Issuer, prov.ClientID}
+	rp := relyingParty{p: s.issuers.get(prov.Issuer, prov.ClientID, prov.ClientSecret), issuer: prov.Issuer, clientID: prov.ClientID}
 	s.backchannel(w, r, rp, raw, endBody{Project: project, Provider: name})
 }
 

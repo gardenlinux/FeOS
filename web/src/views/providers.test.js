@@ -65,6 +65,7 @@ describe('a provider', () => {
     expect(ruleWords({ anyone: true })).toBe('everyone the issuer signs in');
     expect(ruleWords({ emails: ['a@example.com'] })).toBe('the addresses a@example.com, verified');
     expect(ruleWords({ groups: ['a', 'b', 'c', 'd', 'e'] })).toBe('members of a, b, c and 2 more');
+    expect(ruleWords({ groups: ['a'], claim: 'roles' })).toBe('members of a, by the claim roles');
     expect(ruleWords(undefined)).toBe('everyone the issuer signs in');
     expect(ruleKey({ domains: ['x.io'] })).toBe('domains');
     expect(ruleKey({})).toBe('anyone');
@@ -107,15 +108,28 @@ describe('the form', () => {
     expect(() => providerOf({ ...f, kind: 'ferun' })).toThrow('choose a kind');
   });
 
+  it('keeps the claim and the scopes through the form', () => {
+    const p = { ...SSO, rule: { groups: ['a b', 'c'], claim: 'roles' }, scopes: ['groups', 'x'] };
+    const f = formOf(p);
+    expect(f).toMatchObject({ values: 'a b\nc', claim: 'roles', scopes: 'groups x' });
+    expect(providerOf(f)).toMatchObject({ rule: p.rule, scopes: p.scopes });
+    expect(providerOf({ ...f, scopes: '' })).not.toHaveProperty('scopes');
+    expect(() => providerOf({ ...f, scopes: 'a"b' })).toThrow('is not a scope');
+  });
+
   it('writes exactly one rule, addresses and domains in lower case', () => {
     expect(ruleOf({ rule: 'anyone', values: 'ignored' })).toEqual({ anyone: true });
     expect(ruleOf({ rule: 'emails', values: 'Ada@Example.com, grace@example.com' })).toEqual({ emails: ['ada@example.com', 'grace@example.com'] });
     expect(ruleOf({ rule: 'domains', values: 'Example.COM\nexample.org' })).toEqual({ domains: ['example.com', 'example.org'] });
-    expect(ruleOf({ rule: 'groups', values: 'Staff ops' })).toEqual({ groups: ['Staff', 'ops'] });
+    // One group per line: a name may hold blanks and commas.
+    expect(ruleOf({ rule: 'groups', values: 'Staff ops\r\n cn=a,ou=b \n' })).toEqual({ groups: ['Staff ops', 'cn=a,ou=b'] });
+    expect(ruleOf({ rule: 'groups', values: 'a', claim: ' roles ' })).toEqual({ groups: ['a'], claim: 'roles' });
+    expect(ruleOf({ rule: 'groups', values: 'a', claim: 'groups' })).toEqual({ groups: ['a'] });
+    expect(ruleOf({ rule: 'domains', values: 'x.io', claim: 'roles' })).toEqual({ domains: ['x.io'] });
     expect(() => ruleOf({ rule: 'emails', values: '' })).toThrow('name at least one address');
     expect(() => ruleOf({ rule: 'emails', values: 'nobody' })).toThrow('nobody is not an email address');
     expect(() => ruleOf({ rule: 'domains', values: '@example.com' })).toThrow('without the @');
-    expect(() => ruleOf({ rule: 'groups', values: Array(101).fill('g').join(' ') })).toThrow('at most 100');
+    expect(() => ruleOf({ rule: 'groups', values: Array(101).fill('g').join('\n') })).toThrow('at most 100');
     expect(() => ruleOf({ rule: 'groups', values: 'x'.repeat(256) })).toThrow('255');
     expect(() => ruleOf({ rule: 'other', values: 'x' })).toThrow('choose who');
     expect(valuesOf(' a, b\nc  ')).toEqual(['a', 'b', 'c']);

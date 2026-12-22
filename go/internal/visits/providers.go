@@ -12,6 +12,7 @@ import (
 	"net/mail"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -33,6 +34,9 @@ const (
 	maxSecret    = 4096
 	maxRuleItems = 100
 	maxGroup     = 255
+	maxClaim     = 255
+	maxScopes    = 10
+	maxScope     = 255
 	maxEmail     = 254
 	maxDomain    = 253
 )
@@ -70,6 +74,7 @@ func (s *Service) view(p store.AccessProvider, envs []EnvRef) Provider {
 		v.ClientSecret = &Secret{Set: len(p.ClientSecretSealed) > 0}
 		r := ruleOf(p.Rule)
 		v.Rule = &r
+		v.Scopes = p.Scopes
 		if s.cfg.AuthURL != "" {
 			// Each provider its own redirect URI: ferun-auth finishes a
 			// code only at the one its sign-in began with (no OAuth
@@ -165,8 +170,8 @@ type secretIn struct {
 // PutProvider makes or changes a project's provider (§1.8.2): 201 when it
 // makes one (created), 200 when it changes one or finds it as asked, which
 // writes nothing. A change of the kind, the issuer, the client or the rule
-// ends the provider's open visits; a change of the url or the secret alone
-// does not. The address of a provider of kind project is judged by the
+// ends the provider's open visits; a change of the url, the secret or the
+// scopes alone does not. The address of a provider of kind project is judged by the
 // control plane's destination rule before anything is written.
 func (s *Service) PutProvider(ctx context.Context, project, name string, in ProviderIn, madeBy string) (p Provider, created bool, err error) {
 	if name == model.ProviderFerun {
@@ -234,7 +239,8 @@ func (s *Service) PutProvider(ctx context.Context, project, name string, in Prov
 		}
 		identity := old.Kind != next.Kind || old.Issuer != next.Issuer || old.ClientID != next.ClientID ||
 			!sameRule(old.Rule, next.Rule)
-		if !identity && old.URL == next.URL && bytes.Equal(old.ClientSecretSealed, next.ClientSecretSealed) {
+		if !identity && old.URL == next.URL && bytes.Equal(old.ClientSecretSealed, next.ClientSecretSealed) &&
+			slices.Equal(old.Scopes, next.Scopes) {
 			row = old
 			return nil
 		}
@@ -295,6 +301,8 @@ func (s *Service) checkProviderIn(ctx context.Context, project, name string, in 
 			return row, secretIn{}, other("clientSecret")
 		case in.Rule != nil:
 			return row, secretIn{}, other("rule")
+		case len(in.Scopes) > 0:
+			return row, secretIn{}, other("scopes")
 		}
 		u, err := httpsURL("url", in.URL)
 		if err != nil {
@@ -333,8 +341,12 @@ func (s *Service) checkProviderIn(ctx context.Context, project, name string, in 
 		if err != nil {
 			return row, secretIn{}, err
 		}
+		scopes, err := checkScopes(in.Scopes)
+		if err != nil {
+			return row, secretIn{}, err
+		}
 		raw, _ := json.Marshal(rule)
-		row.Issuer, row.ClientID, row.Rule = in.Issuer, in.ClientID, raw
+		row.Issuer, row.ClientID, row.Rule, row.Scopes = in.Issuer, in.ClientID, raw, scopes
 		return row, secret, nil
 	}
 	return row, secretIn{}, invalidProvider("kind %q: a provider is of kind project or oidc", in.Kind)
@@ -392,8 +404,8 @@ func clientSecretIn(raw json.RawMessage) (secretIn, error) {
 	return secretIn{keep: true}, nil
 }
 
-// checkRule checks an oidc provider's rule (exactly one of its fields)
-// and returns it with emails and domains in ASCII lower case.
+// checkRule checks an oidc provider's rule (exactly one of anyone,
+// emails, domains and groups, and a claim only with groups) and returns it with emails and domains in ASCII lower case.
 func checkRule(r *Rule) (Rule, error) {
 	bad := invalidProvider(`rule: exactly one of {"anyone": true}, {"emails": [...]}, {"domains": [...]}, {"groups": [...]}, each list of 1 to %d`, maxRuleItems)
 	if r == nil {
@@ -407,6 +419,12 @@ func checkRule(r *Rule) (Rule, error) {
 	}
 	if set != 1 {
 		return Rule{}, bad
+	}
+	if r.Claim != "" && r.Groups == nil {
+		return Rule{}, invalidProvider("rule: claim names where the groups are and goes with groups alone")
+	}
+	if len(r.Claim) > maxClaim || !printable(r.Claim) {
+		return Rule{}, invalidProvider("rule: claim: at most %d printable characters", maxClaim)
 	}
 	list := func(items []string, check func(string) (string, bool), what string) ([]string, error) {
 		if len(items) == 0 || len(items) > maxRuleItems {
@@ -435,8 +453,38 @@ func checkRule(r *Rule) (Rule, error) {
 		out.Groups, err = list(r.Groups, func(g string) (string, bool) {
 			return g, g != "" && len(g) <= maxGroup && printable(g)
 		}, "group of 1 to 255 printable characters")
+		if r.Claim != defaultClaim {
+			out.Claim = r.Claim
+		}
 	}
 	return out, err
+}
+
+// defaultClaim is where a visitor's groups are unless the rule names
+// another claim; it is stored as none.
+const defaultClaim = "groups"
+
+// checkScopes checks an oidc provider's scopes: at most maxScopes scope
+// tokens of RFC 6749 (printable ASCII but the blank, the quote and the
+// backslash), each once.
+func checkScopes(in []string) ([]string, error) {
+	if len(in) > maxScopes {
+		return nil, invalidProvider("scopes: at most %d", maxScopes)
+	}
+	out := make([]string, 0, len(in))
+	for _, sc := range in {
+		ok := sc != "" && len(sc) <= maxScope
+		for i := 0; ok && i < len(sc); i++ {
+			ok = sc[i] > 0x20 && sc[i] < 0x7f && sc[i] != '"' && sc[i] != '\\'
+		}
+		if !ok {
+			return nil, invalidProvider("scopes: %q is no scope", sc)
+		}
+		if !slices.Contains(out, sc) {
+			out = append(out, sc)
+		}
+	}
+	return out, nil
 }
 
 // asciiLower lowers ASCII letters only (a rule compares exactly after

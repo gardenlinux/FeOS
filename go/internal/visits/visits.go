@@ -250,12 +250,15 @@ type Caller struct {
 }
 
 // Rule is an oidc provider's rule over the ID token's claims: exactly one
-// of its fields is set.
+// of anyone, emails, domains and groups is set.
 type Rule struct {
 	Anyone  bool     `json:"anyone,omitempty"`
 	Emails  []string `json:"emails,omitempty"`
 	Domains []string `json:"domains,omitempty"`
 	Groups  []string `json:"groups,omitempty"`
+	// Claim, only with groups, is the claim that holds a visitor's groups;
+	// "" is groups.
+	Claim string `json:"claim,omitempty"`
 }
 
 // Secret is a client secret as answered: whether one is stored.
@@ -277,6 +280,7 @@ type ProviderIn struct {
 	ClientID     string          `json:"clientId,omitempty"`
 	ClientSecret json.RawMessage `json:"clientSecret,omitempty"` // a string, or {"set": true}: keep
 	Rule         *Rule           `json:"rule,omitempty"`
+	Scopes       []string        `json:"scopes,omitempty"` // asked for beside ferun-auth's own
 }
 
 // Provider is a provider as answered.
@@ -289,6 +293,9 @@ type Provider struct {
 	ClientID     string  `json:"clientId,omitempty"`
 	ClientSecret *Secret `json:"clientSecret,omitempty"`
 	Rule         *Rule   `json:"rule,omitempty"`
+	// Scopes, for kind oidc, are what its sign-in asks the issuer for
+	// beside ferun-auth's own.
+	Scopes []string `json:"scopes,omitempty"`
 	// RedirectURI and BackchannelURI, for kind oidc with ferun-auth, are
 	// what the project registers at its issuer: ferun-auth's
 	// /callback/<project>/<provider> and /backchannel/<project>/<provider>.
@@ -321,10 +328,11 @@ type ProviderRef struct {
 
 // OIDC is an oidc provider's client, for ferun-auth.
 type OIDC struct {
-	Issuer       string `json:"issuer"`
-	ClientID     string `json:"clientId"`
-	ClientSecret string `json:"clientSecret"`
-	Rule         Rule   `json:"rule"`
+	Issuer       string   `json:"issuer"`
+	ClientID     string   `json:"clientId"`
+	ClientSecret string   `json:"clientSecret"`
+	Rule         Rule     `json:"rule"`
+	Scopes       []string `json:"scopes,omitempty"`
 }
 
 // Challenge is an opened challenge as answered.
@@ -383,12 +391,13 @@ type EndSession struct {
 // OIDCProvider is a project's oidc provider for ferun-auth's back-channel
 // logout.
 type OIDCProvider struct {
-	Project      string `json:"project"`
-	Name         string `json:"name"`
-	Issuer       string `json:"issuer"`
-	ClientID     string `json:"clientId"`
-	ClientSecret string `json:"clientSecret"`
-	Rule         Rule   `json:"rule"`
+	Project      string   `json:"project"`
+	Name         string   `json:"name"`
+	Issuer       string   `json:"issuer"`
+	ClientID     string   `json:"clientId"`
+	ClientSecret string   `json:"clientSecret"`
+	Rule         Rule     `json:"rule"`
+	Scopes       []string `json:"scopes,omitempty"`
 }
 
 // ErrInvalid marks a request on the ingress's connection that is malformed

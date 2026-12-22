@@ -37,9 +37,12 @@ type AccessProvider struct {
 	Issuer, ClientID   string
 	ClientSecretSealed []byte
 	Rule               json.RawMessage
-	MadeBy             string
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	// Scopes are what an oidc provider's sign-in asks for beside
+	// ferun-auth's own; empty for project.
+	Scopes    []string
+	MadeBy    string
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // AccessProviderAAD is the AAD an oidc provider's client secret is sealed
@@ -48,14 +51,14 @@ func AccessProviderAAD(project, name string) []byte {
 	return []byte("access_providers|" + project + "|" + name)
 }
 
-const accessProviderCols = `project, name, kind, url, issuer, client_id, client_secret_sealed, rule, made_by,
+const accessProviderCols = `project, name, kind, url, issuer, client_id, client_secret_sealed, rule, scopes, made_by,
 	created_at, updated_at`
 
 func scanAccessProvider(row pgx.Row) (AccessProvider, error) {
 	var p AccessProvider
 	var rule []byte
 	if err := row.Scan(&p.Project, &p.Name, &p.Kind, &p.URL, &p.Issuer, &p.ClientID, &p.ClientSecretSealed, &rule,
-		&p.MadeBy, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		&p.Scopes, &p.MadeBy, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return AccessProvider{}, err
 	}
 	p.Rule = json.RawMessage(rule)
@@ -68,6 +71,14 @@ func ruleText(r json.RawMessage) string {
 		return "{}"
 	}
 	return string(r)
+}
+
+// scopeList is a provider's scopes as the column takes them: never NULL.
+func scopeList(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 // ListAccessProviders returns the providers of project, by name.
@@ -105,9 +116,9 @@ func (s *Store) CountAccessProviders(ctx context.Context, project string) (int, 
 // fields (access_providers_project_kind, access_providers_oidc_kind).
 func (s *Store) InsertAccessProvider(ctx context.Context, p AccessProvider) (AccessProvider, error) {
 	out, err := scanAccessProvider(s.q.QueryRow(ctx, `INSERT INTO access_providers (project, name, kind, url, issuer,
-			client_id, client_secret_sealed, rule, made_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9) RETURNING `+accessProviderCols, p.Project, p.Name, p.Kind,
-		p.URL, p.Issuer, p.ClientID, p.ClientSecretSealed, ruleText(p.Rule), p.MadeBy))
+			client_id, client_secret_sealed, rule, scopes, made_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10) RETURNING `+accessProviderCols, p.Project, p.Name, p.Kind,
+		p.URL, p.Issuer, p.ClientID, p.ClientSecretSealed, ruleText(p.Rule), scopeList(p.Scopes), p.MadeBy))
 	switch {
 	case isUniqueViolation(err):
 		return AccessProvider{}, fmt.Errorf("insert provider %s of %s: %w", p.Name, p.Project, ErrExists)
@@ -119,8 +130,8 @@ func (s *Store) InsertAccessProvider(ctx context.Context, p AccessProvider) (Acc
 	return out, nil
 }
 
-// UpdateAccessProvider writes a provider's kind, fields, secret, rule and
-// made_by, with updated_at = now(), and sends ferun_ingress "env:<id>" for
+// UpdateAccessProvider writes a provider's kind, fields, secret, rule,
+// scopes and made_by, with updated_at = now(), and sends ferun_ingress "env:<id>" for
 // every environment that names it (the table carries its address);
 // ErrNoRow if there is none. The caller decides whether anything changed
 // and ends the provider's visits (EndProviderVisits) where a change asks
@@ -130,9 +141,9 @@ func (s *Store) UpdateAccessProvider(ctx context.Context, p AccessProvider) (Acc
 	err := s.InTx(ctx, func(tx *Store) error {
 		var err error
 		out, err = scanAccessProvider(tx.q.QueryRow(ctx, `UPDATE access_providers SET kind = $3, url = $4, issuer = $5,
-				client_id = $6, client_secret_sealed = $7, rule = $8::jsonb, made_by = $9, updated_at = now()
+				client_id = $6, client_secret_sealed = $7, rule = $8::jsonb, scopes = $9, made_by = $10, updated_at = now()
 			WHERE project = $1 AND name = $2 RETURNING `+accessProviderCols, p.Project, p.Name, p.Kind, p.URL, p.Issuer,
-			p.ClientID, p.ClientSecretSealed, ruleText(p.Rule), p.MadeBy))
+			p.ClientID, p.ClientSecretSealed, ruleText(p.Rule), scopeList(p.Scopes), p.MadeBy))
 		if err != nil {
 			return noRow(err, ErrNoRow)
 		}

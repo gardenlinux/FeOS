@@ -274,6 +274,7 @@ export function ProviderDefinition({ p }) {
     rows.push(['client ID', <span className="mono">{p.clientId}</span>]);
     rows.push(['client secret', p.clientSecret && p.clientSecret.set ? set : '—']);
     rows.push(['rule', ruleWords(p.rule)]);
+    if (p.scopes && p.scopes.length) rows.push(['more scopes', <span className="mono">{p.scopes.join(' ')}</span>]);
     rows.push(['redirect URI', p.redirectUri ? <Copyable value={p.redirectUri} /> : <span className="muted">—</span>]);
     rows.push(['back-channel logout', p.backchannelUri ? <Copyable value={p.backchannelUri} /> : <span className="muted">—</span>]);
   }
@@ -413,15 +414,19 @@ export function ProviderForm({ project, p, kinds, navigate }) {
               {f.rule !== 'anyone' && (
                 <textarea className="mono" rows={3} value={f.values} onChange={set('values')}
                   placeholder={{ emails: 'ada@example.com grace@example.com', domains: 'example.com', groups: 'staff' }[f.rule]} />)}
+              {f.rule === 'groups' && textInput('claim', 'claim', 'groups',
+                'The claim that holds a person\'s groups. Some issuers use another: roles for app roles, or a URL.')}
               <span className="cred-hint">
                 {{
                   anyone: 'Everyone the issuer signs in.',
                   emails: 'These addresses, as the issuer verified them; blanks or commas between them.',
                   domains: 'Verified addresses at these domains, the part after the @.',
-                  groups: 'Members of any of these groups, from the ID token\'s groups claim.',
+                  groups: 'Members of any of these groups, one per line, exactly as the issuer sends them: some send IDs instead of names.',
                 }[f.rule]}
               </span>
             </div>
+            {textInput('scopes', 'more scopes', '',
+              'Asked for beside openid, profile and email; blanks between them. Some issuers send groups only for a scope of its own.')}
             <div className="cred-field">
               <span className="cred-label">register at the issuer</span>
               <span className="cred-hint">The redirect URI, this provider's own:{' '}

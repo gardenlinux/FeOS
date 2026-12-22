@@ -12,6 +12,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -226,6 +227,10 @@ func (s *Server) openChallenge(ctx context.Context, w http.ResponseWriter, seale
 type relyingParty struct {
 	p                *oidc.Provider
 	issuer, clientID string
+	// scopes are the project's, asked for beside ferun-auth's own; claim
+	// is where the provider's rule finds the groups.
+	scopes []string
+	claim  string
 }
 
 // client is the relying party a challenge's provider signs in with: the
@@ -238,7 +243,8 @@ func (s *Server) client(w http.ResponseWriter, ch challengeView) (relyingParty, 
 			page(w, http.StatusServiceUnavailable, msgNoFerun)
 			return relyingParty{}, false
 		}
-		return relyingParty{s.issuers.get(s.cfg.Issuer, s.cfg.ClientID, s.sec.clientSecret), s.cfg.Issuer, s.cfg.ClientID}, true
+		return relyingParty{p: s.issuers.get(s.cfg.Issuer, s.cfg.ClientID, s.sec.clientSecret), issuer: s.cfg.Issuer,
+			clientID: s.cfg.ClientID}, true
 	case kindOIDC:
 		o := ch.OIDC
 		if o == nil || o.Issuer == "" || o.ClientID == "" || o.ClientSecret == "" || !isHTTPS(o.Issuer) {
@@ -246,7 +252,8 @@ func (s *Server) client(w http.ResponseWriter, ch challengeView) (relyingParty, 
 			page(w, http.StatusBadGateway, msgUnavailable)
 			return relyingParty{}, false
 		}
-		return relyingParty{s.issuers.get(o.Issuer, o.ClientID, o.ClientSecret), o.Issuer, o.ClientID}, true
+		return relyingParty{p: s.issuers.get(o.Issuer, o.ClientID, o.ClientSecret), issuer: o.Issuer, clientID: o.ClientID,
+			scopes: o.Scopes, claim: o.Rule.Claim}, true
 	}
 	// ferund answers ferun-auth only for its kinds.
 	page(w, http.StatusBadRequest, msgNotValid)
@@ -336,7 +343,7 @@ func (s *Server) visit(w http.ResponseWriter, r *http.Request) {
 	q.Set("response_type", "code")
 	q.Set("client_id", rp.clientID)
 	q.Set("redirect_uri", s.redirectURI(cb))
-	q.Set("scope", strings.Join(s.cfg.Scopes, " "))
+	q.Set("scope", strings.Join(scopesOf(s.cfg.Scopes, rp.scopes), " "))
 	q.Set("state", state)
 	q.Set("nonce", nonce)
 	q.Set("code_challenge", base64.RawURLEncoding.EncodeToString(sum[:]))
@@ -349,6 +356,17 @@ func (s *Server) visit(w http.ResponseWriter, r *http.Request) {
 	s.log.Info("ferun-auth: sign-in started", "env", ch.Environment.ID, "project", ch.Environment.Project,
 		"provider", ch.Provider.Name, "kind", ch.Provider.Kind)
 	seeOther(w, auth.String())
+}
+
+// scopesOf are ferun-auth's own scopes and then the provider's, each once.
+func scopesOf(own, more []string) []string {
+	out := slices.Clone(own)
+	for _, sc := range more {
+		if !slices.Contains(out, sc) {
+			out = append(out, sc)
+		}
+	}
+	return out
 }
 
 // oldFlows are the flow cookies of the request to drop so that, with the
@@ -471,7 +489,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request, cb string) {
 		page(w, http.StatusBadRequest, msgCannotFinish)
 		return
 	}
-	v, err := s.signIn(ctx, rp.p, d, code, f)
+	v, err := s.signIn(ctx, rp, d, code, f)
 	done()
 	if err != nil {
 		s.issuerFailed(w, ch, err)
@@ -486,7 +504,8 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request, cb string) {
 	if ch.Provider.Kind == kindOIDC && !ch.OIDC.Rule.admits(v) {
 		a, err = s.ferund.reject(ctx, f.Challenge)
 		s.log.Info("ferun-auth: the provider's rule does not admit the visitor", "env", ch.Environment.ID,
-			"project", ch.Environment.Project, "provider", ch.Provider.Name)
+			"project", ch.Environment.Project, "provider", ch.Provider.Name, "by_groups", len(ch.OIDC.Rule.Groups) > 0,
+			"groups_sent", v.GroupsSent)
 	} else {
 		a, err = s.ferund.accept(ctx, s.acceptOf(ch, f.Challenge, v))
 	}
@@ -534,7 +553,8 @@ func (s *Server) acceptOf(ch challengeView, challenge string, v visitor) acceptB
 // signIn trades the issuer's code for the visitor: the code exchange with
 // the flow's PKCE verifier, the ID token with its nonce, userinfo as
 // ferund's own sign-in reads it.
-func (s *Server) signIn(ctx context.Context, p *oidc.Provider, d *oidc.Discovery, code string, f flow) (visitor, error) {
+func (s *Server) signIn(ctx context.Context, rp relyingParty, d *oidc.Discovery, code string, f flow) (visitor, error) {
+	p := rp.p
 	toks, err := p.Exchange(ctx, d, code, s.redirectURI(f.Callback), f.Verifier)
 	if err != nil {
 		return visitor{}, err
@@ -547,7 +567,7 @@ func (s *Server) signIn(ctx context.Context, p *oidc.Provider, d *oidc.Discovery
 	if err != nil {
 		return visitor{}, err
 	}
-	return visitorOf(idt.Claims, info), nil
+	return visitorOf(idt.Claims, info, rp.claim), nil
 }
 
 // verifiedEmail is the email ferund is told: only a verified one, and

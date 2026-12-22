@@ -224,7 +224,7 @@ func (p *Provider) Issue(authURL string, claims map[string]any) string {
 	}
 	q := u.Query()
 	if q.Get("response_type") != "code" || q.Get("client_id") != p.ClientID || q.Get("code_challenge_method") != "S256" ||
-		q.Get("scope") != "openid profile email" || q.Get("state") == "" || q.Get("nonce") == "" {
+		!strings.HasPrefix(q.Get("scope")+" ", "openid profile email ") || q.Get("state") == "" || q.Get("nonce") == "" {
 		p.T.Fatalf("authorization request %s", authURL)
 	}
 	code := RandomString(p.T)

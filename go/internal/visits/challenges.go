@@ -167,7 +167,8 @@ func (s *Service) OpenChallenge(ctx context.Context, c Caller, sealed string) (C
 		if err != nil {
 			return Challenge{}, err
 		}
-		out.OIDC = &OIDC{Issuer: o.Issuer, ClientID: o.ClientID, ClientSecret: o.ClientSecret, Rule: o.Rule}
+		out.OIDC = &OIDC{Issuer: o.Issuer, ClientID: o.ClientID, ClientSecret: o.ClientSecret, Rule: o.Rule,
+			Scopes: o.Scopes}
 	}
 	return out, nil
 }
@@ -179,7 +180,7 @@ func (s *Service) oidcOf(p store.AccessProvider) (OIDCProvider, error) {
 		return OIDCProvider{}, s.failed("open a client secret", fmt.Errorf("provider %s of %s: %w", p.Name, p.Project, err))
 	}
 	return OIDCProvider{Project: p.Project, Name: p.Name, Issuer: p.Issuer, ClientID: p.ClientID,
-		ClientSecret: string(secret), Rule: ruleOf(p.Rule)}, nil
+		ClientSecret: string(secret), Rule: ruleOf(p.Rule), Scopes: p.Scopes}, nil
 }
 
 // checkAccept checks an accept's fields and returns its end (zero: none).

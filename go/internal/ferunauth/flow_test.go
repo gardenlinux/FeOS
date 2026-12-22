@@ -156,6 +156,8 @@ func TestRuleRejects(t *testing.T) {
 		"verified missing": {rule{Emails: []string{"bob@example.test"}}, func(c map[string]any) { delete(c, "email_verified") }},
 		"Kelvin sign":      {rule{Emails: []string{"kim@example.test"}}, func(c map[string]any) { c["email"] = "\u212aim@example.test" }},
 		"another group":    {rule{Groups: []string{"staff"}}, func(c map[string]any) { c["groups"] = []string{"Staff", "guests"} }},
+		"another claim": {rule{Groups: []string{"staff"}, Claim: "roles"},
+			func(c map[string]any) { c["groups"], c["roles"] = []string{"staff"}, []string{"guest"} }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
@@ -171,6 +173,28 @@ func TestRuleRejects(t *testing.T) {
 				t.Fatalf("rejects %v accepts %v", h.ferund.rejects, h.ferund.accepts)
 			}
 		})
+	}
+}
+
+// A provider's rule finds the groups in the claim it names, and its
+// scopes are asked for beside ferun-auth's own, each once.
+func TestGroupsClaimAndScopes(t *testing.T) {
+	h := newHarness(t)
+	o := h.oidcOf(rule{Groups: []string{"staff"}, Claim: "roles"})
+	o.Scopes = []string{"groups", "email", "roles"}
+	h.ferund.view("s", kindOIDC, o)
+	loc, state := h.toIssuer(h.visit("s"))
+	u, err := url.Parse(loc)
+	if err != nil || u.Query().Get("scope") != "openid profile email groups roles" {
+		t.Fatalf("scope %q %v", u.Query().Get("scope"), err)
+	}
+	c := claims()
+	c["roles"] = []string{"staff"}
+	if rec := h.callback(loc, state, c); rec.Code != http.StatusSeeOther {
+		t.Fatalf("callback %d %s", rec.Code, rec.Body)
+	}
+	if len(h.ferund.accepts) != 1 || len(h.ferund.rejects) != 0 {
+		t.Fatalf("accepts %v rejects %v", h.ferund.accepts, h.ferund.rejects)
 	}
 }
 

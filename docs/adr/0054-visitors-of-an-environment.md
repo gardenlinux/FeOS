@@ -205,6 +205,12 @@ projects name.
   domain or a group. `ferun-auth` runs the sign-in. Nothing is asked
   again at a renewal: the visit lives to its end, or until the issuer's
   back-channel logout names its session.
+  Issuers do not agree on where a person's groups are or what makes them
+  send them, so the rule names the claim that holds them, `groups` unless
+  it says another, and the provider names scopes that are asked for
+  beside `ferun-auth`'s own. A person whose token lacks the claim is in
+  no group. An issuer that admits a client's people by itself needs no
+  group in the rule: everyone it signs in.
 - Kind **`ferun`**, which every project has without making it: the
   installation's own issuer, and the rule is a grant of at least `read`
   on the environment (ADR 0031). `ferun-auth` runs the sign-in, and
@@ -380,3 +386,6 @@ take the service's answers and keep their visit to its end.
 Built and live on 2026-11-13: ferund, ferun-ingress and ferun-auth from
 ae54fe77 (migration 0034), ferun-auth at `https://auth.fecore.dev`, and
 FeCode as the first provider of kind `project` (FeCode ADR 0035).
+
+Refined on 2026-12-22: an `oidc` provider's rule names the claim that
+holds the groups, and the provider its further scopes (migration 0050).
