@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -321,6 +322,15 @@ type need struct {
 	// integration ({integration}) when that is itself (giving up its own
 	// grants); the handler checks that it is.
 	ownIntegration bool
+	// app is the scope with which a person's access token, which a
+	// registered integration's app got with their sign-in, may call the
+	// route ("": no such token may, ADR 0056). The call is the person's,
+	// with their role, in a project that lets the integration in.
+	app string
+	// letsIn is, with app, a route by which a person lets the app's own
+	// integration ({integration}) into a project: it holds no grant there
+	// yet.
+	letsIn bool
 }
 
 func onProject(r auth.Role) need { return need{role: r} }
@@ -345,6 +355,13 @@ func noIntegration(n need) need { n.noIntegration = true; return n }
 // {integration} (need.ownIntegration).
 func orOwnIntegration(n need) need { n.ownIntegration = true; return n }
 
+// viaApp is n for a person's access token of scope too (need.app).
+func viaApp(scope string, n need) need { n.app = scope; return n }
+
+// lettingIn is viaApp on the route that gives {integration} a grant, for
+// the app's own integration alone (need.letsIn).
+func lettingIn(scope string, n need) need { n.app, n.letsIn = scope, true; return n }
+
 // member is the need of the routes every principal of the project may
 // call, whose answers are filtered to what it may read.
 var member = need{}
@@ -357,6 +374,9 @@ func (n need) String() string {
 	}
 	if n.ownIntegration {
 		s += " or the integration itself"
+	}
+	if n.app != "" {
+		s += ", app " + n.app
 	}
 	return s
 }
@@ -395,6 +415,21 @@ const (
 	codeTokenRefused        = "token_refused"
 	codeUnknownIntegration  = "unknown_integration"
 	codeProviderUnreachable = "provider_unreachable"
+	codeScopeRequired       = "scope_required"
+	codeAppRefused          = "app_refused"
+	codePersonUnknown       = "person_unknown"
+)
+
+// The scopes of a person's access token (ADR 0056): what an app may do
+// with it. A token reaches the routes that name one of them and no other,
+// and there what the person may do.
+const (
+	// scopeAppProjects: make projects, let the app into one, and read
+	// which projects and accounts the person has.
+	scopeAppProjects = "ferun:projects"
+	// scopeAppMembers: the members, grants and invitations of the projects
+	// that let the app in.
+	scopeAppMembers = "ferun:members"
 )
 
 // personHeader names the person an integration's call is made for.
@@ -451,11 +486,20 @@ func errNoEnvironment() error { return apierr.New(http.StatusNotFound, "no such 
 
 // project is the project class: the principal is a project's token (the
 // bearer), or a person's session that names its project in FeRun-Project,
-// with the CSRF rules of a session. Then the route's need is checked
-// (allow).
+// with the CSRF rules of a session; on a route that states a scope
+// (need.app) also a person's access token (appPrincipal). Then the route's
+// need is checked (allow).
 func (s *server) project(n need, h apiHandler) http.Handler {
 	return s.wrap(func(w http.ResponseWriter, r *http.Request) error {
-		t, err := s.projectPrincipal(w, r)
+		var t auth.Project
+		var err error
+		if tok := bearer(r); n.app != "" && isPersonToken(tok) {
+			var in store.Integration
+			t, in, err = s.appPrincipal(w, r, tok, n)
+			r = r.WithContext(context.WithValue(r.Context(), appKey{}, in))
+		} else {
+			t, err = s.projectPrincipal(w, r)
+		}
 		if err != nil {
 			return err
 		}
@@ -658,6 +702,113 @@ func (s *server) integrationPrincipal(w http.ResponseWriter, r *http.Request, to
 		return auth.Project{}, errNoProject()
 	}
 	return t, nil
+}
+
+// isPersonToken reports whether a bearer is an access token that says it
+// is a person's; which it is, appCaller checks.
+func isPersonToken(tok string) bool { return isJWT(tok) && oidc.OfPerson(tok) }
+
+// appCaller is who a person's access token stands for (ADR 0056): the
+// person, and the integration whose app got it with their sign-in. The
+// token is the provider's for this API (VerifyPersonToken), issued to the
+// client a registered integration signs in as, and holds one of scopes.
+// It makes nobody known: a person FeRun has no row of, or a disabled one,
+// is 403 person_unknown (ADR 0067: people join by invitation). An app is
+// registered by an operator, who thereby trusts it: FeRun asks the person
+// nothing. An operator's token is the person's, never the operator's.
+func (s *server) appCaller(w http.ResponseWriter, r *http.Request, tok string, scopes ...string) (store.Integration, store.Person, error) {
+	none := func(err error) (store.Integration, store.Person, error) {
+		return store.Integration{}, store.Person{}, err
+	}
+	refuse := func(code, text string) (store.Integration, store.Person, error) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="`+realm+`"`)
+		return none(apierr.WithCode(http.StatusUnauthorized, code, "%s", text))
+	}
+	if s.oidc == nil {
+		return refuse(codeTokenRefused, "bearer refused")
+	}
+	if _, sent, _ := personNamed(r); sent {
+		return none(errPersonHeaderRefused())
+	}
+	ctx := r.Context()
+	c, err := s.oidc.VerifyPersonToken(ctx, tok, s.cfg.APIAudience)
+	var pe *oidc.ErrProvider
+	if errors.As(err, &pe) {
+		s.log.Warn("a person's bearer: the provider's keys", "err", err)
+		return none(apierr.WithCode(http.StatusBadGateway, codeProviderUnreachable, "the provider's keys cannot be read"))
+	}
+	if err != nil {
+		s.log.Info("a person's bearer refused", "err", err)
+		return refuse(codeTokenRefused, "bearer refused")
+	}
+	in, err := s.st.IntegrationBySubject(ctx, s.cfg.OIDC.Issuer, c.ClientID)
+	if isNoRow(err) {
+		s.log.Info("a person's access token of no registered integration", "client", c.ClientID)
+		return refuse(codeUnknownIntegration, "unknown integration")
+	}
+	if err != nil {
+		return none(fmt.Errorf("integration lookup: %w", err))
+	}
+	if in.Disabled() {
+		return none(apierr.WithCode(http.StatusForbidden, codeAppRefused, "the integration %s is disabled", in.Name))
+	}
+	if !slices.ContainsFunc(scopes, func(sc string) bool { return slices.Contains(c.Scopes, sc) }) {
+		return none(apierr.WithCode(http.StatusForbidden, codeScopeRequired, "the token lacks the scope %s",
+			strings.Join(scopes, " or ")))
+	}
+	p, err := s.st.PersonBySubject(ctx, s.cfg.OIDC.Issuer, c.Sub)
+	if isNoRow(err) || (err == nil && p.Disabled()) {
+		return none(apierr.WithCode(http.StatusForbidden, codePersonUnknown,
+			"FeRun does not know this person: people join by invitation"))
+	}
+	if err != nil {
+		return none(fmt.Errorf("person %s: %w", c.Sub, err))
+	}
+	return in, p, nil
+}
+
+// appPrincipal is the principal of a person's access token on a route
+// that takes one (need.app): the person, with their own grants in the
+// project FeRun-Project names, and the integration they act through
+// (Principal.Via), which it returns beside. The project must let that integration in, by any
+// grant, but on the route that lets it in: elsewhere the token opens
+// nothing, whatever its person holds.
+func (s *server) appPrincipal(w http.ResponseWriter, r *http.Request, tok string, n need) (auth.Project, store.Integration, error) {
+	none := func(err error) (auth.Project, store.Integration, error) {
+		return auth.Project{}, store.Integration{}, err
+	}
+	in, p, err := s.appCaller(w, r, tok, n.app)
+	if err != nil {
+		return none(err)
+	}
+	ctx, named := r.Context(), r.Header.Get(projectHeader)
+	if named == "" {
+		return none(apierr.New(http.StatusBadRequest, "a person's token names its project in the %s header", projectHeader))
+	}
+	if n.letsIn {
+		if r.PathValue("integration") != in.Name {
+			return none(apierr.WithCode(http.StatusForbidden, codeAppRefused,
+				"an app lets in its own integration only, %s", in.Name))
+		}
+	} else {
+		theirs, _, err := s.st.IntegrationAccess(ctx, named, in.ID)
+		if err != nil {
+			return none(fmt.Errorf("grants: %w", err))
+		}
+		if len(theirs) == 0 {
+			return none(errNoProject())
+		}
+	}
+	roles, exists, err := s.st.PersonAccess(ctx, named, p.ID)
+	if err != nil {
+		return none(fmt.Errorf("grants: %w", err))
+	}
+	if !exists || len(roles) == 0 {
+		return none(errNoProject())
+	}
+	t := auth.Project{Name: named, Principal: auth.Principal{Person: p.ID, Via: in.ID}}
+	grantRoles(&t, roles)
+	return t, in, s.protect(ctx, &t)
 }
 
 // grantRoles sets a principal's roles from its grants: per scope the

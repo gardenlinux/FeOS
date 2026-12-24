@@ -33,6 +33,7 @@ func TestNeedIntegrationWords(t *testing.T) {
 		{orOwnIntegration(byHandler(auth.RoleAdmin)), "admin checked by the handler or the integration itself"},
 		{onProject(auth.RoleAdmin), "admin project"},
 		{member, "member"},
+		{viaApp(scopeAppMembers, noIntegration(member)), "member, no integration, app ferun:members"},
 	} {
 		if got := c.n.String(); got != c.want {
 			t.Errorf("%q, want %q", got, c.want)

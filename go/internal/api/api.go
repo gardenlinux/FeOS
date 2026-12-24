@@ -505,6 +505,7 @@ func (s *server) routes() []route {
 	}
 	public := func(pattern string, h http.Handler) { add(classPublic, pattern, h) }
 	person := func(pattern string, h apiHandler) { add(classPerson, pattern, s.person(h)) }
+	personVia := func(scope, pattern string, h apiHandler) { add(classPerson, pattern, s.personVia(scope, h)) }
 	service := func(pattern string, h apiHandler) { add(classService, pattern, s.service(h)) }
 
 	// Operators: projects, the node fleet, join tokens, the ingress's
@@ -649,7 +650,7 @@ func (s *server) routes() []route {
 
 	// People (ADR 0031): the projects they make, the members, their
 	// grants, invitations and tokens; the operators' switch of a person.
-	s.memberRoutes(operator, person, project)
+	s.memberRoutes(operator, person, personVia, project)
 	// Integrations (ADR 0056): their registration, and a project's grants
 	// to them.
 	s.integrationRoutes(operator, person, project)

@@ -88,6 +88,11 @@ type Principal struct {
 	// whose grants bound what it does; uuid.Nil when it acts on its own,
 	// and for every other principal.
 	For uuid.UUID
+	// Via is the integration whose app a person acts through with their own
+	// access token (integrations.id, ADR 0056); uuid.Nil for a session and
+	// for every other principal. The principal is the person: Via says only
+	// where they clicked.
+	Via uuid.UUID
 }
 
 // IsZero reports the zero principal.
@@ -101,14 +106,16 @@ func (p Principal) IsIntegration() bool { return p.Integration != uuid.Nil }
 
 // String is the principal as made_by columns record it:
 // "person:<id>", "token:<hash>", "basic:<user>", "integration:<id>",
-// "integration:<id>/person:<id>" for an integration that names a person,
-// or "" for nobody.
+// "integration:<id>/person:<id>" for an integration that names a person
+// and for a person who acts through its app, or "" for nobody.
 func (p Principal) String() string {
 	switch {
 	case p.Integration != uuid.Nil && p.For != uuid.Nil:
 		return "integration:" + p.Integration.String() + "/person:" + p.For.String()
 	case p.Integration != uuid.Nil:
 		return "integration:" + p.Integration.String()
+	case p.Person != uuid.Nil && p.Via != uuid.Nil:
+		return "integration:" + p.Via.String() + "/person:" + p.Person.String()
 	case p.Person != uuid.Nil:
 		return "person:" + p.Person.String()
 	case p.TokenHash != "":

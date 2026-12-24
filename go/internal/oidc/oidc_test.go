@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -172,6 +173,26 @@ func TestVerifyAccessToken(t *testing.T) {
 		if !errors.As(err, &re) || re.Reason != tc.reason {
 			t.Errorf("%s: %v, want %q", tc.name, err, tc.reason)
 		}
+	}
+	// A person's token is VerifyPersonToken's, which refuses a client's own.
+	person := p.AccessToken("ada", map[string]any{"client_id": "client-1", "scp": []string{"a", "b"}})
+	if c, err := rp.VerifyPersonToken(ctx, person, aud); err != nil || c.Sub != "ada" || c.ClientID != "client-1" ||
+		!slices.Equal(c.Scopes, []string{"a", "b"}) || !OfPerson(person) {
+		t.Fatalf("a person's token %+v %v", c, err)
+	}
+	if c, err := rp.VerifyPersonToken(ctx, p.AccessToken("ada", map[string]any{"client_id": "client-1", "scp": nil, "scope": "a b"}),
+		aud); err != nil || !slices.Equal(c.Scopes, []string{"a", "b"}) {
+		t.Fatalf("scope as a string %+v %v", c, err)
+	}
+	for name, over := range map[string]map[string]any{"a client's own": nil, "no client_id": {"client_id": nil},
+		"another audience": {"client_id": "x", "aud": "https://other.example"}, "expired": {"client_id": "x", "exp": now - 120}} {
+		var re *ErrRefused
+		if _, err := rp.VerifyPersonToken(ctx, p.AccessToken("ada", over), aud); !errors.As(err, &re) {
+			t.Errorf("a person's token, %s: %v", name, err)
+		}
+	}
+	if own := p.AccessToken("client-1", nil); OfPerson(own) || OfPerson("a.b.c") || OfPerson("nope") {
+		t.Error("OfPerson on a token that is no person's")
 	}
 	// Within the skew it passes.
 	if _, err := rp.VerifyAccessToken(ctx, p.AccessToken("client-1", map[string]any{"exp": now - 30, "nbf": now + 30}),

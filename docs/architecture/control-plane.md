@@ -366,7 +366,8 @@ creation. The rows ferund makes for a principal carry it in `made_by`
 (ADR 0031): `person:<people.id>`, `token:<project token hash>`,
 `basic:<user>`, `integration:<integrations.id>`, or
 `integration:<integrations.id>/person:<people.id>` for an integration
-that names a person (ADR 0056), beside the free `author` a client sends; that is
+that names a person and for a person who acts through its app with their
+own access token (ADR 0056), beside the free `author` a client sends; that is
 `env_deployments` (answered as `madeBy`), `env_secrets`, `env_tags`,
 `env_route_tokens`, `domains`, `sandboxes`, `sandbox_tokens`, `jobs`,
 `project_tokens`, `grants`, `invitations`, `integrations`, `accounts`,
@@ -1560,6 +1561,11 @@ A project-class request has one **principal** (`auth.Principal`):
   project in `FeRun-Project` and, when it acts for a person, that
   person's subject in `FeRun-Person` ([Integrations](#integrations)).
 
+On the few routes that state a scope, a **person** also comes by their
+own access token, which a registered integration's app got with their
+sign-in ([A person through an app](#integrations)): the principal is the
+person, with their own grants.
+
 Only an integration sends `FeRun-Person`: from a session or a project
 token it is 400 `{"error": "only an integration names a person", "code":
 "person_header_refused"}` on the project, person and admin classes (with
@@ -1627,6 +1633,13 @@ see too. The kinds:
   every environment as `admin`, `plan` and `delete` true, and each
   project's `delete` true.
 - `basic`: `username`, `admin: true`, `method: basic`, no projects.
+- `person`: a person's access token with `ferun:projects` ([A person
+  through an app](#integrations)): `sub`, `person`, `email`, `name`,
+  `integration: {name, title, url}` (the app's), the person's projects
+  with their `account` and with `integrationRole`, the app's
+  integration's own role on the project (`""`: not let in), and
+  `accounts`, those the person may put projects on. Never `admin`: an
+  operator is one by their session alone.
 - `token`: `token: {label, role, environment}` (the token's own grant;
   `environment` `""` on the whole project) and its project.
 - `integration`: `integration: {name, title, url, disabled}`; with
@@ -1746,7 +1759,7 @@ An **integration** (ADR 0056, `0042_integrations.sql`) is software in
 front of FeRun that works in many projects, as FeCode does: a principal
 of its own, registered once by an operator, that reaches a project only
 by the grants its admins give it, with the roles people have. It makes
-no project and deletes one only for a person it names who is the
+no project itself and deletes one only for a person it names who is the
 project's admin, as `admin` itself (`DELETE /api/v1/project`), and it
 never decides who else acts.
 
@@ -1773,7 +1786,7 @@ or EdDSA, never `none` or a `crit` header; `iss` exactly
 `--oidc-issuer`; `aud` holding `--api-audience`; `exp` present and not
 past, `iat` present and not ahead, `nbf` not ahead (60 s of skew each);
 a `sub` and a `client_id` that are equal, so that a person's access
-token opens nothing whatever its audience. Then the integration of
+token is never taken for an integration's. Then the integration of
 (`issuer`, `sub`) is looked up. A token that fails is 401 `{"error":
 "bearer refused", "code": "token_refused"}` (the reason to the log
 only), a verified one of no registered integration 401
@@ -1792,6 +1805,32 @@ does what both may do: the lower of the two roles decides ([Who acts in
 a project](#who-acts-in-a-project)). Without it the call is the
 integration's own, and on a protected environment it reads at most. Its
 rows record `integration:<id>/person:<id>` or `integration:<id>`.
+
+**A person through an app.** A bearer whose `client_id` is not its `sub`
+is a person's access token, which an integration's app got with their
+sign-in (the authorization code grant). It opens only the routes that
+state a scope (`need.app`, and `personVia` in the person class), one of
+which must be among its scopes (`scp`, or `scope`); on every other route
+it is refused as before (401 `token_refused`, on the person class 403
+`integration_refused`):
+
+| Scope | Routes |
+|---|---|
+| `ferun:projects` | `POST /api/v1/projects`, `GET /auth/me`, `PUT /api/v1/project/integrations/{integration}/grants` for the app's own integration alone |
+| `ferun:members` | `PUT`, `DELETE /api/v1/project/members/{person}/grants`, `GET`, `POST /api/v1/project/invitations`, `DELETE /api/v1/project/invitations/{id}`, `POST /api/v1/project/leave` |
+
+ferund verifies it as an integration's (`oidc.VerifyPersonToken`), finds
+the integration of (`iss`, `client_id`) and the person of (`iss`,
+`sub`), and the call is the person's with their own grants
+(`auth.Principal.Via` is the integration). In the project class the
+project is named in `FeRun-Project` and must have given the integration a
+grant, else 404 "no such project"; the route that gives it one is the
+exception. Refusals: 401 `unknown_integration` for a client that is
+none; 403 `scope_required`; 403 `app_refused` for a disabled integration
+and for a grant to another one; 403 `person_unknown` for a person FeRun
+does not know or who is disabled (it records nobody, ADR 0067);
+`FeRun-Person` beside it 400 `person_header_refused`. It never has an
+operator's rights.
 
 **It acts and never decides who acts.** Whatever its role, it is refused
 (403 `integration_refused`) on the routes that change or show the
@@ -1874,7 +1913,10 @@ to it needs `admin` on it, as unbinding does.
 (class person) makes it under today's name rule on the account named
 (`""` or none: `default`), with `made_by` the person, and gives them
 `admin` on it; the answer is `{name, createdAt, role, limits, account:
-{name, title}}`, no token (the session acts). The person must be allowed
+{name, title}}`, no token (the session acts). Through an integration's
+app ([Integrations](#integrations)) the body may hold `integrationRole`
+(`read`, `write` or `admin`): the integration gets that grant on the
+project in the same transaction; from a session it is 400. The person must be allowed
 to put projects on the account ([Accounts](#accounts)): one they may not
 use is 404 "no such account", a closed one 409 `account_closed`; with
 `--project-creation operators`, `default` without a row of it is 403 "on
@@ -1946,12 +1988,16 @@ both pass. The admin API's revocation of a token is an operator's and
 not checked.
 
 **Invitations** are single-use links: `POST /api/v1/project/invitations
-{role, environment?}`, by an admin of the scope (checked by the
-handler), answers `{id, role, environment?, environmentName?, madeBy,
+{role, environment?, email?, continue?}`, by an admin of the scope
+(checked by the handler), answers `{id, role, environment?, environmentName?, madeBy,
 createdAt, expiresAt, token, url}` once; `id` is the SHA-256 of the
 secret `token`, which alone is stored, and `url` the UI's page
 `<public URL>/invite/<token>`. They are valid 7 days by the database's
-clock. FeRun sends no mail. `GET /api/v1/project/invitations` lists the
+clock. With `email` ferund mails the link there and the answer holds no
+secret (ADR 0067). `continue`, only through an integration's app, is an
+`https://` page at the origin of the integration's registered URL (else
+400): the preview and the acceptance answer it, and the console goes
+there once the invitation is accepted. `GET /api/v1/project/invitations` lists the
 project's invitations (open, used with `usedAt`, `usedBy` and
 `usedByName`, expired) of the scopes the caller is admin of; `DELETE
 /api/v1/project/invitations/{id}` revokes one (admin of its scope; one on

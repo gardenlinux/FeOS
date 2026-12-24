@@ -45,8 +45,9 @@ func (s *server) integrationRoutes(operator func(string, apiHandler), person fun
 	operator("DELETE /api/v1/admin/integrations/{integration}", s.withIntegrations(s.deleteIntegration))
 
 	// A project's admin of the scope grants an integration a role; the
-	// integration may give up a grant of its own and change none.
-	project(noIntegration(byScope(admin)), "PUT /api/v1/project/integrations/{integration}/grants",
+	// integration may give up a grant of its own and change none. Through
+	// the integration's app, with their own token, a person lets it in.
+	project(lettingIn(scopeAppProjects, noIntegration(byScope(admin))), "PUT /api/v1/project/integrations/{integration}/grants",
 		s.withIntegrations(s.putIntegrationGrant))
 	project(orOwnIntegration(byScope(admin)), "DELETE /api/v1/project/integrations/{integration}/grants",
 		s.deleteIntegrationGrant)

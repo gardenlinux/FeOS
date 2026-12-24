@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"time"
 
@@ -48,12 +49,12 @@ const CodeReservedName = "reserved_name"
 
 // memberRoutes adds the routes of people in projects.
 func (s *server) memberRoutes(operator func(string, apiHandler), person func(string, apiHandler),
-	project func(need, string, apiHandler)) {
+	personVia func(string, string, apiHandler), project func(need, string, apiHandler)) {
 	operator("GET /api/v1/admin/people", s.listPeople)
 	operator("POST /api/v1/admin/people/{person}/disable", s.setPersonDisabled(true))
 	operator("POST /api/v1/admin/people/{person}/enable", s.setPersonDisabled(false))
 
-	person("POST /api/v1/projects", s.createPersonProject)
+	personVia(scopeAppProjects, "POST /api/v1/projects", s.createPersonProject)
 	// A project's admin deletes it (ADR 0031), an integration only for a
 	// person it names who is its admin; the handler checks it on the
 	// project and on each of its environments.
@@ -65,16 +66,18 @@ func (s *server) memberRoutes(operator func(string, apiHandler), person func(str
 	// admin of its scope (the project, or the body's or query's
 	// environment), which the handler checks. An integration changes no
 	// principal of a project (ADR 0056): members, invitations and tokens
-	// refuse it whatever its role; it reads the members and leaves.
+	// refuse it whatever its role; it reads the members and leaves. A
+	// person does it through an integration's app, with their own token.
 	grantor := noIntegration(byScope(admin))
+	appGrantor := viaApp(scopeAppMembers, grantor)
 	project(member, "GET /api/v1/project/members", s.listMembers)
-	project(grantor, "PUT /api/v1/project/members/{person}/grants", s.putMemberGrant)
-	project(grantor, "DELETE /api/v1/project/members/{person}/grants", s.deleteMemberGrant)
-	project(member, "POST /api/v1/project/leave", s.leaveProject)
+	project(appGrantor, "PUT /api/v1/project/members/{person}/grants", s.putMemberGrant)
+	project(appGrantor, "DELETE /api/v1/project/members/{person}/grants", s.deleteMemberGrant)
+	project(viaApp(scopeAppMembers, member), "POST /api/v1/project/leave", s.leaveProject)
 
-	project(noIntegration(member), "GET /api/v1/project/invitations", s.listInvitations)
-	project(grantor, "POST /api/v1/project/invitations", s.createInvitation)
-	project(grantor, "DELETE /api/v1/project/invitations/{id}", s.revokeInvitation)
+	project(viaApp(scopeAppMembers, noIntegration(member)), "GET /api/v1/project/invitations", s.listInvitations)
+	project(appGrantor, "POST /api/v1/project/invitations", s.createInvitation)
+	project(appGrantor, "DELETE /api/v1/project/invitations/{id}", s.revokeInvitation)
 
 	project(noIntegration(onProject(admin)), "GET /api/v1/project/tokens", s.listOwnTokens)
 	project(noIntegration(onProject(admin)), "POST /api/v1/project/tokens", s.mintOwnToken)
@@ -116,10 +119,42 @@ func (s *server) person(h apiHandler) http.Handler {
 	})
 }
 
+// personVia is the person class with a second way in: a person's access
+// token of scope, which a registered integration's app got with their
+// sign-in (appCaller). It is the person's session for the handler, never
+// an operator's, and appOf is the integration.
+func (s *server) personVia(scope string, h apiHandler) http.Handler {
+	session := s.person(h)
+	app := s.wrap(func(w http.ResponseWriter, r *http.Request) error {
+		in, p, err := s.appCaller(w, r, bearer(r), scope)
+		if err != nil {
+			return err
+		}
+		ctx := context.WithValue(r.Context(), personKey{}, store.UISession{Sub: p.Sub, Email: p.Email, Name: p.Name, PersonID: p.ID})
+		return h(w, r.WithContext(context.WithValue(ctx, appKey{}, in)))
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isPersonToken(bearer(r)) {
+			app.ServeHTTP(w, r)
+			return
+		}
+		session.ServeHTTP(w, r)
+	})
+}
+
 // personSession is the person-class request's session.
 func personSession(r *http.Request) store.UISession {
 	sess, _ := r.Context().Value(personKey{}).(store.UISession)
 	return sess
+}
+
+type appKey struct{}
+
+// appOf is the integration through whose app a person-class request was
+// made; ok false for a session's.
+func appOf(r *http.Request) (store.Integration, bool) {
+	in, ok := r.Context().Value(appKey{}).(store.Integration)
+	return in, ok
 }
 
 // sessionPrincipal is a session as a principal.
@@ -135,7 +170,7 @@ func (s *server) reservedProjectName(name string) bool {
 	return slices.Contains(fixedReservedProjectNames, name) || slices.Contains(s.cfg.ReservedProjectNames, name)
 }
 
-// createPersonProject is POST /api/v1/projects {name, account?}: a
+// createPersonProject is POST /api/v1/projects {name, account?, integrationRole?}: a
 // signed-in person makes a project on an account they may put projects on
 // (ADR 0059; "" is default) and holds admin on it (ADR 0031). default is
 // open to every signed-in person with --project-creation people, else to
@@ -145,15 +180,29 @@ func (s *server) reservedProjectName(name string) bool {
 // (operators are not bound). The project gets the default limits
 // (--project-default-*) and its default hosts in the project zone
 // (--project-zone; the apps zone without one), an operator's as well: what
-// this route makes is a person's project. No token: the session acts.
+// this route makes is a person's project. No token: the session acts, or
+// the person's own access token through an integration's app (ADR 0056),
+// whose integrationRole then lets that integration into the project as it
+// is made.
 func (s *server) createPersonProject(w http.ResponseWriter, r *http.Request) error {
 	sess := personSession(r)
 	var req struct {
 		Name    string `json:"name"`
 		Account string `json:"account"`
+		// IntegrationRole lets the app's integration in with the project.
+		IntegrationRole string `json:"integrationRole"`
 	}
 	if _, err := decodeJSON(r, &req); err != nil {
 		return err
+	}
+	app, viaApp := appOf(r)
+	if req.IntegrationRole != "" {
+		if !viaApp {
+			return apierr.New(http.StatusBadRequest, "integrationRole is an app's, which asks with a person's token")
+		}
+		if _, ok := auth.ParseRole(req.IntegrationRole); !ok {
+			return apierr.New(http.StatusBadRequest, "integrationRole must be read, write or admin, got %q", req.IntegrationRole)
+		}
 	}
 	if req.Account == "" {
 		req.Account = store.DefaultAccount
@@ -165,7 +214,10 @@ func (s *server) createPersonProject(w http.ResponseWriter, r *http.Request) err
 		return apierr.WithCode(http.StatusUnprocessableEntity, CodeReservedName,
 			"the project name %s is reserved by the platform", req.Name)
 	}
-	by := sessionPrincipal(sess).String()
+	who := sessionPrincipal(sess)
+	person := who.String()
+	who.Via = app.ID // uuid.Nil for a session
+	by := who.String()
 	var t store.Project
 	var acct store.Account
 	err := s.st.InTx(r.Context(), func(tx *store.Store) error {
@@ -192,7 +244,7 @@ func (s *server) createPersonProject(w http.ResponseWriter, r *http.Request) err
 		}
 		var created bool
 		t, created, err = tx.MakeProject(r.Context(), req.Name, store.NewProject{Zone: s.cfg.Zones.ForNewProject(true),
-			MadeBy: sess.PersonID, Limits: s.cfg.ProjectDefaults, Account: acct.ID, By: by})
+			MadeBy: sess.PersonID, Limits: s.cfg.ProjectDefaults, Account: acct.ID, By: person})
 		if err != nil {
 			return err
 		}
@@ -204,6 +256,10 @@ func (s *server) createPersonProject(w http.ResponseWriter, r *http.Request) err
 		}
 		_, err = tx.PutGrant(r.Context(), store.Grant{ProjectID: t.ID, PersonID: sess.PersonID,
 			Role: auth.RoleAdmin.String(), MadeBy: by})
+		if err != nil || req.IntegrationRole == "" {
+			return err
+		}
+		_, err = tx.PutIntegrationGrant(r.Context(), t.ID, app.ID, uuid.Nil, req.IntegrationRole, by)
 		return err
 	})
 	if err != nil {
@@ -579,12 +635,15 @@ type invitationView struct {
 	UsedByName string `json:"usedByName,omitempty"`
 	// Email is the address ferund mailed it to (ADR 0067).
 	Email string `json:"email,omitempty"`
+	// Continue is the page of the app it was made in, where whoever
+	// accepted it goes on.
+	Continue string `json:"continue,omitempty"`
 }
 
 func invitationOf(i store.Invitation) invitationView {
 	v := invitationView{ID: i.Hash, grantView: grantView{Role: i.Role, Environment: idOrEmpty(i.EnvironmentID),
 		EnvironmentName: i.EnvironmentName}, MadeBy: i.MadeBy, CreatedAt: rfc3339(i.CreatedAt),
-		ExpiresAt: rfc3339(i.ExpiresAt), UsedAt: rfc3339(i.UsedAt), UsedByName: i.UsedByName, Email: i.Email}
+		ExpiresAt: rfc3339(i.ExpiresAt), UsedAt: rfc3339(i.UsedAt), UsedByName: i.UsedByName, Email: i.Email, Continue: i.Continue}
 	if i.UsedBy != uuid.Nil {
 		v.UsedBy = i.UsedBy.String()
 	}
@@ -595,19 +654,25 @@ func invitationOf(i store.Invitation) invitationView {
 func (s *server) inviteURL(token string) string { return s.cfg.PublicURL + "/invite/" + token }
 
 // createInvitation is POST /api/v1/project/invitations {role,
-// environment?, email?}: a single-use link that gives whoever opens it
+// environment?, email?, continue?}: a single-use link that gives whoever opens it
 // signed in the role on the project or the environment (its ID or name),
 // valid for 7 days, by an admin of that scope; only its secret's hash is
 // stored. With email, ferund mails the link there (ADR 0067) and the
 // answer holds no secret; without, the answer holds the secret (token)
 // and the UI's page of it (url) once, and the admin passes the link on.
+// continue, only through an integration's app, is a page of that app
+// (continueURL) where whoever accepted the invitation goes on.
 func (s *server) createInvitation(w http.ResponseWriter, r *http.Request) error {
 	var req struct {
 		Role        string `json:"role"`
 		Environment string `json:"environment"`
 		Email       string `json:"email"`
+		Continue    string `json:"continue"`
 	}
 	if _, err := decodeJSON(r, &req); err != nil {
+		return err
+	}
+	if err := continueURL(r, req.Continue); err != nil {
 		return err
 	}
 	ctx, project := r.Context(), projectOf(r)
@@ -634,7 +699,7 @@ func (s *server) createInvitation(w http.ResponseWriter, r *http.Request) error 
 		}
 		var err error
 		inv, err = tx.InsertInvitation(ctx, store.Invitation{Hash: hash, ProjectID: project, EnvironmentID: env,
-			Role: req.Role, MadeBy: auth.MadeBy(ctx), Email: email}, invitationTTL)
+			Role: req.Role, MadeBy: auth.MadeBy(ctx), Email: email, Continue: req.Continue}, invitationTTL)
 		if isNoRow(err) {
 			return errNoEnvironment()
 		}
@@ -649,6 +714,26 @@ func (s *server) createInvitation(w http.ResponseWriter, r *http.Request) error 
 		}
 	}
 	return s.invitationCreated(w, inv, secret)
+}
+
+// continueURL checks where an invitation leads on to: a page at the
+// registered URL's origin of the integration whose app made it, so that
+// no invitation of FeRun's sends anyone elsewhere.
+func continueURL(r *http.Request, page string) error {
+	if page == "" {
+		return nil
+	}
+	app, ok := appOf(r)
+	if !ok {
+		return apierr.New(http.StatusBadRequest, "continue is an app's, which asks with a person's token")
+	}
+	own, err1 := url.Parse(app.URL)
+	to, err2 := url.Parse(page)
+	if err1 != nil || err2 != nil || len(page) > 2000 || to.Scheme != "https" || to.User != nil || own.Host == "" ||
+		to.Host != own.Host {
+		return apierr.New(http.StatusBadRequest, "continue must be a page of %s", app.URL)
+	}
+	return nil
 }
 
 // mayAdminScope checks admin on an invitation's scope: the project, or its
@@ -749,8 +834,9 @@ func (s *server) previewInvitation(w http.ResponseWriter, r *http.Request) error
 		Project string `json:"project"`
 		grantView
 		ExpiresAt string `json:"expiresAt"`
+		Continue  string `json:"continue,omitempty"`
 	}{inv.ProjectID, grantView{Role: inv.Role, Environment: idOrEmpty(inv.EnvironmentID),
-		EnvironmentName: inv.EnvironmentName}, rfc3339(inv.ExpiresAt)})
+		EnvironmentName: inv.EnvironmentName}, rfc3339(inv.ExpiresAt), inv.Continue})
 }
 
 // errInvitationGone is the answer to an invitation that was used or
@@ -833,8 +919,9 @@ func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) error 
 	return writeJSON(w, http.StatusOK, struct {
 		Project string `json:"project"`
 		grantView
+		Continue string `json:"continue,omitempty"`
 	}{inv.ProjectID, grantView{Role: g.Role, Environment: idOrEmpty(g.EnvironmentID),
-		EnvironmentName: inv.EnvironmentName}})
+		EnvironmentName: inv.EnvironmentName}, inv.Continue})
 }
 
 // acceptAccountInvitation is acceptInvitation of an account's invitation:

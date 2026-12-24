@@ -8,13 +8,15 @@ develops and operates one application per project, is an
 operator, that signs in as itself with the shared provider's client
 credentials. It reaches a project only by a grant that the project's
 admin gives it, with the roles people have, and it is out when the
-grant goes. It makes no project, and deletes one only for a person it
-names who is the project's admin, as admin itself. A call it makes for
-a person names that person and does what both may do: the lower of the
-two roles decides. Whatever its role and whomever it names, it never
-decides who else has access: members, grants and project tokens are not
-its to change. `write` then works inside a project, and `admin` decides
-what the outside sees of it.
+grant goes. On its own it makes no project, and deletes one only for a
+person it names who is the project's admin, as admin itself. A call it
+makes for a person names that person and does what both may do: the
+lower of the two roles decides. Whatever its role and whomever it names,
+it never decides who else has access: members, grants and project tokens
+are not its to change. `write` then works inside a project, and `admin`
+decides what the outside sees of it. Making a project and deciding who
+is in it stay a person's: they do it in the integration's app with an
+access token of their own, which the app gets with their sign-in.
 
 ## Context
 
@@ -69,8 +71,8 @@ for itself there, without a person.
   issuer and subject its tokens carry.
 - A registration reaches no project. An integration has no session and
   no console, is no member of a project and on no account (ADR 0059),
-  takes no invitation, and makes no project. It deletes one only for a
-  person it names who is the project's admin, as `admin` itself (ADR
+  takes no invitation, and makes no project itself. It deletes one only
+  for a person it names who is the project's admin, as `admin` itself (ADR
   0031).
 - Every signed-in person reads the registered integrations: name, title
   and URL.
@@ -86,12 +88,13 @@ for itself there, without a person.
   the registered subject. ferund checks the signature against the keys
   it reads for ID tokens, the issuer, the audience and the expiry, and
   finds the integration by issuer and subject.
-- A token whose subject is no registered integration opens nothing, a
-  person's access token among them. This is not the door for a person's
-  agents (backlog, ADR 0031).
-- It holds no token of a person's. Whom a call is made for it says with
-  the call (below), and the most it can do for anyone is what its own
-  grants give.
+- A token whose subject is no registered integration opens nothing. A
+  person's access token is another thing with rules of its own (A person
+  acts through an integration's app, below). Neither is the door for a
+  person's agents (backlog, ADR 0031).
+- For the work of a project it uses no token of a person's. Whom a call
+  is made for it says with the call (below), and the most it can do for
+  anyone is what its own grants give.
 - A call names its project in the request header, as a session does. A
   project that gave the integration no grant is an unknown project to it.
 - It reads the projects that granted it, in the answer a session gets
@@ -158,6 +161,50 @@ for itself there, without a person.
 - An integration's `admin` is not the admin a project always keeps
   (ADR 0031).
 
+### A person acts through an integration's app
+
+- What an integration never does, make a project and decide who is in
+  one, a person does without leaving the integration's app: with their
+  own **access token** for this API, which the app gets as they sign in
+  there, by the authorization code grant of the shared provider. This is
+  OAuth 2 as it is: the app is the client, the provider signs, FeRun is
+  the resource.
+- ferund checks such a token as an integration's own, and that the
+  client it was issued to is a registered, enabled integration. Client
+  and subject tell the two apart: they are equal in an integration's own
+  token and differ in a person's, and neither passes for the other. A
+  client that is no registered integration opens nothing with a person's
+  token.
+- The registration is the operator's trust in the app. FeRun and the
+  provider ask the person for no consent of their own. An app the
+  operator does not trust that far is not registered.
+- The call is the person's: their grants decide, not the lower of two
+  roles, and never an operator's rights, which belong to a session. The
+  person must be known to FeRun and not disabled; a token makes nobody
+  known (ADR 0067).
+- Two **scopes** bound the token, and a route takes it only where the
+  route says so, by its scope. Every other route refuses it.
+  - `ferun:projects`: make a project on an account the person may use
+    (ADR 0059); read which projects and accounts the person has; let the
+    app's own integration into a project the person is admin of, and no
+    other integration.
+  - `ferun:members`: the members' grants, the invitations and leaving,
+    only in a project that let the app's integration in. Elsewhere the
+    project is unknown to the token, whatever its person holds there.
+- Project tokens, other integrations' grants, accounts and the move of a
+  project to another account are in no scope. They stay in the console.
+- A person who makes a project through an app may let its integration in
+  with the same call, so that no project is left between the two. The
+  grant is an ordinary one: shown, changed and removed like any other.
+- An invitation made through an app may name a page of that app, at the
+  origin of its registered URL, where the person goes on once they
+  accepted. It is accepted at FeRun as every other (ADR 0067).
+- Everything else an integration does it does as before, with its own
+  sign-in and its grants: a build, a poller and an agent's turn have no
+  person's token and need none.
+- What is recorded names both, the integration whose app it was and the
+  person.
+
 ### Route tokens are `write`'s
 
 - Minting and revoking an environment's route tokens needs `write` on
@@ -181,7 +228,8 @@ for itself there, without a person.
     the project's access providers, and deletes the project for a person
     it names who is its admin (ADR 0031);
   - whatever its role, never: members, invitations, grants, project
-    tokens, the project's account, making a project.
+    tokens, the project's account, making a project. Members,
+    invitations and making a project a person does through its app.
 
 ## Alternatives considered
 
@@ -194,10 +242,19 @@ for itself there, without a person.
 - **The software makes the project in a person's name** and is answered
   an admin token of it: the people's route taking an access token of
   the provider, bound to that route by its audience. The second draft
-  of this ADR. The project would begin at the software, when it begins
-  at FeRun, on an account; the software would hold a project's whole
-  `admin`, principals included; and every project needed a browser's
-  round trip to the provider.
+  of this ADR. The software would hold a project's whole `admin`,
+  principals included, in a token of its own, and every project needed a
+  browser's round trip to the provider. What was right in it, the
+  person's access token for making the project, is decided above, with a
+  grant in place of the token.
+- **The integration makes projects and changes members on its own word**,
+  naming the person, where an operator's switch lets it. No token to
+  keep, but naming would then widen a call: whoever holds the
+  integration's credential could make anyone admin of every project it
+  works in, and FeRun could not tell.
+- **The browser calls FeRun itself**, with CORS opened for the app. The
+  person's token would lie in the page, and one dialog would speak to
+  two APIs, each with half of the meaning.
 - **The software as the maker and holder of projects**, a product
   registered by an operator. The first draft. Its projects would be
   nobody's: no person to count them for, to answer for their cost or to
@@ -212,11 +269,9 @@ for itself there, without a person.
   would have proof that the person is there. The platform would hold
   its users' tokens for FeRun's whole API and keep them fresh for work
   that goes on after the person left, an agent's turn or a build.
-  Naming is weaker and says so. A proof for the changes that need one
-  alone was set aside as well (2026-11-22): the platform would keep a
-  refresh token per person and pass it up to its users, a turn or a
-  build outlives the token, and the grant with the lower of two roles
-  already bounds what a wrong name could do.
+  Naming is weaker and says so. The person's token is for the few calls
+  that name cannot carry, those that make a project or decide who is in
+  one, and a person is always there when one of them is made.
 - **The person's role alone**, or the higher of the two. The
   integration would act beyond what the project's admin granted it.
 - **An integration as an access provider**, which admits its own users
@@ -275,6 +330,15 @@ for itself there, without a person.
   project and what each may do are the project's grants, and every one of
   its users has signed in at FeRun once, to open an invitation, and may
   work there directly with the same role.
+- An app that offers projects and members holds its signed-in people's
+  tokens for FeRun: on its server, encrypted, with their session and gone
+  with it, never in the browser and never for its agents. The provider
+  lets its client ask for the two scopes, this API as the audience and,
+  to keep the token fresh, a refresh token.
+- A flaw in such an app reaches, for the people signed in there at the
+  time, what the two scopes let them do: projects made in their name, and
+  the members of the projects that let the app in. Disabling the
+  integration ends that at once.
 - `write` on a project changes every environment of it but a protected
   one, which it reads. An integration changes a protected environment
   only for a person, whatever its grant (ADR 0060).
@@ -342,3 +406,11 @@ day Malte decided that an integration deletes a project for a person it
 names who is the project's admin, as admin itself, where it deleted
 none (0bec7b45), so that FeCode deletes the FeRun project with its own
 (FeCode's ADR 0037).
+
+On 2026-12-24 Malte decided that nobody should have to leave FeCode to
+make a project or to manage its people, and that FeCode gets no further
+rights for it: a person acts through FeCode with their own access token,
+as with any OAuth 2 app, and FeCode, registered by the operator, is
+trusted without a consent page. This takes up the person's token, which
+2026-11-22 had set aside, for these calls alone; the work of a project
+goes on by the integration's grant and the name.

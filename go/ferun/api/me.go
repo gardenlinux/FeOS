@@ -11,7 +11,9 @@ import (
 // Me is GET /auth/me: who the caller is, by its credential, and the
 // projects it reaches with its roles there (FeOS ADR 0056, 0060). Kind is
 // "session" (a person's or an operator's), "basic" (an operator's tooling),
-// "token" (a project token) or "integration". The roles are the effective
+// "token" (a project token), "integration", or "person" (a person's access
+// token, which an integration's app got with their sign-in: Integration
+// names the app's). The roles are the effective
 // ones: what FeRun's checks decide, so that no caller computes a role. A
 // session's answer carries all of the person's fields, Sub to Method,
 // empty and false ones too (MarshalJSON); the other kinds leave out what
@@ -35,7 +37,8 @@ type Me struct {
 	// Projects are sorted by name, each one's environments by name;
 	// always present, [] when none.
 	Projects []MeProject `json:"projects"`
-	// Accounts are a session's (ADR 0059); [] for every other kind.
+	// Accounts are a person's, by session or by access token (ADR 0059);
+	// [] for every other kind.
 	Accounts []MeAccount `json:"accounts"`
 }
 
@@ -93,8 +96,9 @@ type MeNamed struct {
 }
 
 // MeProject is a project the caller reaches: Role its effective role on
-// the project ("" with roles on environments alone); for an integration
-// IntegrationRole its own grant on the project and, with a person named,
+// the project ("" with roles on environments alone); for an integration,
+// and for a person's token through its app, IntegrationRole the
+// integration's own grant on the project ("": it is not let in) and, with a person named,
 // PersonRole the person's. CreatedAt is when the project was made: a
 // name freed by a deleted project and made again is another project, so a
 // caller that keeps something per project tells the two apart by it.

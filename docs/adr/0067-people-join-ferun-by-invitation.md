@@ -52,6 +52,9 @@ for an invite of its own before it made them a password.
 - Nothing matches a person by address: whoever holds the link takes the
   invitation, as ADR 0031 has it. The address only says where the link
   went.
+- An access token an integration's app holds for a person (ADR 0056)
+  makes nobody known: a person FeRun has not recorded is refused there
+  too.
 
 ### An invitation is sent to an address
 
@@ -76,6 +79,14 @@ for an invite of its own before it made them a password.
   and nothing else is tinted. It names who invited, the scope and the
   role, what the role allows, how the person signs in, and until when
   the link works.
+
+### An invitation made in an integration's app
+
+- A project's admin also invites from an integration's app, with their
+  own access token (ADR 0056). The mail, the link and the page that
+  accepts are the same; the invitation may name a page of that app
+  (`continue`, `invitations.continue_url`, migration 0052), which opens
+  once it is accepted.
 
 ### Signing in with an invitation
 
@@ -113,4 +124,5 @@ for an invite of its own before it made them a password.
   alone.
 - FeCode and FeChat sign in at FeCore ID as before: what they let a
   person do is theirs. FeCode reaches a person in FeRun only if FeRun
-  knows them (ADR 0056), so FeCode's people too come in by invitation.
+  knows them (ADR 0056), so FeCode's people too come in by invitation,
+  one that an admin may send from FeCode and that leads back there.

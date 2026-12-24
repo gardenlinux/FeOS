@@ -948,6 +948,11 @@ export function InviteAccept({ token, navigate, initial = null }) {
     setErr('');
     try {
       const res = await api.acceptInvitation(token);
+      // An invitation made in an integration's app leads on to it.
+      if (res && res.continue) {
+        window.location.assign(res.continue);
+        return;
+      }
       const fresh = await reload();
       navigate(acceptedPath(res, inv, fresh || me));
     } catch (e) {
@@ -976,6 +981,7 @@ export function InviteAccept({ token, navigate, initial = null }) {
               You are invited to project <span className="mono strong">{inv.project}</span> as{' '}
               <RoleBadge role={inv.role} /> on {inv.environmentName ? `environment ${inv.environmentName}` : scopeLabel(inv.environment)}.
               {inv.expiresAt && <span className="muted small"> Valid until {fmtDate(inv.expiresAt)}.</span>}
+              {inv.continue && <span className="muted small"> It goes on at {new URL(inv.continue).host}.</span>}
             </p>
           ) : !err && <p className="muted">Someone passed you a link to a project or an account of this FeRun.</p>}
           <p className="muted small">Signed in as {(me && (me.name || me.email)) || 'you'}. Accepting gives you the role.</p>

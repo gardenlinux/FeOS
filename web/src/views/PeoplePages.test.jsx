@@ -152,6 +152,14 @@ describe('an invitation', () => {
     expect(acceptedPath({}, null, { ...me, accounts: [] })).toBe('/projects');
   });
 
+  it('one made in an app says where it goes on, one of FeRun\'s own says nothing', () => {
+    const me = wire('GET_auth_me.session.200');
+    const inv = { project: 'kino', role: 'write', expiresAt: '2026-12-31T12:00:00Z' };
+    const page = (i) => text(withMe(me, <InviteAccept token="t" navigate={nav} initial={i} />));
+    expect(page({ ...inv, continue: 'https://fecode.example/sign-in?next=%2Fp%2Fkino' })).toContain('It goes on at fecode.example.');
+    expect(page(inv)).not.toContain('It goes on');
+  });
+
   it('a project\'s leads to the project as /auth/me sees it, else to the projects', () => {
     const me = wire('GET_auth_me.session.200');
     expect(acceptedPath({ project: 'kino' }, null, me)).toMatch(/^\/projects\/kino/);

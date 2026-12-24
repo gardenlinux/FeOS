@@ -116,13 +116,13 @@ var routeNeeds = map[string]string{
 
 	"GET /api/v1/project/quota":                      "member",
 	"GET /api/v1/project/members":                    "member",
-	"PUT /api/v1/project/members/{person}/grants":    "admin by scope, no integration",
-	"DELETE /api/v1/project/members/{person}/grants": "admin by scope, no integration",
+	"PUT /api/v1/project/members/{person}/grants":    "admin by scope, no integration, app ferun:members",
+	"DELETE /api/v1/project/members/{person}/grants": "admin by scope, no integration, app ferun:members",
 	"DELETE /api/v1/project":                         "admin checked by the handler",
-	"POST /api/v1/project/leave":                     "member",
-	"GET /api/v1/project/invitations":                "member, no integration",
-	"POST /api/v1/project/invitations":               "admin by scope, no integration",
-	"DELETE /api/v1/project/invitations/{id}":        "admin by scope, no integration",
+	"POST /api/v1/project/leave":                     "member, app ferun:members",
+	"GET /api/v1/project/invitations":                "member, no integration, app ferun:members",
+	"POST /api/v1/project/invitations":               "admin by scope, no integration, app ferun:members",
+	"DELETE /api/v1/project/invitations/{id}":        "admin by scope, no integration, app ferun:members",
 	"GET /api/v1/project/tokens":                     "admin project, no integration",
 	"POST /api/v1/project/tokens":                    "admin project, no integration",
 	"DELETE /api/v1/project/tokens/{hash}":           "admin project, no integration",
@@ -130,7 +130,7 @@ var routeNeeds = map[string]string{
 	"DELETE /api/v1/project/tokens/{hash}/grants":    "admin by scope, no integration",
 
 	// Integrations (ADR 0056).
-	"PUT /api/v1/project/integrations/{integration}/grants":    "admin by scope, no integration",
+	"PUT /api/v1/project/integrations/{integration}/grants":    "admin by scope, no integration, app ferun:projects",
 	"DELETE /api/v1/project/integrations/{integration}/grants": "admin by scope or the integration itself",
 
 	// Accounts (ADR 0059).
@@ -420,6 +420,7 @@ func expected(p principal, want string, protected bool) string {
 	if strings.Contains(want, ", no integration") && p.integration {
 		return "refused"
 	}
+	want, _, _ = strings.Cut(want, ", app ") // no caller here comes through an app (TestPersonTokenBounds)
 	want = strings.TrimSuffix(strings.TrimSuffix(want, ", no integration"), " or the integration itself")
 	if strings.HasSuffix(want, "checked by the handler") || strings.HasSuffix(want, " by scope") {
 		return ""

@@ -401,4 +401,7 @@ sandbox's Activity and Network went from the operators to the readers
 of its environment, without the fleet's part. On 2026-11-22 Malte
 decided that a project's admin deletes it, which the backlog had kept:
 `DELETE /api/v1/project` and the console's Delete project (0bec7b45),
-an integration for a person it names who is its admin.
+an integration for a person it names who is its admin. Since 2026-12-24
+a person also makes projects and manages members, grants and invitations
+through the app of a registered integration, with their own access token
+(ADR 0056).

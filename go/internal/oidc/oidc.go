@@ -11,6 +11,7 @@ package oidc
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -404,24 +405,77 @@ func (p *Provider) Verify(ctx context.Context, d *Discovery, raw, nonce string) 
 	return IDToken{Raw: raw, Claims: c}, nil
 }
 
-// AccessClaims are the claims of a verified access token of the client
-// credentials grant: an integration's (FeOS ADR 0056).
+// AccessClaims are the claims of a verified access token: an integration's
+// own, of the client credentials grant, or a person's, which an app got
+// with their sign-in (FeOS ADR 0056).
 type AccessClaims struct {
-	// Sub is the token's subject, ClientID its client_id; they are equal.
+	// Sub is the token's subject, ClientID the client it was issued to:
+	// equal in a client's own token, two in a person's.
 	Sub, ClientID string
-	Claims        Claims
+	// Scopes are the scopes granted (scp, or scope as RFC 9068 has it).
+	Scopes []string
+	Claims Claims
 }
 
 // VerifyAccessToken checks an access token that a client got for itself
-// (the client credentials grant, RFC 9068): its signature by the
-// provider's keys (the key set fetched again once for an unknown key id,
-// at most once a minute), iss exactly the issuer, aud holding audience
-// exactly, exp present and not more than 60 s past, iat (when present) and
-// nbf (when present) not more than 60 s ahead, and a sub and a client_id
-// that are equal: a person's access token, whatever its audience, is
-// refused. A refusal is *ErrRefused with a fixed reason; the provider's
-// keys out of reach *ErrProvider.
+// (the client credentials grant, RFC 9068): what verifyAccess checks, and
+// a sub and a client_id that are equal: a person's access token, whatever
+// its audience, is refused. A refusal is *ErrRefused with a fixed reason;
+// the provider's keys out of reach *ErrProvider.
 func (p *Provider) VerifyAccessToken(ctx context.Context, raw, audience string) (AccessClaims, error) {
+	c, err := p.verifyAccess(ctx, raw, audience)
+	if err != nil {
+		return AccessClaims{}, err
+	}
+	if c.ClientID != c.Sub {
+		return AccessClaims{}, refusedf("the token is not a client's own (client_id is not sub)", "client_id %q, sub %q",
+			c.ClientID, c.Sub)
+	}
+	return c, nil
+}
+
+// VerifyPersonToken checks an access token that an app got for a person
+// who signed in there (the authorization code grant, RFC 9068): what
+// verifyAccess checks, and a client_id that is not the sub: a client's own
+// token is refused. The errors are VerifyAccessToken's.
+func (p *Provider) VerifyPersonToken(ctx context.Context, raw, audience string) (AccessClaims, error) {
+	c, err := p.verifyAccess(ctx, raw, audience)
+	if err != nil {
+		return AccessClaims{}, err
+	}
+	if c.ClientID == "" || c.ClientID == c.Sub {
+		return AccessClaims{}, refusedf("the token is not a person's (client_id is missing or sub)", "client_id %q, sub %q",
+			c.ClientID, c.Sub)
+	}
+	return c, nil
+}
+
+// OfPerson reports, without checking anything else of it, whether an
+// access token says it is a person's: a client_id that is not its sub. It
+// only picks which of the two checks a token gets, and each refuses the
+// other's token.
+func OfPerson(raw string) bool {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	b, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var c Claims
+	if json.Unmarshal(b, &c) != nil {
+		return false
+	}
+	return c.Str("client_id") != "" && c.Str("client_id") != c.Str("sub")
+}
+
+// verifyAccess checks what every access token must have: its signature by
+// the provider's keys (the key set fetched again once for an unknown key
+// id, at most once a minute), iss exactly the issuer, aud holding audience
+// exactly, exp present and not more than 60 s past, iat (when present) and
+// nbf (when present) not more than 60 s ahead, and a sub.
+func (p *Provider) verifyAccess(ctx context.Context, raw, audience string) (AccessClaims, error) {
 	d, err := p.Discovery(ctx)
 	if err != nil {
 		return AccessClaims{}, err
@@ -461,15 +515,15 @@ func (p *Provider) VerifyAccessToken(ctx context.Context, raw, audience string) 
 	if nbf, ok := c.num("nbf"); ok && !unixSeconds(nbf).Before(now.Add(clockSkew)) {
 		return AccessClaims{}, Refused("the token is not valid yet (nbf)")
 	}
-	sub, client := c.Str("sub"), c.Str("client_id")
+	sub := c.Str("sub")
 	if sub == "" {
 		return AccessClaims{}, Refused("the token names no subject")
 	}
-	if client != sub {
-		return AccessClaims{}, refusedf("the token is not a client's own (client_id is not sub)", "client_id %q, sub %q",
-			client, sub)
+	scopes := c.Strs("scp")
+	if len(scopes) == 0 {
+		scopes = strings.Fields(c.Str("scope"))
 	}
-	return AccessClaims{Sub: sub, ClientID: client, Claims: c}, nil
+	return AccessClaims{Sub: sub, ClientID: c.Str("client_id"), Scopes: scopes, Claims: c}, nil
 }
 
 // The back-channel logout token's fixed parts (OpenID Connect Back-Channel

@@ -197,14 +197,17 @@ func (s *server) sessionProjects(r *http.Request, sess store.UISession) ([]auth.
 // authMe is GET /auth/me (the contract's §2.3): who asks, by the
 // credential, and the projects it reaches with its effective roles.
 // Basic credentials that pass win, as on the admin routes; then a bearer
-// (an integration's, with the person it names, or a project token); then
-// the session. FeRun-Project is not read.
+// (a person's token through an integration's app, an integration's, with
+// the person it names, or a project token); then the session. FeRun-Project is not read.
 func (s *server) authMe(w http.ResponseWriter, r *http.Request) error {
 	if a, present, err := s.basicAdmin(r); present && err == nil {
 		return writeJSON(w, http.StatusOK, fapi.Me{Kind: "basic", Username: a.User, Admin: true, Method: a.Method,
 			Projects: []fapi.MeProject{}, Accounts: []fapi.MeAccount{}})
 	}
 	if tok := bearer(r); tok != "" {
+		if isPersonToken(tok) {
+			return s.appMe(w, r, tok)
+		}
 		if isJWT(tok) {
 			return s.integrationMe(w, r, tok)
 		}
@@ -243,6 +246,45 @@ func (s *server) authMe(w http.ResponseWriter, r *http.Request) error {
 		Username: sess.Username, Picture: sess.Picture, Admin: sess.Admin, Method: auth.AdminOIDC, Projects: projects,
 		Accounts: accounts}
 	return writeJSON(w, http.StatusOK, me)
+}
+
+// appMe is /auth/me for a person's access token (ADR 0056): the person,
+// the integration whose app asks, every project the person holds a role
+// in, with the integration's own role on it where it is let in, and the
+// accounts the person may put projects on. An app offers from it what a
+// person can open there and where a new project can go.
+func (s *server) appMe(w http.ResponseWriter, r *http.Request, tok string) error {
+	in, p, err := s.appCaller(w, r, tok, scopeAppProjects)
+	if err != nil {
+		return err
+	}
+	sess := store.UISession{Sub: p.Sub, Email: p.Email, Name: p.Name, PersonID: p.ID}
+	ps, err := s.sessionProjects(r, sess)
+	if err != nil {
+		return err
+	}
+	projects, err := s.meProjects(r, ps, false)
+	if err != nil {
+		return err
+	}
+	if err := s.fillProjectAccounts(r.Context(), projects); err != nil {
+		return err
+	}
+	gs, err := s.st.IntegrationGrants(r.Context(), in.ID)
+	if err != nil {
+		return internalf("grants: %v", err)
+	}
+	_, by := grantsByProject(gs)
+	for i := range projects {
+		projects[i].IntegrationRole = by[projects[i].Project].Project.String()
+	}
+	accounts, err := s.myAccounts(r.Context(), sess)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, http.StatusOK, fapi.Me{Kind: "person", Sub: p.Sub, Person: p.ID.String(), Email: p.Email,
+		Name: p.Name, Integration: &fapi.MeIntegration{Name: in.Name, Title: in.Title, URL: in.URL}, Projects: projects,
+		Accounts: accounts})
 }
 
 // tokenMe is /auth/me for a project token: its own grant, and its project
